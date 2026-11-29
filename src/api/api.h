@@ -190,6 +190,10 @@ public:
 /// `bro.kernel.gpu` is its available().
 void setGpuDevice(std::shared_ptr<GpuDevice> device);
 
+/// The current thread's device (null: none), for another library making
+/// KernelBuffers on it (bufferValue).
+std::shared_ptr<GpuDevice> gpuDevice();
+
 /// Mounts `bro.kernel` into the current bronze realm.
 void installKernel();
 

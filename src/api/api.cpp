@@ -846,6 +846,10 @@ void setGpuDevice(std::shared_ptr<GpuDevice> device) {
     t_uncollectedBufferBytes = 0;
 }
 
+std::shared_ptr<GpuDevice> gpuDevice() {
+    return t_device;
+}
+
 std::shared_ptr<const CompiledKernel> kernelOf(Value v) {
     KernelHandle* h = kernelHandle(v);
     return h ? h->kernel : nullptr;
