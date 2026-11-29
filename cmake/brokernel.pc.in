@@ -1,0 +1,11 @@
+prefix=@BROKERNEL_PC_PREFIX@
+libdir=@BROKERNEL_PC_LIBDIR@
+includedir=@BROKERNEL_PC_INCLUDEDIR@
+
+Name: brokernel
+Description: Portable GPU/CPU kernel language frontend compiling via brass
+Version: @PROJECT_VERSION@
+Requires: brass
+Cflags: -I${includedir}
+Libs: -L${libdir} -lbrokernel
+Libs.private: @BROKERNEL_PC_LIBS_PRIVATE@

@@ -1,10 +1,12 @@
 cmake_minimum_required(VERSION 3.24)
-project(brokernel LANGUAGES CXX)
+project(brokernel VERSION 0.1.0 LANGUAGES C CXX)
 
-# Dependencies (cmake/bro_deps.cmake): an outer project's target wins, else the
-# ../<name> working tree beside the top-level project, else the head of its main,
-# fetched at configure.
+# Dependencies (cmake/bro_deps.cmake): an existing target (e.g. from bro or
+# find_package(brass CONFIG)) wins, else ../<name> beside the project, else
+# the head of its main, fetched at configure.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/bro_deps.cmake)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,18 +19,36 @@ endif()
 option(BROKERNEL_BUILD_TESTS "Build the brokernel test suite" ${PROJECT_IS_TOP_LEVEL})
 option(BROKERNEL_BUILD_BENCH "Build the brokernel hill-climb benchmark harness" ${PROJECT_IS_TOP_LEVEL})
 option(BROKERNEL_BUILD_TOOLS "Build brokernel CLI tools" ${PROJECT_IS_TOP_LEVEL})
+option(BROKERNEL_BUILD_SHARED "Build the shared brokernel library" OFF)
+option(BROKERNEL_INSTALL "Enable CMake install targets" ${PROJECT_IS_TOP_LEVEL})
 
 # brass: the code generator kernels lower into (MIR -> SPIR-V for the GPU,
-# x64 / arm64 for the CPU).
-bro_dependency(brass GITHUB wlejon/brass)
+# x64 / arm64 for the CPU). Try pre-installed find_package(brass) first, then
+# fall back to bro_dependency (sibling tree or FetchContent).
+set(_brokernel_brass_from_dep OFF)
+if(NOT TARGET brass::brass AND NOT TARGET brass)
+    find_package(brass CONFIG QUIET)
+endif()
+if(NOT TARGET brass::brass AND NOT TARGET brass)
+    bro_dependency(brass GITHUB wlejon/brass
+        OPTIONS BRASS_INSTALL=${BROKERNEL_INSTALL} BRASS_BUILD_TESTS=OFF BRASS_BUILD_TOOLS=OFF)
+    set(_brokernel_brass_from_dep ON)
+endif()
+
+if(TARGET brass::brass)
+    set(_brokernel_brass_target brass::brass)
+else()
+    set(_brokernel_brass_target brass)
+endif()
 
 if(BROKERNEL_BUILD_TESTS OR BROKERNEL_BUILD_BENCH)
     bro_dependency(FastNoise2 GITHUB wlejon/FastNoise2 TARGET FastNoise
         OPTIONS FASTNOISE2_TOOLS=OFF FASTNOISE2_TESTS=OFF FASTNOISE2_UTILITY=OFF)
 endif()
 
-add_library(brokernel STATIC
+set(BROKERNEL_SOURCES
     src/brokernel.cpp
+    src/brokernel_c.cpp
     src/runtime_gpu.cpp
     src/ast_cache.cpp
     src/compile_cache.cpp
@@ -71,26 +91,53 @@ add_library(brokernel STATIC
     src/lowering_telemetry.cpp
     src/lowering_texture.cpp
 )
+
+add_library(brokernel STATIC ${BROKERNEL_SOURCES})
 add_library(brokernel::brokernel ALIAS brokernel)
-target_include_directories(brokernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(brokernel PUBLIC brass)
+target_include_directories(brokernel
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_link_libraries(brokernel PUBLIC ${_brokernel_brass_target})
+if(APPLE)
+    target_link_libraries(brokernel PUBLIC $<$<LINK_LANGUAGE:C>:-lc++>)
+elseif(UNIX)
+    target_link_libraries(brokernel PUBLIC $<$<LINK_LANGUAGE:C>:-lstdc++>)
+endif()
+target_compile_features(brokernel PUBLIC cxx_std_20)
+
+if(BROKERNEL_BUILD_SHARED)
+    add_library(brokernel_shared SHARED ${BROKERNEL_SOURCES})
+    add_library(brokernel::shared ALIAS brokernel_shared)
+    set_target_properties(brokernel_shared PROPERTIES
+        OUTPUT_NAME brokernel
+        EXPORT_NAME shared
+        MACOSX_RPATH ON
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
+    )
+    target_include_directories(brokernel_shared
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    )
+    target_compile_definitions(brokernel_shared PRIVATE BROKERNEL_BUILDING_SHARED)
+    if(WIN32)
+        target_compile_definitions(brokernel_shared PUBLIC BROKERNEL_SHARED)
+    endif()
+    target_link_libraries(brokernel_shared PRIVATE ${_brokernel_brass_target})
+    target_compile_features(brokernel_shared PUBLIC cxx_std_20)
+endif()
 
 # --- The bronze JavaScript API (bro.kernel) ---
 # Off unless asked for: bro, the one consumer that wants it, forces
 # BROKERNEL_ENABLE_API ON, so nothing else needs bronze checked out.
 option(BROKERNEL_ENABLE_API "Build the bronze JavaScript API (bro.kernel)" OFF)
 if(BROKERNEL_ENABLE_API)
-    # bronze (with brass, its code generator) through cmake/bro_deps.cmake: an
-    # outer project's target, else ../bronze beside the top-level project, else
-    # the head of its main, fetched at configure.
     bro_dependency(bronze GITHUB wlejon/bronze TARGET bronze_runtime_shared
                    OPTIONS BRONZE_BUILD_SHARED_RUNTIME=ON BRONZE_BUILD_TESTS=OFF)
     add_subdirectory(src/api)
-endif()
-
-if(BROKERNEL_BUILD_TESTS)
-    enable_testing()
-    add_subdirectory(tests)
 endif()
 
 if(BROKERNEL_BUILD_TOOLS)
@@ -113,4 +160,86 @@ if(BROKERNEL_BUILD_BENCH)
     if(MSVC)
         target_compile_options(bench_hillclimb PRIVATE /W4 /permissive- /utf-8)
     endif()
+endif()
+
+if(BROKERNEL_INSTALL)
+    set(_brokernel_install_targets brokernel)
+    if(BROKERNEL_BUILD_SHARED)
+        list(APPEND _brokernel_install_targets brokernel_shared)
+    endif()
+
+    install(TARGETS ${_brokernel_install_targets}
+        EXPORT brokernelTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+
+    if(BROKERNEL_BUILD_TOOLS)
+        install(TARGETS brokernel-check
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
+
+    # api.h is an in-tree bridge to src/api/api.h (for bro); exclude from standalone install
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/brokernel"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        PATTERN "api.h" EXCLUDE)
+
+    install(EXPORT brokernelTargets
+        FILE brokernelTargets.cmake
+        NAMESPACE brokernel::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/brokernel")
+
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/brokernelConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/brokernelConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/brokernel")
+
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/brokernelConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion)
+
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/brokernelConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/brokernelConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/brokernel")
+
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        set(BROKERNEL_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+        set(BROKERNEL_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        file(RELATIVE_PATH _bk_pc_rel "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
+        string(REGEX REPLACE "/$" "" _bk_pc_rel "${_bk_pc_rel}")
+        set(BROKERNEL_PC_PREFIX "\${pcfiledir}/${_bk_pc_rel}")
+        set(BROKERNEL_PC_LIBDIR "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        set(BROKERNEL_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+    else()
+        set(BROKERNEL_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+    endif()
+    set(BROKERNEL_PC_LIBS_PRIVATE "")
+    if(APPLE)
+        set(BROKERNEL_PC_LIBS_PRIVATE "-lc++")
+    elseif(UNIX)
+        set(BROKERNEL_PC_LIBS_PRIVATE "-lstdc++ -lm")
+    endif()
+
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/brokernel.pc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/brokernel.pc"
+        @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/brokernel.pc"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+
+    if(_brokernel_brass_from_dep)
+        set(_brokernel_brass_bin_dir "${FETCHCONTENT_BASE_DIR}/brass-build")
+        install(CODE "if(NOT CMAKE_INSTALL_LOCAL_ONLY AND EXISTS \"${_brokernel_brass_bin_dir}/cmake_install.cmake\")\n  include(\"${_brokernel_brass_bin_dir}/cmake_install.cmake\")\nendif()")
+    endif()
+endif()
+
+if(BROKERNEL_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
 endif()

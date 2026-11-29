@@ -228,6 +228,18 @@ cmake --build build-release
 ctest --test-dir build-release --output-on-failure
 ```
 
+## Embedding & Packaging
+
+`brokernel` exposes both a C++20 API (`brokernel/brokernel.h`) and a pure-C11 API (`brokernel/brokernel_c.h`), with `BROKERNEL_ENABLE_API` defaulting to `OFF` so standalone consumers have no JS runtime dependency. It installs CMake config files (`find_package(brokernel CONFIG REQUIRED)`), a relocatable `pkg-config` file (`brokernel.pc`), and an optional shared library (`-DBROKERNEL_BUILD_SHARED=ON`):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 4
+cmake --install build --prefix /opt/brokernel
+```
+
+See [`docs/embedding.md`](docs/embedding.md) and [`examples/`](examples/).
+
 ## License
 
 MIT (see `LICENSE`).
