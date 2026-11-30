@@ -863,6 +863,45 @@ static void test_lowering_quirks_parity() {
     assert(or_count[0] == expected_or_count);
 }
 
+// An 8-lane value updated inside a uniform branch reaches the join whole: the
+// branch's block-argument copy moves all 32 bytes (it once moved 16, so lanes
+// 4..7 kept whatever the register held before; creature-lab's ground came out
+// as the branch's increment alone on the CPU).
+static void test_tan_then_branch_update() {
+    const char* src = R"(
+        @kernel fn k_tan_branch(env: read_store<f32, 1>, xs: read_store<f32, 1>,
+                                out: write_store<f32, 1>, g: grid<1>) {
+            let x = xs[g.x()];
+            var h: f32 = tan(env[0]) * x;
+            if (env[1] > 0.0) {
+                h += env[1] * 1.6;
+            }
+            out.write(h);
+        }
+    )";
+    auto res = compile_source(src, "tan_branch.bk");
+    if (!res.ok) std::cerr << res.error_message() << "\n";
+    assert(res.ok);
+    const auto* k = res.find_kernel("k_tan_branch");
+    assert(k != nullptr);
+
+    const uint32_t W = 29;
+    std::vector<float> env = {0.2094f, 0.06f};
+    std::vector<float> xs(W), out(W, 0.0f);
+    for (uint32_t i = 0; i < W; ++i) xs[i] = -30.0f + 2.1f * static_cast<float>(i);
+    std::vector<KernelArg> args = {KernelArg::store(env), KernelArg::store(xs), KernelArg::store(out)};
+    auto rep = k->compare_cpu_gpu(GridShape(W), args, 1e-4, 1e-4);
+    if (!rep.ok) std::cerr << "k_tan_branch parity failed: " << rep.message << "\n";
+    for (uint32_t i = 0; i < W; ++i) {
+        const float want = std::tan(env[0]) * xs[i] + env[1] * 1.6f;
+        if (std::fabs(out[i] - want) > 1e-3f) {
+            std::cerr << "k_tan_branch: x " << xs[i] << " got " << out[i] << " want " << want << "\n";
+            assert(false);
+        }
+    }
+    assert(rep.ok);
+}
+
 static void test_vector_and_matrix_constants_parity() {
     const char* src = R"(
         const AXIS: vec3<f32> = vec3<f32>(1.0, 0.45, -0.5);
@@ -992,6 +1031,7 @@ int main() {
     test_assignment_targets_parity();
     test_atomics_parity();
     test_lowering_quirks_parity();
+    test_tan_then_branch_update();
     test_vector_and_matrix_constants_parity();
     test_matrix_linear_algebra_parity();
     std::cout << "test_cpu_gpu_parity: ALL PASSED\n";
