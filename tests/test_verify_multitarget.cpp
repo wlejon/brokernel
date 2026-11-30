@@ -280,6 +280,33 @@ static void test_formal_verify_and_multitarget() {
         CHECK(!tampered.verify_proof_receipt(&t_err));
     }
 
+    // Verify proof-guided GPU optimization on non-negative integer arithmetic & clamping.
+    {
+        const char* pg_src = R"(
+            @kernel fn pg_fold(g: grid1d, inp: read_store<f32, 1>, out: rw_store<f32, 1>) {
+                let tid: i32 = g.x();
+                let safe_tid: i32 = max(tid, 0);
+                let bucket: i32 = safe_tid / 4;
+                let rem: i32 = safe_tid % 4;
+                let idx: i32 = bucket * 4 + rem;
+                out[tid] = inp[idx];
+            }
+        )";
+        CompileOptions pg_opts;
+        pg_opts.emit_spirv = true;
+        pg_opts.harden_sandbox = true;
+        pg_opts.optimize_gpu_mir = true;
+        pg_opts.opt_level = 2;
+        auto pg_res = compile_source(pg_src, "verify_proof_guided.bk", pg_opts);
+        CHECK(pg_res.ok);
+        const CompiledKernel* pgk = pg_res.find_kernel("pg_fold");
+        CHECK(pgk != nullptr);
+        CHECK(pgk->verify().memory_safe);
+        const KernelSandboxReport pgsb = pgk->verify_sandbox();
+        CHECK(pgsb.passed);
+        CHECK(pgk->verify_proof_receipt());
+    }
+
     set_compile_cache(CompileCacheConfig{});
     fs::remove_all(tmp_dir);
     std::printf("test_formal_verify_and_multitarget OK\n");

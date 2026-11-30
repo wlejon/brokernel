@@ -217,6 +217,10 @@ CompileResult Compiler::compile_uncached(
                 gpu_opts.enable_superopt = (opts.opt_level >= 3);
                 gpu_opts.enable_gpu_superopt = (opts.opt_level >= 3);
                 gpu_opts.enable_smt_guard_elim = (opts.opt_level >= 3);
+                const brass::verify::GpuKernelContract gpu_contract =
+                    ck.build_gpu_contract(lowered.gpu_function);
+                gpu_opts.enable_proof_guided_opt = true;
+                gpu_opts.contract = &gpu_contract;
                 brass::optimize_gpu_function(*lowered.gpu_function, *lowered.gpu_module, gpu_opts);
                 res.timings.gpu_opt_ms += ms_since(t_opt0, clock::now());
             }

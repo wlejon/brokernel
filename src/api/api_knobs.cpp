@@ -174,9 +174,41 @@ Value js_kernelVerifySandbox(Value self, std::span<const Value>) {
     out.set("collectivesProven", static_cast<double>(rep.collectives_proven));
     out.set("clampedGlobalLoads", static_cast<double>(rep.clamped_global_loads));
     out.set("clampedGlobalStores", static_cast<double>(rep.clamped_global_stores));
+    out.set("skippedProvenAccesses", static_cast<double>(rep.skipped_proven_accesses));
     out.set("loopsFuelInstrumented", static_cast<double>(rep.loops_fuel_instrumented));
+    out.set("hasProofReceipt", rep.proof_receipt.has_value());
+    if (rep.proof_receipt.has_value()) {
+        const auto& r = *rep.proof_receipt;
+        ev::ObjectBuilder rb;
+        rb.set("schemaVersion", static_cast<double>(r.schema_version));
+        rb.set("isPureProven", r.is_pure_proven());
+        rb.set("memoryStatus", static_cast<double>(r.memory_status));
+        rb.set("barrierStatus", static_cast<double>(r.barrier_status));
+        rb.set("hardeningTier", static_cast<double>(r.hardening_tier));
+        rb.set("globalAccessesProven", static_cast<double>(r.global_accesses_proven));
+        rb.set("sharedAccessesProven", static_cast<double>(r.shared_accesses_proven));
+        rb.set("alignmentsProven", static_cast<double>(r.alignments_proven));
+        rb.set("barriersProven", static_cast<double>(r.barriers_proven));
+        rb.set("clampedAccesses", static_cast<double>(r.clamped_accesses));
+        out.set("proofReceipt", rb.get());
+    } else {
+        out.set("proofReceipt", ev::null());
+    }
     out.set("violations", violArr.get());
     out.set("diagnostic", rep.diagnostic);
+    return out.get();
+}
+
+Value js_kernelVerifyProofReceipt(Value self, std::span<const Value>) {
+    KernelHandle* h = kernelHandle(self);
+    if (!h || !h->kernel) {
+        return ev::throwTypeError("Kernel.verifyProofReceipt: invalid receiver");
+    }
+    std::string err;
+    const bool valid = h->kernel->verify_proof_receipt(&err);
+    ev::ObjectBuilder out;
+    out.set("valid", valid);
+    out.set("diagnostic", valid ? "proof receipt valid" : err);
     return out.get();
 }
 
@@ -400,6 +432,7 @@ void finishKernelTelemetry(KernelHandle& h, bool gpu) {
 void decorateKernelTargetExtras(ev::ObjectBuilder& b) {
     b.def("verify", 0, js_kernelVerify);
     b.def("verifySandbox", 0, js_kernelVerifySandbox);
+    b.def("verifyProofReceipt", 0, js_kernelVerifyProofReceipt);
     b.def("prove", 1, js_kernelProve);
     b.def("setTelemetry", 1, js_kernelSetTelemetry);
     b.accessor("telemetrySlots", [](Value self, std::span<const Value>) -> Value {

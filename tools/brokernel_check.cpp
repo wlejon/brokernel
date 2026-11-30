@@ -27,12 +27,21 @@ struct VerifyEntry {
     brokernel::KernelVerifyReport report;
 };
 
+struct SandboxEntry {
+    std::string kernel;
+    bool ok = false;
+    bool receipt_valid = false;
+    std::string receipt_error;
+    brokernel::KernelSandboxReport report;
+};
+
 struct ModuleCheckOutcome {
     std::string file;
     bool ok = false;
     std::vector<std::string> kernels;
     std::vector<brokernel::Diagnostic> diagnostics;
     std::vector<VerifyEntry> verify;
+    std::vector<SandboxEntry> sandbox;
 };
 
 void printUsage(std::ostream& os) {
@@ -42,6 +51,7 @@ void printUsage(std::ostream& os) {
        << "  -I <dir>                   Add module search path (repeatable)\n"
        << "  --resolve <prefix>=<dir>   Map <prefix>::name to <dir>/<name>.bk (repeatable)\n"
        << "  --verify                   Verify Compute SPIR-V safety & barrier uniformity\n"
+       << "  --sandbox                  Harden Compute sandbox & verify proof receipts\n"
        << "  --no-spirv                 Lex/parse/sema check only (skip SPIR-V & CPU codegen)\n"
        << "  --enable-checks            Compile with runtime check() instrumentation\n"
        << "  --dump-mir                 Print each GPU build's MIR (the function SPIR-V is made from)\n"
@@ -252,7 +262,31 @@ void printJsonReport(
             if (vi + 1 < m.verify.size()) os << ",";
             os << "\n";
         }
-        os << (m.verify.empty() ? "" : "      ") << "]\n"
+        os << (m.verify.empty() ? "" : "      ") << "],\n"
+           << "      \"sandbox\": [";
+        if (!m.sandbox.empty()) os << "\n";
+        for (size_t si = 0; si < m.sandbox.size(); ++si) {
+            const auto& s = m.sandbox[si];
+            os << "        {\"kernel\": \"" << jsonEscape(s.kernel) << "\""
+               << ", \"ok\": " << (s.ok ? "true" : "false")
+               << ", \"passed\": " << (s.report.passed ? "true" : "false")
+               << ", \"hardeningTier\": " << static_cast<int>(s.report.hardening_tier)
+               << ", \"skippedProvenAccesses\": " << s.report.skipped_proven_accesses
+               << ", \"clampedGlobalLoads\": " << s.report.clamped_global_loads
+               << ", \"clampedGlobalStores\": " << s.report.clamped_global_stores
+               << ", \"loopsFuelInstrumented\": " << s.report.loops_fuel_instrumented
+               << ", \"hasProofReceipt\": " << (s.report.proof_receipt.has_value() ? "true" : "false")
+               << ", \"receiptValid\": " << (s.receipt_valid ? "true" : "false")
+               << ", \"violations\": [";
+            for (size_t ui = 0; ui < s.report.violations.size(); ++ui) {
+                if (ui > 0) os << ", ";
+                os << "\"" << jsonEscape(s.report.violations[ui]) << "\"";
+            }
+            os << "], \"diagnostic\": \"" << jsonEscape(s.report.diagnostic) << "\"}";
+            if (si + 1 < m.sandbox.size()) os << ",";
+            os << "\n";
+        }
+        os << (m.sandbox.empty() ? "" : "      ") << "]\n"
            << "    }";
         if (i + 1 < outcomes.size()) os << ",";
         os << "\n";
@@ -268,6 +302,7 @@ int main(int argc, char** argv) {
     std::vector<ResolveMapping> resolvers;
     std::vector<std::string> inputs;
     bool verify = false;
+    bool sandbox = false;
     bool no_spirv = false;
     bool enable_checks = false;
     bool json = false;
@@ -285,6 +320,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify") {
             verify = true;
+            continue;
+        }
+        if (arg == "--sandbox") {
+            sandbox = true;
             continue;
         }
         if (arg == "--no-spirv") {
@@ -454,6 +493,9 @@ int main(int argc, char** argv) {
         if (enable_checks) {
             opts.enable_checks = true;
         }
+        if (sandbox && !no_spirv) {
+            opts.harden_sandbox = true;
+        }
         opts.profile = profile;
 
         brokernel::CompileResult res = compiler.compile_file(file, opts);
@@ -511,6 +553,28 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (out.ok && sandbox && !no_spirv) {
+            for (const auto& k : res.kernels) {
+                if (k.stage != brokernel::Stage::Compute || k.spirv.words.empty()) continue;
+                SandboxEntry se;
+                se.kernel = k.name;
+                se.report = k.verify_sandbox();
+                se.receipt_valid = k.verify_proof_receipt(&se.receipt_error);
+                se.ok = se.report.passed && se.receipt_valid;
+                if (!se.ok) out.ok = false;
+                if (!json) {
+                    std::cout << baseName(out.file) << ": " << se.kernel
+                              << ": sandbox " << (se.ok ? "passed" : "failed")
+                              << " (tier=" << static_cast<int>(se.report.hardening_tier)
+                              << ", skipped=" << se.report.skipped_proven_accesses
+                              << ", clamped=" << (se.report.clamped_global_loads + se.report.clamped_global_stores)
+                              << ", fuel=" << se.report.loops_fuel_instrumented
+                              << ", receipt=" << (se.receipt_valid ? "valid" : "invalid") << ")\n";
+                }
+                out.sandbox.push_back(std::move(se));
+            }
+        }
+
         if (out.ok) {
             ++passed;
         } else {
@@ -525,6 +589,19 @@ int main(int argc, char** argv) {
                                   << (ve.report.diagnostic.empty() ? "verification violation" : ve.report.diagnostic)
                                   << "\n";
                         for (const auto& v : ve.report.violations) {
+                            std::cerr << "  - " << v << "\n";
+                        }
+                    }
+                }
+                for (const auto& se : out.sandbox) {
+                    if (!se.ok) {
+                        std::cerr << out.file << ": sandbox failed for kernel '" << se.kernel << "': "
+                                  << (se.report.diagnostic.empty() ? se.receipt_error : se.report.diagnostic)
+                                  << "\n";
+                        if (!se.receipt_error.empty()) {
+                            std::cerr << "  - receipt: " << se.receipt_error << "\n";
+                        }
+                        for (const auto& v : se.report.violations) {
                             std::cerr << "  - " << v << "\n";
                         }
                     }
