@@ -79,6 +79,7 @@ CompileResult Compiler::compile_uncached(
     }
     checked->enable_probes = opts.enable_probes;
     checked->enable_fragment_probes = opts.enable_fragment_probes;
+    checked->profile = opts.profile;
     checked->enable_checks = opts.enable_checks;
     checked->trap_non_finite = opts.trap_non_finite;
 
@@ -171,6 +172,7 @@ CompileResult Compiler::compile_uncached(
         ck.probes = fn->probes;
         ck.probes_compiled = opts.enable_probes && !fn->probes.empty();
         ck.check_labels = std::move(lowered.check_labels);
+        ck.profile_functions = std::move(lowered.profile_functions);
         ck.checks_compiled = opts.enable_checks;
         ck.trap_non_finite_compiled = opts.trap_non_finite;
         if (!opts.enable_probes && !fn->probes.empty()) ck.build_probed_variant = detail::probed_variant_builder(res, ck.name);

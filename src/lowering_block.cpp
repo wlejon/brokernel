@@ -400,6 +400,76 @@ void MirBodyLowerer::emit_probe(uint32_t probe_idx, const Type& val_type, const 
     }
 }
 
+uint32_t MirBodyLowerer::profile_slot(const std::string& name) {
+    auto& names = *profile_names;
+    for (uint32_t i = 0; i < names.size(); ++i) {
+        if (names[i] == name) return i;
+    }
+    if (names.size() + 1 >= kMaxProfileSlots) {
+        // The last slot takes every function past the others.
+        if (names.size() + 1 == kMaxProfileSlots) names.push_back("(other)");
+        return kMaxProfileSlots - 1;
+    }
+    names.push_back(name);
+    const uint32_t slot = static_cast<uint32_t>(names.size() - 1);
+    // Its sums start at zero, in the entry block (where the memory is made),
+    // so they hold on every path to the flush.
+    brass::Builder& raw = b.builder();
+    brass::BasicBlock* saved = raw.current_block();
+    brass::BasicBlock* entry = raw.current_function()->entry_block();
+    if (brass::Instruction* term = entry->terminator()) raw.position_before(term);
+    else raw.position_at_end(entry);
+    brass::Value* zero = raw.build_iconst_i32(0);
+    for (int32_t w = 0; w < 3; ++w) {
+        raw.build_store(brass::Type::i32(), profile_mem, static_cast<int32_t>((slot * 3 + w) * 4), zero);
+    }
+    raw.position_at_end(saved);
+    return slot;
+}
+
+brass::Value* MirBodyLowerer::profile_clock() {
+    // The subgroup's clock (OpReadClockKHR, subgroup scope): its low word,
+    // since one function's span fits it.
+    return b.build_trunc_i32(b.build_call("ptx_clock64", brass::Type::i64()));
+}
+
+void MirBodyLowerer::profile_add(uint32_t slot, int64_t parent, brass::Value* start) {
+    brass::Value* cycles = b.build_sub(profile_clock(), start);
+    auto bump = [&](uint32_t s, int32_t w, brass::Value* v) {
+        const int32_t off = static_cast<int32_t>((s * 3) * 4) + w * 4;
+        b.builder().build_store(brass::Type::i32(), profile_mem, off,
+                                b.build_add(b.build_load(brass::Type::i32(), profile_mem, off), v));
+    };
+    bump(slot, 0, cycles);
+    bump(slot, 2, b.build_iconst_i32(1));
+    if (parent >= 0) bump(static_cast<uint32_t>(parent), 1, cycles);
+}
+
+void MirBodyLowerer::profile_flush() {
+    // The subgroup's sums, added by one lane: (lo, hi) words with a carry.
+    constexpr uint32_t kSet = 4, kBinding = 23;
+    const uint32_t slots = static_cast<uint32_t>(profile_names->size());
+    std::vector<brass::Value*> sums;
+    sums.reserve(slots * 3);
+    for (uint32_t i = 0; i < slots * 3; ++i) {
+        brass::Value* v = b.build_load(brass::Type::i32(), profile_mem, static_cast<int32_t>(i * 4));
+        sums.push_back(b.build_call("spirv_subgroup_add_i32", brass::Type::i32(), {v}));
+    }
+    brass::Value* lane = b.build_call("spirv_subgroup_local_id", brass::Type::i32());
+    brass::Value* first = b.build_call("spirv_subgroup_broadcast_first_i32", brass::Type::i32(), {lane});
+    lower_branch(b.build_eq(lane, first), [&] {
+        for (uint32_t i = 0; i < slots * 3; ++i) {
+            const uint32_t s = i / 3, w = i % 3;
+            const int32_t off = static_cast<int32_t>((s * kProfileSlotWords + w * 2) * 4);
+            brass::Value* v = sums[i];
+            brass::Value* old = kb.buffer_atomic_add_u32(kSet, kBinding, b.build_iconst_i32(off), v);
+            lower_branch(b.build_ult(b.build_add(old, v), old), [&] {
+                kb.buffer_atomic_add_u32(kSet, kBinding, b.build_iconst_i32(off + 4), b.build_iconst_i32(1));
+            }, {});
+        }
+    }, {});
+}
+
 uint32_t MirBodyLowerer::uniform_bytes(const CheckedParam& param) const {
     if (!param.type.is_uniform()) return 0;
     return round_up(block_layout(param.type.element_type(), true).size, 16);

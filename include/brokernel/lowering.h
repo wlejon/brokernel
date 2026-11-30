@@ -45,6 +45,11 @@ struct KernelParamInfo {
     uint32_t image_format = 0;         // For Image: the SPIR-V ImageFormat
 };
 
+/// A profiled stage's buffer (CompiledKernel::profile_functions): u32 words
+/// per slot, and the slots it has (the last takes every function past them).
+constexpr uint32_t kProfileSlotWords = 8;
+constexpr uint32_t kMaxProfileSlots = 128;
+
 struct LoweredKernelMir {
     std::unique_ptr<brass::Module> gpu_module;
     brass::Function* gpu_function = nullptr;
@@ -64,7 +69,8 @@ struct LoweredKernelMir {
     uint32_t probe_if_out_mir_index = UINT32_MAX; // Index of __probe_if_buf in GPU MIR params
     uint32_t check_out_mir_index = UINT32_MAX;    // Index of __check_buf in GPU MIR params
     std::vector<std::string> check_labels;
-    uint32_t cpu_shared_bytes = 0;              // Total workgroup shared memory bytes needed on CPU
+    std::vector<std::string> profile_functions;  // CompiledKernel::profile_functions
+    uint32_t cpu_shared_bytes = 0;             // Total workgroup shared memory bytes needed on CPU
     bool uses_barriers_or_shared = false;       // Needs workgroup fiber runner on CPU
 };
 

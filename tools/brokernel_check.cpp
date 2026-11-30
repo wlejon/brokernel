@@ -47,6 +47,8 @@ void printUsage(std::ostream& os) {
        << "  --dump-mir                 Print each GPU build's MIR (the function SPIR-V is made from)\n"
        << "  --costs                    Print each GPU build's MIR instructions by source function\n"
        << "                             (self, and total with what it inlines; a loop body counts once)\n"
+       << "  --profile                  Compile fragment stages timed by source function (subgroup clock\n"
+       << "                             into set 4 binding 23), as scene.profileShaders runs them\n"
        << "  --prove                    Prove each GPU build's values: NaN / infinity / division by zero /\n"
        << "                             float-to-int sites (with counterexample inputs), output ranges\n"
        << "  --bound <name>=<lo>:<hi>   Domain of an input for --prove (a parameter, a leaf such as v.uv.x,\n"
@@ -271,6 +273,7 @@ int main(int argc, char** argv) {
     bool json = false;
     bool dump_mir = false;
     bool costs = false;
+    bool profile = false;
     bool prove = false;
     brokernel::KernelProveOptions prove_opts;
 
@@ -302,6 +305,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--costs") {
             costs = true;
+            continue;
+        }
+        if (arg == "--profile") {
+            profile = true;
             continue;
         }
         if (arg == "--prove") {
@@ -447,6 +454,7 @@ int main(int argc, char** argv) {
         if (enable_checks) {
             opts.enable_checks = true;
         }
+        opts.profile = profile;
 
         brokernel::CompileResult res = compiler.compile_file(file, opts);
         ModuleCheckOutcome out;

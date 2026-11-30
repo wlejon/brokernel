@@ -220,6 +220,7 @@ struct CheckedModule {
     std::vector<std::string> exported_functions;
     bool enable_probes = false;
     bool enable_fragment_probes = false;
+    bool profile = false;
     bool enable_checks = false;
     bool trap_non_finite = false;
     // Module-level resources at descriptors (`@binding(s, b) var name: T;`),

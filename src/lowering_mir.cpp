@@ -791,7 +791,19 @@ LoweredKernelMir lower_kernel_to_mir(
             b.build_br_if(in_bounds, body_bb, done_bb);
             b.position_at_end(body_bb);
         }
+        brass::Value* prof_start = nullptr;
+        if (mod.profile && fn.stage == Stage::Fragment) {
+            lowerer.profiling = true;
+            lowerer.profile_names = &out.profile_functions;
+            lowerer.profile_mem = lowerer.alloc_entry_slot(kMaxProfileSlots * 3 * 4, 4);
+            lowerer.profile_active = lowerer.profile_slot(fn.source_name.empty() ? fn.name : fn.source_name);
+            prof_start = lowerer.profile_clock();
+        }
         lowerer.lower_stmt_list(fn.body);
+        if (prof_start) {
+            lowerer.profile_add(0, -1, prof_start);
+            lowerer.profile_flush();
+        }
         for (size_t i = 0; i < out.param_infos.size(); ++i) {
             out.param_infos[i].grid_cover_dim = lowerer.grid_cover[i];
         }

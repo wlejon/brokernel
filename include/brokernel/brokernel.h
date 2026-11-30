@@ -271,6 +271,9 @@ struct CompileOptions {
     int opt_level = 2;
     bool enable_probes = false;
     bool enable_fragment_probes = false;
+    /// A fragment stage times its source functions with the subgroup clock
+    /// (VK_KHR_shader_clock): see CompiledKernel::profile_functions.
+    bool profile = false;
     bool enable_checks = false;
     bool trap_non_finite = false;
     bool runtime_knobs = false;
@@ -439,6 +442,16 @@ public:
     // function's total is the stage's whole count.
     struct FunctionCost { std::string name; uint32_t self = 0; uint32_t total = 0; };
     std::vector<FunctionCost> function_costs;
+    // A profiled fragment stage (CompileOptions::profile): the source
+    // function timed in each slot of its profile buffer (descriptor set 4,
+    // binding 23), the stage itself in slot 0. Each slot is 8 u32 words, as
+    // 64-bit (lo, hi) pairs: the lane-cycles spent in the function (the
+    // subgroup clock, summed over the lanes that ran it), the lane-cycles of
+    // those in the functions it called, and its visits by a lane. A lane
+    // sums its own; one lane of each subgroup adds the subgroup's at the
+    // stage's end. kProfileSlotWords / kMaxProfileSlots (lowering.h) give
+    // the layout.
+    std::vector<std::string> profile_functions;
     // The code compiled, hashed: its SPIR-V, or for a kernel with no GPU
     // build its lowered CPU functions (before they are built). Two compiles
     // with one hash are the same kernel (bro.kernel.reload's `kernels`).

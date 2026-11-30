@@ -110,6 +110,11 @@ rapid world iteration by a coding agent:
   - `--costs` prints each GPU build's MIR instructions by source function
     (`CompiledKernel::function_costs`): `self` for its own body, `total` with
     what it inlines. A loop body counts once, so it is code size, not time.
+  - `--profile` compiles fragment stages as `CompileOptions::profile` builds
+    them: each inlined call timed by the subgroup clock, the lane's sums kept
+    in private memory, one lane of each subgroup adding the subgroup's into
+    set 4 binding 23 at the end (`CompiledKernel::profile_functions` names the
+    slots). bro's `scene.profileShaders` runs and reads them.
   - `--prove` runs `CompiledKernel::prove` (brass's MIR value prover over the
     GPU build) on every GPU build, compute, vertex and fragment (a fragment's
     `dpdx` / `dpdy` and `frag_coord` are bounded inputs, `--bound dpdx=lo:hi`):

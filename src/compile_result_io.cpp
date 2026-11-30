@@ -218,6 +218,7 @@ void put(ByteWriter& w, const CompiledKernel& k) {
         w.u32(c.self);
         w.u32(c.total);
     });
+    put_strings(w, k.profile_functions);
     w.u64(k.code_hash);
     w.boolean(k.probes_compiled);
     put_strings(w, k.check_labels);
@@ -298,6 +299,7 @@ void get_kernel(ByteReader& r, CompiledKernel& k, uint8_t& had_cpu) {
         c.total = r.u32();
         return c;
     });
+    get_strings(r, k.profile_functions);
     k.code_hash = r.u64();
     k.probes_compiled = r.boolean();
     get_strings(r, k.check_labels);
@@ -456,6 +458,7 @@ void encode_options(const CompileOptions& o, ByteWriter& w) {
     w.i32(o.opt_level);
     w.boolean(o.enable_probes);
     w.boolean(o.enable_fragment_probes);
+    w.boolean(o.profile);
     w.boolean(o.enable_checks);
     w.boolean(o.trap_non_finite);
     w.boolean(o.runtime_knobs);

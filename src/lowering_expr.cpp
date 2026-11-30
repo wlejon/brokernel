@@ -27,6 +27,8 @@ ValueList MirBodyLowerer::lower_inlined_call(
     // (CompiledKernel::function_costs).
     brass::Builder& bld = kb.builder();
     const brass::DebugLoc saved_loc = bld.current_loc();
+    uint32_t prof_slot = 0, prof_parent = 0;
+    brass::Value* prof_start = nullptr;
     if (brass::Module* m = bld.current_module()) {
         brass::DebugContext& dc = m->debug_context();
         const uint32_t file = dc.get_or_add_file(callee.module_name.empty() ? std::string("kernel.bk") : callee.module_name + ".bk");
@@ -38,6 +40,12 @@ ValueList MirBodyLowerer::lower_inlined_call(
             shown = callee.module_name + "::" + shown;
         const uint32_t scope = dc.record_inlined_scope(shown, saved_loc, saved_loc.inlined_at_id);
         bld.set_current_loc(brass::DebugLoc(file, 1, 0, scope));
+        if (profiling) {
+            prof_slot = profile_slot(shown);
+            prof_parent = profile_active;
+            profile_active = prof_slot;
+            prof_start = profile_clock();
+        }
     }
     active_return_type = callee.return_type;
     active_fn_name = callee.name;
@@ -62,6 +70,12 @@ ValueList MirBodyLowerer::lower_inlined_call(
         }
     }
     lower_stmt_list(callee.body);
+    if (prof_start) {
+        // A return in the callee is a flag its later statements test, so
+        // every path through it comes out here.
+        profile_add(prof_slot, prof_parent, prof_start);
+        profile_active = prof_parent;
+    }
     ValueList result;
     if (ret_val_var_id >= 0) {
         result = var_values[ret_val_var_id];

@@ -81,6 +81,20 @@ struct MirBodyLowerer {
     brass::Value* cpu_probe_ptr = nullptr;
     brass::Value* cpu_probe_active = nullptr;
     brass::Value* gpu_probe_ptr = nullptr;
+    // CompileOptions::profile, on a fragment stage's GPU build: each inlined
+    // call is timed with the subgroup clock into its function's slot
+    // (CompiledKernel::profile_functions), and its caller's child cycles.
+    // A lane sums its own in private memory (3 words a slot: cycles, child
+    // cycles, visits); profile_flush adds the subgroup's to the buffer.
+    bool profiling = false;
+    uint32_t profile_active = 0;                       // the slot of the function being lowered
+    std::vector<std::string>* profile_names = nullptr; // by slot
+    brass::Value* profile_mem = nullptr;
+    uint32_t profile_slot(const std::string& name);
+    brass::Value* profile_clock();
+    // Adds `start`..now to `slot`, and to `parent`'s child cycles (parent < 0: none).
+    void profile_add(uint32_t slot, int64_t parent, brass::Value* start);
+    void profile_flush();
     brass::Value* cpu_probe_if_ptr = nullptr;
     brass::Value* cpu_probe_if_active = nullptr;
     brass::Value* gpu_probe_if_ptr = nullptr;
