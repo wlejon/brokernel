@@ -224,6 +224,7 @@ void MirBodyLowerer::lower_loop(int broke_var_id, int cont_var_id, int counter_v
 }
 void MirBodyLowerer::lower_stmt(const Stmt* s) {
     if (!s) return;
+    LocScope loc_scope(*this, s->span);
     switch (s->kind) {
         case Stmt::Kind::Block:
             push_scope();

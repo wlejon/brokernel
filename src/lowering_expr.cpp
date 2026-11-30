@@ -79,8 +79,18 @@ ValueList MirBodyLowerer::lower_inlined_call(
     bld.set_current_loc(saved_loc);
     return result;
 }
+MirBodyLowerer::LocScope::LocScope(MirBodyLowerer& l, const SourceSpan& sp)
+    : bld(l.kb.builder()), saved(l.kb.builder().current_loc()) {
+    if (sp.start.line == 0) return;
+    brass::Module* m = bld.current_module();
+    if (!m) return;
+    const uint32_t file = sp.file.empty() ? saved.file_id : m->debug_context().get_or_add_file(sp.file);
+    bld.set_current_loc(brass::DebugLoc(file, sp.start.line, sp.start.column, saved.inlined_at_id));
+}
+
 ValueList MirBodyLowerer::lower_expr(const Expr* e) {
     if (!e) return {};
+    LocScope loc_scope(*this, e->span);
     if (e->is_runtime_knob) return lower_runtime_knob(e);
     switch (e->kind) {
         case Expr::Kind::IntLit: {

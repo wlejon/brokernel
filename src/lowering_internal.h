@@ -319,6 +319,17 @@ struct MirBodyLowerer {
     std::optional<ValueList> try_lower_df32_call(const Expr* e);
 
     ValueList lower_expr(const Expr* e);
+    // What a statement or expression builds carries its source position (the
+    // inlined scope it is in kept); the enclosing one's is restored after, so
+    // an operation built after its operands carries its own line.
+    struct LocScope {
+        brass::Builder& bld;
+        brass::DebugLoc saved;
+        LocScope(MirBodyLowerer& l, const SourceSpan& sp);
+        ~LocScope() { bld.set_current_loc(saved); }
+        LocScope(const LocScope&) = delete;
+        LocScope& operator=(const LocScope&) = delete;
+    };
     void emit_probe(uint32_t probe_idx, const Type& val_type, const ValueList& vals);
     // Runtime checks, trap_non_finite, and conditional probe_if (lowering_checks.cpp).
     uint32_t register_check_label(const std::string& label);

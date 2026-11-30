@@ -324,6 +324,77 @@ struct KernelSandboxReport {
     std::string diagnostic;
 };
 
+/// The values one input of CompiledKernel::prove may take: a float is finite
+/// and inside [lo, hi], an integer inside [lo, hi].
+struct KernelProveDomain {
+    double lo = -1e6;
+    double hi = 1e6;
+};
+
+struct KernelProveOptions {
+    /// Domains by name: a parameter's leaf ("cell", "origin.x", "v.uv.y"), a
+    /// whole parameter ("v": every leaf in it), or a store / buffer / texture
+    /// parameter, which bounds the floats read from it. A module resource's
+    /// reads are named by the field they read ("params.city.w", a buffer's
+    /// "segs[3].z" or "segs[i].z"), and bound by that name, the same without
+    /// its indices ("segs.z"), or any enclosing one ("params.city", "segs").
+    std::unordered_map<std::string, KernelProveDomain> bounds;
+    KernelProveDomain default_float{-1e6, 1e6};
+    KernelProveDomain default_int{-2147483648.0, 2147483647.0};
+    KernelProveDomain grid_extent{1.0, 16384.0};    // a grid kernel's width / height / depth
+    KernelProveDomain loaded_float{-1e6, 1e6};      // floats read from stores, buffers, textures
+    uint32_t loop_unroll_bound = 4;
+    uint32_t max_boxes = 256;
+    uint64_t query_timeout_ms = 200;
+    uint64_t total_timeout_ms = 10000;   // a kernel's queries; what is left after it is unknown
+};
+
+struct KernelProveInput {
+    std::string name;
+    double value = 0.0;
+};
+
+/// One place a kernel can make a NaN or an infinity, divide by zero, or
+/// convert a float that does not fit an integer.
+struct KernelProveSite {
+    std::string kind;     // "nan", "div-zero", "overflow", "int-div-zero", "float-to-int"
+    std::string status;   // "proven", "counterexample", "unknown"
+    std::string op;       // the MIR operation or the called function
+    std::string file;
+    uint32_t line = 0;
+    uint32_t column = 0;
+    /// The calls it was inlined through, innermost first: "sstep (terrain_produce.bk:66)".
+    std::vector<std::string> inlined;
+    std::vector<KernelProveInput> counterexample;   // the inputs that reach it
+    std::vector<double> operands;                   // its operands there
+    double result = 0.0;
+    std::string detail;
+};
+
+/// The range of a float the kernel returns or stores.
+struct KernelProveRange {
+    std::string name;     // "return", "return.y", or the store written ("out")
+    std::string file;
+    uint32_t line = 0;
+    double lo = 0.0;
+    double hi = 0.0;
+    bool may_be_nan = true;
+};
+
+struct KernelProveReport {
+    bool supported = false;
+    std::string diagnostic;
+    bool loops_truncated = false;     // a loop ran past loop_unroll_bound: its later iterations are unchecked
+    size_t sites = 0;
+    size_t proven = 0;
+    size_t counterexamples = 0;
+    size_t unknown = 0;
+    std::vector<KernelProveSite> findings;          // the sites not proven
+    std::vector<KernelProveRange> outputs;
+    std::vector<std::string> unmodelled_calls;
+    double ms = 0.0;
+};
+
 struct MslArtifact {
     std::string source;
     std::string entry_name;
@@ -418,6 +489,12 @@ public:
 
     KernelVerifyReport verify() const;
     KernelSandboxReport verify_sandbox() const;
+    /// Proves the GPU build's values over every input in the domains: which
+    /// operations can make a NaN or infinity from finite operands, divide by
+    /// zero, or convert an out-of-range float to an integer (a counterexample
+    /// input for each that can), and the range of every float it returns or
+    /// stores. A @compute kernel or function only (others report unsupported).
+    KernelProveReport prove(const KernelProveOptions& opts = {}) const;
     brass::GpuProverOptions build_gpu_prover_options(const brass::Function* mir_fn = nullptr) const;
     bool verify_dispatch_bounds(GridShape shape, std::span<const KernelArg> args, std::string* err = nullptr) const;
 

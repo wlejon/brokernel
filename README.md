@@ -106,6 +106,19 @@ rapid world iteration by a coding agent:
 - **Standalone CLI checker (`brokernel-check`).**
   - Type-checks and compiles `.bk` files or directories (`-I <dir>`,
     `--resolve <prefix>=<dir>`, `--verify`, `--no-spirv`, `--enable-checks`, `--json`).
+  - `--dump-mir` prints each compute build's GPU MIR.
+  - `--prove` runs `CompiledKernel::prove` (brass's MIR value prover over the
+    GPU build) on every compute build: each float operation that can make a
+    NaN or an infinity from finite operands, divide by zero, or convert a
+    float an integer cannot hold, and each integer division by zero, is
+    proven unreachable, shown with an input that reaches it (checked
+    concretely), or left unknown, by source line and inlined call chain; the
+    ranges of what the kernel returns or stores follow. Inputs are bounded:
+    `--bound name=lo:hi` (a parameter's leaf `origin.x`, a whole parameter, a
+    module resource's field `params.city.w`, a buffer's `segs.z`), `--floats
+    lo:hi` for unbounded float parameters, `--loaded lo:hi` for floats read
+    from buffers and textures (all default to ±1e6), `--unroll n` for loops.
+    A counterexample fails the file.
 
 ## Core execution model
 

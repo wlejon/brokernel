@@ -56,6 +56,7 @@ set(BROKERNEL_SOURCES
     src/compile_result_io.cpp
     src/kernel_report.cpp
     src/kernel_verify.cpp
+    src/kernel_prove.cpp
     src/runtime_cpu.cpp
     src/runtime_checks.cpp
     src/runtime_knobs.cpp

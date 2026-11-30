@@ -1,5 +1,8 @@
 #include "brokernel/brokernel.h"
 
+#include <brass/mir/module.hpp>
+#include <brass/mir/printer.hpp>
+
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -40,6 +43,15 @@ void printUsage(std::ostream& os) {
        << "  --verify                   Verify Compute SPIR-V safety & barrier uniformity\n"
        << "  --no-spirv                 Lex/parse/sema check only (skip SPIR-V & CPU codegen)\n"
        << "  --enable-checks            Compile with runtime check() instrumentation\n"
+       << "  --dump-mir                 Print each compute kernel's GPU MIR (the function SPIR-V is made from)\n"
+       << "  --prove                    Prove each compute kernel's values: NaN / infinity / division by zero /\n"
+       << "                             float-to-int sites (with counterexample inputs), output ranges\n"
+       << "  --bound <name>=<lo>:<hi>   Domain of an input for --prove (a parameter, a leaf such as v.uv.x,\n"
+       << "                             grid.width, a store: the floats read from it, a resource's field\n"
+       << "                             such as params.city.w, a buffer's segs.z) (repeatable)\n"
+       << "  --floats <lo>:<hi>         Default domain of float inputs for --prove (default -1e6:1e6)\n"
+       << "  --loaded <lo>:<hi>         Domain of floats read from memory and textures (default -1e6:1e6)\n"
+       << "  --unroll <n>               Loop unroll bound for --prove (default 4)\n"
        << "  --json                     Output machine-readable JSON report\n";
 }
 
@@ -127,6 +139,47 @@ std::optional<std::string> resolvePrefixedModule(
     return std::nullopt;
 }
 
+std::string baseName(const std::string& path) {
+    const size_t slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+void printProveReport(std::ostream& os, const std::string& file, const std::string& kernel,
+                      const brokernel::KernelProveReport& r) {
+    os << baseName(file) << ": " << kernel << ": ";
+    if (!r.supported) {
+        os << "not proved: " << r.diagnostic << "\n";
+        return;
+    }
+    os << r.sites << " sites, " << r.proven << " proven, " << r.counterexamples << " counterexample"
+       << (r.counterexamples == 1 ? "" : "s") << ", " << r.unknown << " unknown (" << static_cast<int>(r.ms) << " ms)";
+    if (r.loops_truncated) os << " [loops cut at the unroll bound: later iterations unchecked]";
+    os << "\n";
+    for (const auto& f : r.findings) {
+        os << "  " << f.status << " " << f.kind << " " << f.op << " at " << baseName(f.file) << ":" << f.line << ":"
+           << f.column << "\n";
+        for (const auto& in : f.inlined) os << "      in " << in << "\n";
+        if (!f.counterexample.empty()) {
+            os << "      inputs:";
+            for (const auto& in : f.counterexample) os << " " << in.name << "=" << in.value;
+            os << "\n      operands:";
+            for (double v : f.operands) os << " " << v;
+            if (f.kind != "int-div-zero" && f.kind != "float-to-int") os << " -> " << f.result;
+            os << "\n";
+        } else if (!f.detail.empty()) {
+            os << "      " << f.detail << "\n";
+        }
+    }
+    for (const auto& o : r.outputs) {
+        os << "  output " << o.name << " in [" << o.lo << ", " << o.hi << "]" << (o.may_be_nan ? " or NaN" : "") << "\n";
+    }
+    if (!r.unmodelled_calls.empty()) {
+        os << "  unmodelled calls:";
+        for (const auto& c : r.unmodelled_calls) os << " " << c;
+        os << "\n";
+    }
+}
+
 void printJsonReport(
     std::ostream& os,
     size_t total_files,
@@ -202,6 +255,9 @@ int main(int argc, char** argv) {
     bool no_spirv = false;
     bool enable_checks = false;
     bool json = false;
+    bool dump_mir = false;
+    bool prove = false;
+    brokernel::KernelProveOptions prove_opts;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -223,6 +279,46 @@ int main(int argc, char** argv) {
         }
         if (arg == "--json") {
             json = true;
+            continue;
+        }
+        if (arg == "--dump-mir") {
+            dump_mir = true;
+            continue;
+        }
+        if (arg == "--prove") {
+            prove = true;
+            continue;
+        }
+        if (arg == "--bound" || arg == "--floats" || arg == "--loaded" || arg == "--unroll") {
+            if (i + 1 >= argc) {
+                std::cerr << "brokernel-check: missing value after " << arg << "\n";
+                return 1;
+            }
+            const std::string val = argv[++i];
+            if (arg == "--unroll") {
+                prove_opts.loop_unroll_bound = static_cast<uint32_t>(std::stoul(val));
+                continue;
+            }
+            std::string range = val;
+            std::string bname;
+            if (arg == "--bound") {
+                const size_t eq = val.find('=');
+                if (eq == std::string::npos) {
+                    std::cerr << "brokernel-check: --bound expects <name>=<lo>:<hi>\n";
+                    return 1;
+                }
+                bname = val.substr(0, eq);
+                range = val.substr(eq + 1);
+            }
+            const size_t colon = range.find(':', 1);
+            if (colon == std::string::npos) {
+                std::cerr << "brokernel-check: expected <lo>:<hi>, got '" << range << "'\n";
+                return 1;
+            }
+            const brokernel::KernelProveDomain d{std::stod(range.substr(0, colon)), std::stod(range.substr(colon + 1))};
+            if (arg == "--bound") prove_opts.bounds[bname] = d;
+            else if (arg == "--floats") prove_opts.default_float = d;
+            else prove_opts.loaded_float = d;
             continue;
         }
         if (arg == "-I") {
@@ -336,6 +432,18 @@ int main(int argc, char** argv) {
         out.diagnostics = res.diagnostics.items();
         for (const auto& k : res.kernels) {
             out.kernels.push_back(k.name);
+            if (dump_mir && k.gpu_mir_module_) {
+                if (const brass::Function* fn = k.gpu_mir_module_->get_function(k.gpu_mir_entry_)) {
+                    std::cout << "// " << file.string() << ": " << k.name << "\n";
+                    brass::print_function(*fn, std::cout);
+                    std::cout << "\n";
+                }
+            }
+            if (prove && res.ok && k.gpu_mir_module_) {
+                const brokernel::KernelProveReport pr = k.prove(prove_opts);
+                printProveReport(std::cout, file.string(), k.name, pr);
+                if (pr.counterexamples > 0) out.ok = false;
+            }
         }
 
         if (out.ok && verify && !no_spirv) {
