@@ -5,6 +5,7 @@
 #include <brass/target/ptx_target.hpp>
 #include <brass/target/spirv/spirv_binary_reader.hpp>
 #include <brass/verify/gpu_kernel_prover.hpp>
+#include <brass/verify/gpu_proof_receipt.hpp>
 
 #include <algorithm>
 #include <sstream>
@@ -12,6 +13,49 @@
 namespace brokernel {
 
 namespace {
+
+std::string describe_region_param(
+    const CompiledKernel& ck,
+    const brass::verify::GpuKernelContract& contract,
+    uint32_t region_index) {
+    for (const auto& p : ck.params) {
+        if (p.mir_param_count == 0) continue;
+        if (region_index >= p.mir_param_index && region_index < p.mir_param_index + p.mir_param_count) {
+            if (p.role == ParamRole::Store) return "store '" + p.name + "'";
+            if (p.role == ParamRole::Stencil) return "stencil '" + p.name + "'";
+            return "param '" + p.name + "'";
+        }
+    }
+    if (!ck.return_type.is_void()) {
+        for (const auto& b : contract.buffers) {
+            if (b.param_index == region_index) {
+                return "return";
+            }
+        }
+    }
+    return {};
+}
+
+brass::verify::GpuProofReceipt make_sandbox_receipt(
+    std::span<const uint32_t> spirv_words,
+    const brass::verify::GpuKernelContract& contract,
+    const KernelSandboxReport& sb) {
+    brass::verify::GpuMemorySafetyResult mem;
+    mem.status = sb.memory_safe ? brass::verify::EquivStatus::ProvenEquivalent
+                                : brass::verify::EquivStatus::Unknown;
+    mem.shared_accesses_proven = static_cast<uint32_t>(sb.shared_accesses_proven);
+    mem.global_accesses_proven = static_cast<uint32_t>(sb.global_accesses_proven);
+
+    brass::verify::BarrierUniformityResult bar;
+    bar.status = sb.barrier_uniform ? brass::verify::EquivStatus::ProvenEquivalent
+                                    : brass::verify::EquivStatus::Unknown;
+    bar.barriers_proven = static_cast<uint32_t>(sb.barriers_proven);
+    bar.collectives_proven = static_cast<uint32_t>(sb.collectives_proven);
+
+    const uint32_t clamped = static_cast<uint32_t>(sb.clamped_global_loads + sb.clamped_global_stores);
+    return brass::verify::issue_gpu_proof_receipt(
+        spirv_words, contract, mem, bar, sb.hardening_tier, clamped);
+}
 
 void populate_from_static_audit(const brass::spirv::Module& spv_mod, KernelVerifyReport& rep) {
     const auto audit = brass::verify::prove_spirv_shader_safety(spv_mod);
@@ -38,12 +82,11 @@ void populate_from_static_audit(const brass::spirv::Module& spv_mod, KernelVerif
 
 } // namespace
 
-brass::GpuProverOptions CompiledKernel::build_gpu_prover_options(const brass::Function* mir_fn) const {
-    brass::verify::GpuProverOptions opts;
-    opts.local_size_x = std::max(1u, local_size[0]);
-    opts.local_size_y = std::max(1u, local_size[1]);
-    opts.local_size_z = std::max(1u, local_size[2]);
-    opts.max_sat_conflicts = 4000;
+brass::verify::GpuKernelContract CompiledKernel::build_gpu_contract(const brass::Function* mir_fn) const {
+    brass::verify::GpuKernelContract contract;
+    contract.local_size_x = std::max(1u, local_size[0]);
+    contract.local_size_y = std::max(1u, local_size[1]);
+    contract.local_size_z = std::max(1u, local_size[2]);
 
     uint32_t max_store_mir_end = 0;
     for (const auto& p : params) {
@@ -53,14 +96,14 @@ brass::GpuProverOptions CompiledKernel::build_gpu_prover_options(const brass::Fu
             spec.length_param_index = static_cast<int32_t>(p.mir_param_index + 1);
             spec.elem_bytes = p.element_bytes ? p.element_bytes : 4;
             spec.base_alignment = 4;
-            opts.buffers.push_back(spec);
+            contract.buffers.push_back(spec);
             max_store_mir_end = std::max(max_store_mir_end, p.mir_param_index + p.mir_param_count);
             if (grid_dim > 0) {
                 brass::verify::GpuParamConstraint pc;
                 pc.param_index = p.mir_param_index + 1;
                 pc.min_val = 1;
                 pc.max_val = 0x3FFFFFFFu;
-                opts.param_constraints.push_back(pc);
+                contract.param_constraints.push_back(pc);
             }
         } else if (p.mir_param_count > 0) {
             max_store_mir_end = std::max(max_store_mir_end, p.mir_param_index + p.mir_param_count);
@@ -80,7 +123,7 @@ brass::GpuProverOptions CompiledKernel::build_gpu_prover_options(const brass::Fu
                 cov.rhs_param_index = p.mir_param_index + 1;  // store length (i64, bounded <= 0x3FFFFFFF)
                 cov.min_val = 1;
                 cov.max_val = 0x3FFFFFFFu;
-                opts.param_constraints.push_back(cov);
+                contract.param_constraints.push_back(cov);
             }
         }
     }
@@ -99,7 +142,7 @@ brass::GpuProverOptions CompiledKernel::build_gpu_prover_options(const brass::Fu
             } else {
                 spec.static_byte_size = spec.elem_bytes;
             }
-            opts.buffers.push_back(spec);
+            contract.buffers.push_back(spec);
         };
         if (mir_fn) {
             const auto& mpt = mir_fn->param_types();
@@ -120,7 +163,11 @@ brass::GpuProverOptions CompiledKernel::build_gpu_prover_options(const brass::Fu
             add_ret_buf(size_t{max_store_mir_end} + grid_dim);
         }
     }
-    return opts;
+    return contract;
+}
+
+brass::GpuProverOptions CompiledKernel::build_gpu_prover_options(const brass::Function* mir_fn) const {
+    return build_gpu_contract(mir_fn).to_prover_options(/*loop_unroll_bound=*/4, /*max_sat_conflicts=*/4000);
 }
 
 KernelVerifyReport CompiledKernel::verify() const {
@@ -146,7 +193,8 @@ KernelVerifyReport CompiledKernel::verify() const {
         return rep;
     }
 
-    const brass::verify::GpuProverOptions opts = build_gpu_prover_options();
+    const auto contract = build_gpu_contract();
+    const brass::verify::GpuProverOptions opts = contract.to_prover_options(/*loop_unroll_bound=*/4, /*max_sat_conflicts=*/4000);
     auto mem = brass::verify::verify_spirv_memory_safety(spv_mod, opts);
     auto bar = brass::verify::verify_spirv_barrier_uniformity(spv_mod, opts);
 
@@ -168,7 +216,14 @@ KernelVerifyReport CompiledKernel::verify() const {
     rep.barriers_proven = bar.barriers_proven;
 
     for (const auto& v : mem.violations) {
-        rep.violations.push_back(v.description.empty() ? "memory safety violation" : v.description);
+        std::string msg = v.description.empty() ? "memory safety violation" : v.description;
+        if (!v.is_shared) {
+            const std::string label = describe_region_param(*this, contract, v.region_index);
+            if (!label.empty()) {
+                msg = label + ": " + msg;
+            }
+        }
+        rep.violations.push_back(std::move(msg));
     }
     for (const auto& d : bar.divergences) {
         rep.violations.push_back(d.description.empty() ? "barrier divergence" : d.description);
@@ -240,6 +295,9 @@ KernelSandboxReport CompiledKernel::verify_sandbox() const {
             else sb.diagnostic = "sandbox verification failed";
         } else {
             sb.diagnostic = sr.diagnostic.empty() ? "sandbox verification passed" : sr.diagnostic;
+            if (!spirv.words.empty()) {
+                sb.proof_receipt = make_sandbox_receipt(spirv.words, build_gpu_contract(gpu_fn), sb);
+            }
         }
         return sb;
     }
@@ -270,8 +328,20 @@ KernelSandboxReport CompiledKernel::verify_sandbox() const {
         else sb.diagnostic = "sandbox verification failed";
     } else {
         sb.diagnostic = vr.diagnostic.empty() ? "sandbox verification passed" : vr.diagnostic;
+        if (!spirv.words.empty()) {
+            sb.proof_receipt = make_sandbox_receipt(spirv.words, build_gpu_contract(), sb);
+        }
     }
     return sb;
+}
+
+bool CompiledKernel::verify_proof_receipt(std::string* err_out) const {
+    if (!precomputed_sandbox_.has_value() || !precomputed_sandbox_->proof_receipt.has_value()) {
+        if (err_out) *err_out = "kernel '" + name + "' has no proof receipt";
+        return false;
+    }
+    return brass::verify::verify_gpu_proof_receipt(
+        *precomputed_sandbox_->proof_receipt, spirv.words, build_gpu_contract(), err_out, false);
 }
 
 bool CompiledKernel::verify_dispatch_bounds(

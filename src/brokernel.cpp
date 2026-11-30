@@ -265,6 +265,7 @@ CompileResult Compiler::compile_uncached(
                 sb.collectives_proven = sr.collectives_proven;
                 sb.clamped_global_loads = hres.clamp.clamped_global_loads;
                 sb.clamped_global_stores = hres.clamp.clamped_global_stores;
+                sb.skipped_proven_accesses = hres.clamp.skipped_proven_accesses;
                 sb.loops_fuel_instrumented = hres.fuel.loops_fuel_instrumented;
                 sb.violations = hres.violations;
                 if (sb.violations.empty() && !hres.passed()) sb.violations = sr.violations;
@@ -301,6 +302,28 @@ CompileResult Compiler::compile_uncached(
                 if (opts.verify_spirv_equivalence && ck.stage == Stage::Compute) {
                     auto eq = brass::verify::verify_spirv_equivalence(*lowered.gpu_function, spv_opts);
                     ck.spirv_equivalent = eq.is_equivalent();
+                }
+
+                if (ck.precomputed_sandbox_.has_value() && ck.precomputed_sandbox_->passed &&
+                    !ck.spirv.words.empty()) {
+                    auto& sb = *ck.precomputed_sandbox_;
+                    brass::verify::GpuMemorySafetyResult mem;
+                    mem.status = sb.memory_safe ? brass::verify::EquivStatus::ProvenEquivalent
+                                                : brass::verify::EquivStatus::Unknown;
+                    mem.shared_accesses_proven = static_cast<uint32_t>(sb.shared_accesses_proven);
+                    mem.global_accesses_proven = static_cast<uint32_t>(sb.global_accesses_proven);
+
+                    brass::verify::BarrierUniformityResult bar;
+                    bar.status = sb.barrier_uniform ? brass::verify::EquivStatus::ProvenEquivalent
+                                                    : brass::verify::EquivStatus::Unknown;
+                    bar.barriers_proven = static_cast<uint32_t>(sb.barriers_proven);
+                    bar.collectives_proven = static_cast<uint32_t>(sb.collectives_proven);
+
+                    const uint32_t clamped =
+                        static_cast<uint32_t>(sb.clamped_global_loads + sb.clamped_global_stores);
+                    sb.proof_receipt = brass::verify::issue_gpu_proof_receipt(
+                        ck.spirv.words, ck.build_gpu_contract(lowered.gpu_function),
+                        mem, bar, sb.hardening_tier, clamped);
                 }
             }
 

@@ -14,6 +14,7 @@
 #include <brass/gpu/vulkan_driver.hpp>
 #include <brass/target/spirv_target.hpp>
 #include <brass/verify/gpu_kernel_sandbox.hpp>
+#include <brass/verify/gpu_proof_receipt.hpp>
 #include <brass/verify/gpu_sandbox_instrument.hpp>
 
 #include <atomic>
@@ -322,9 +323,11 @@ struct KernelSandboxReport {
     size_t collectives_proven = 0;
     size_t clamped_global_loads = 0;
     size_t clamped_global_stores = 0;
+    size_t skipped_proven_accesses = 0;
     size_t loops_fuel_instrumented = 0;
     std::vector<std::string> violations;
     std::string diagnostic;
+    std::optional<brass::verify::GpuProofReceipt> proof_receipt;
 };
 
 /// The values one input of CompiledKernel::prove may take: a float is finite
@@ -509,8 +512,10 @@ public:
     /// input for each that can), and the range of every float it returns or
     /// stores. A @compute kernel or function only (others report unsupported).
     KernelProveReport prove(const KernelProveOptions& opts = {}) const;
+    brass::verify::GpuKernelContract build_gpu_contract(const brass::Function* mir_fn = nullptr) const;
     brass::GpuProverOptions build_gpu_prover_options(const brass::Function* mir_fn = nullptr) const;
     bool verify_dispatch_bounds(GridShape shape, std::span<const KernelArg> args, std::string* err = nullptr) const;
+    bool verify_proof_receipt(std::string* err_out = nullptr) const;
 
     std::shared_ptr<brass::Module> gpu_mir_module_;
     std::string gpu_mir_entry_;

@@ -274,9 +274,16 @@ void put(ByteWriter& w, const CompiledKernel& k) {
         w.u64(sb.collectives_proven);
         w.u64(sb.clamped_global_loads);
         w.u64(sb.clamped_global_stores);
+        w.u64(sb.skipped_proven_accesses);
         w.u64(sb.loops_fuel_instrumented);
         put_strings(w, sb.violations);
         w.str(sb.diagnostic);
+        w.boolean(sb.proof_receipt.has_value());
+        if (sb.proof_receipt.has_value()) {
+            const std::vector<uint8_t> rbytes = brass::verify::serialize_gpu_proof_receipt(*sb.proof_receipt);
+            w.u32(static_cast<uint32_t>(rbytes.size()));
+            if (!rbytes.empty()) w.raw(rbytes.data(), rbytes.size());
+        }
     }
     w.boolean(k.has_cpu_build());
 }
@@ -358,9 +365,25 @@ void get_kernel(ByteReader& r, CompiledKernel& k, uint8_t& had_cpu) {
         sb.collectives_proven = static_cast<size_t>(r.u64());
         sb.clamped_global_loads = static_cast<size_t>(r.u64());
         sb.clamped_global_stores = static_cast<size_t>(r.u64());
+        sb.skipped_proven_accesses = static_cast<size_t>(r.u64());
         sb.loops_fuel_instrumented = static_cast<size_t>(r.u64());
         get_strings(r, sb.violations);
         sb.diagnostic = r.str();
+        if (r.boolean()) {
+            const uint32_t nbytes = r.u32();
+            if (nbytes > 1024) {
+                r.fail();
+            } else if (nbytes > 0) {
+                std::vector<uint8_t> rbytes(nbytes);
+                r.raw(rbytes.data(), nbytes);
+                brass::verify::GpuProofReceipt rec;
+                if (brass::verify::deserialize_gpu_proof_receipt(rbytes, rec)) {
+                    sb.proof_receipt = rec;
+                } else {
+                    r.fail();
+                }
+            }
+        }
         k.precomputed_sandbox_ = std::move(sb);
     }
     had_cpu = r.boolean() ? 1 : 0;

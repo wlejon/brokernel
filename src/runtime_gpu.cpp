@@ -288,6 +288,83 @@ bool CompiledKernel::gpu_launch(
         }
         vk_args.emplace_back(return_address);
     }
+
+    const brass::verify::GpuKernelContract contract = build_gpu_contract();
+    if (!contract.buffers.empty() || !contract.param_constraints.empty()) {
+        size_t max_idx = 0;
+        auto bump = [&](int32_t idx) {
+            if (idx >= 0) max_idx = std::max(max_idx, static_cast<size_t>(idx));
+        };
+        for (const auto& b : contract.buffers) {
+            max_idx = std::max(max_idx, static_cast<size_t>(b.param_index));
+            bump(b.length_param_index);
+            bump(b.length_param_index2);
+            bump(b.length_param_index3);
+        }
+        for (const auto& pc : contract.param_constraints) {
+            max_idx = std::max(max_idx, static_cast<size_t>(pc.param_index));
+            if (pc.rhs_param_index != UINT32_MAX) max_idx = std::max(max_idx, static_cast<size_t>(pc.rhs_param_index));
+            if (pc.divisor_param != UINT32_MAX) max_idx = std::max(max_idx, static_cast<size_t>(pc.divisor_param));
+        }
+
+        std::vector<brass::verify::GpuDispatchArg> cargs(max_idx + 1);
+        uint32_t max_store_mir_end = 0;
+        size_t c_arg_idx = 0;
+        for (const auto& p : params) {
+            if (p.mir_param_count > 0) {
+                max_store_mir_end = std::max(max_store_mir_end, p.mir_param_index + p.mir_param_count);
+            }
+            if (is_bound_param(p.role)) {
+                if (p.role == ParamRole::Uniform || p.role == ParamRole::Buffer) {
+                    if (!skip_all_bound) ++c_arg_idx;
+                } else if (!skip_all_bound && !skip_non_block_bound) {
+                    ++c_arg_idx;
+                }
+                continue;
+            }
+            const KernelArg& a = args[c_arg_idx++];
+            if ((p.role == ParamRole::Store || p.role == ParamRole::Stencil) && p.mir_param_count >= 2) {
+                if (p.mir_param_index < cargs.size()) {
+                    cargs[p.mir_param_index] = brass::verify::GpuDispatchArg::buffer(
+                        a.device_capacity(), a.device_address());
+                }
+                if (p.mir_param_index + 1 < cargs.size()) {
+                    cargs[p.mir_param_index + 1] = brass::verify::GpuDispatchArg::scalar(
+                        static_cast<uint64_t>(store_count(p, a)));
+                }
+            } else if (p.role == ParamRole::Scalar && p.mir_param_index < cargs.size()) {
+                uint64_t v = 0;
+                switch (p.type.scalar) {
+                    case ScalarKind::U64: v = a.as_u64(); break;
+                    case ScalarKind::I64: v = static_cast<uint64_t>(a.as_i64()); break;
+                    case ScalarKind::U32: v = a.as_u32(); break;
+                    case ScalarKind::I32: v = static_cast<uint64_t>(static_cast<int64_t>(a.as_i32())); break;
+                    default: break;
+                }
+                cargs[p.mir_param_index] = brass::verify::GpuDispatchArg::scalar(v);
+            }
+        }
+        if (grid_dim >= 1 && max_store_mir_end < cargs.size()) {
+            cargs[max_store_mir_end] = brass::verify::GpuDispatchArg::scalar(w);
+        }
+        if (grid_dim >= 2 && size_t{max_store_mir_end} + 1 < cargs.size()) {
+            cargs[size_t{max_store_mir_end} + 1] = brass::verify::GpuDispatchArg::scalar(h);
+        }
+        if (grid_dim >= 3 && size_t{max_store_mir_end} + 2 < cargs.size()) {
+            cargs[size_t{max_store_mir_end} + 2] = brass::verify::GpuDispatchArg::scalar(d);
+        }
+        if (!return_type.is_void()) {
+            for (const auto& b : contract.buffers) {
+                if (b.param_index >= max_store_mir_end + grid_dim && b.param_index < cargs.size()) {
+                    cargs[b.param_index] = brass::verify::GpuDispatchArg::buffer(
+                        gpu_return_bytes(shape), return_address);
+                }
+            }
+        }
+        if (!brass::verify::validate_gpu_dispatch_contract(contract, cargs, err)) {
+            return false;
+        }
+    }
     if (probes_compiled && stage == Stage::Compute && has_unconditional_probes()) {
         out.probe_arg_index = vk_args.size();
         vk_args.emplace_back(uint64_t(0));

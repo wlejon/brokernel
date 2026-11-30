@@ -193,6 +193,92 @@ static void test_formal_verify_and_multitarget() {
     CHECK(dsb_hit.clamped_global_loads == dsb.clamped_global_loads);
     CHECK(dsb_hit.clamped_global_stores == dsb.clamped_global_stores);
     CHECK(dsb_hit.loops_fuel_instrumented == dsb.loops_fuel_instrumented);
+    CHECK(dsb.proof_receipt.has_value());
+    CHECK(dk->verify_proof_receipt());
+    CHECK(dsb_hit.skipped_proven_accesses == dsb.skipped_proven_accesses);
+    CHECK(dsb_hit.proof_receipt.has_value());
+    CHECK(dkh->verify_proof_receipt());
+
+    // Verify gather_copy is proven pure SMT (brokernel emits bounds check on non-grid indices
+    // and proves grid-covered idx_buf[tid] + out[tid] via SMT).
+    {
+        const char* gather_src = R"(
+            @kernel fn gather_copy(g: grid1d, idx_buf: read_store<i32, 1>, inp: read_store<f32, 1>,
+                                   out: rw_store<f32, 1>) {
+                let tid: i32 = g.x();
+                let target: i32 = idx_buf[tid];
+                out[tid] = inp[target];
+            }
+        )";
+        CompileOptions g_opts;
+        g_opts.emit_spirv = true;
+        g_opts.harden_sandbox = true;
+        auto g_res = compile_source(gather_src, "verify_gather_selective.bk", g_opts);
+        CHECK(g_res.ok);
+        const CompiledKernel* gk = g_res.find_kernel("gather_copy");
+        CHECK(gk != nullptr);
+        const KernelSandboxReport gsb = gk->verify_sandbox();
+        CHECK(gsb.passed);
+        CHECK(gsb.hardening_tier == brass::HardeningTier::PureSmtZeroOverhead);
+        CHECK(gsb.global_accesses_proven >= 3);
+        CHECK(gsb.proof_receipt.has_value());
+        CHECK(gk->verify_proof_receipt());
+    }
+
+    // Verify named static counterexample diagnostic (#5).
+    {
+        const char* oob_src = R"(
+            @kernel fn bad_oob(g: grid2d, out: rw_store<f32, 2>) {
+                out[g.x(), g.y()] = 1.0;
+            }
+        )";
+        CompileOptions oob_opts;
+        oob_opts.emit_spirv = true;
+        auto oob_res = compile_source(oob_src, "verify_bad_oob.bk", oob_opts);
+        CHECK(oob_res.ok);
+        const CompiledKernel* ok = oob_res.find_kernel("bad_oob");
+        CHECK(ok != nullptr);
+        const KernelVerifyReport oob_vr = ok->verify();
+        CHECK(!oob_vr.memory_safe);
+        bool has_store_out = false;
+        for (const auto& v : oob_vr.violations) {
+            if (v.find("store 'out'") != std::string::npos) {
+                has_store_out = true;
+                break;
+            }
+        }
+        CHECK(has_store_out);
+    }
+
+    // Verify pure-SMT proof receipt issuance & tamper detection (#6).
+    {
+        const char* safe_src = R"(
+            @kernel fn safe_copy(g: grid1d, inp: read_store<f32, 1>, out: rw_store<f32, 1>) {
+                let tid: i32 = g.x();
+                out[tid] = inp[tid] * 2.0;
+            }
+        )";
+        CompileOptions p_opts;
+        p_opts.emit_spirv = true;
+        p_opts.harden_sandbox = true;
+        auto p_res = compile_source(safe_src, "verify_pure_receipt.bk", p_opts);
+        CHECK(p_res.ok);
+        const CompiledKernel* pk = p_res.find_kernel("safe_copy");
+        CHECK(pk != nullptr);
+        const KernelSandboxReport psb = pk->verify_sandbox();
+        CHECK(psb.passed);
+        CHECK(psb.hardening_tier == brass::HardeningTier::PureSmtZeroOverhead);
+        CHECK(psb.proof_receipt.has_value());
+        CHECK(psb.proof_receipt->is_pure_proven());
+        std::string r_err;
+        CHECK(pk->verify_proof_receipt(&r_err));
+
+        CompiledKernel tampered = *pk;
+        CHECK(!tampered.spirv.words.empty());
+        tampered.spirv.words.back() ^= 1u;
+        std::string t_err;
+        CHECK(!tampered.verify_proof_receipt(&t_err));
+    }
 
     set_compile_cache(CompileCacheConfig{});
     fs::remove_all(tmp_dir);
