@@ -106,9 +106,11 @@ rapid world iteration by a coding agent:
 - **Standalone CLI checker (`brokernel-check`).**
   - Type-checks and compiles `.bk` files or directories (`-I <dir>`,
     `--resolve <prefix>=<dir>`, `--verify`, `--no-spirv`, `--enable-checks`, `--json`).
-  - `--dump-mir` prints each compute build's GPU MIR.
+  - `--dump-mir` prints each GPU build's MIR.
   - `--prove` runs `CompiledKernel::prove` (brass's MIR value prover over the
-    GPU build) on every compute build: each float operation that can make a
+    GPU build) on every GPU build, compute, vertex and fragment (a fragment's
+    `dpdx` / `dpdy` and `frag_coord` are bounded inputs, `--bound dpdx=lo:hi`):
+    each float operation that can make a
     NaN or an infinity from finite operands, divide by zero, or convert a
     float an integer cannot hold, and each integer division by zero, is
     proven unreachable, shown with an input that reaches it (checked
@@ -117,7 +119,9 @@ rapid world iteration by a coding agent:
     `--bound name=lo:hi` (a parameter's leaf `origin.x`, a whole parameter, a
     module resource's field `params.city.w`, a buffer's `segs.z`), `--floats
     lo:hi` for unbounded float parameters, `--loaded lo:hi` for floats read
-    from buffers and textures (all default to ±1e6), `--unroll n` for loops.
+    from buffers and textures (all default to ±1e6), `--unroll n` for loops,
+    `--budget ms` for each function's queries (every site is tried cheaply
+    first, then the undecided ones in full while the budget lasts).
     A counterexample fails the file.
 
 ## Core execution model

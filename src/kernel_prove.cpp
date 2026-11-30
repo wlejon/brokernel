@@ -99,7 +99,6 @@ KernelProveReport CompiledKernel::prove(const KernelProveOptions& opts) const {
     if (!fn) {
         rep.diagnostic = cpu_only ? "kernel '" + name + "' is @cpu: there is no GPU build to prove"
                        : uses_f64 ? "kernel '" + name + "' uses f64: there is no GPU build to prove"
-                       : stage != Stage::Compute ? "'" + name + "' is a vertex or fragment stage: only compute builds are proved"
                        : "kernel '" + name + "' has no GPU build";
         return rep;
     }
@@ -108,6 +107,7 @@ KernelProveReport CompiledKernel::prove(const KernelProveOptions& opts) const {
     mo.default_float = to_mir(opts.default_float);
     mo.default_int = to_mir(opts.default_int);
     mo.loaded_float = to_mir(opts.loaded_float);
+    mo.derivative = to_mir(opts.derivative);
     mo.loop_unroll_bound = opts.loop_unroll_bound;
     mo.max_boxes = opts.max_boxes;
     mo.query_timeout_ms = opts.query_timeout_ms;
@@ -224,17 +224,25 @@ KernelProveReport CompiledKernel::prove(const KernelProveOptions& opts) const {
         return o;
     };
     mo.describe_input = [&](brass::verify::MirInputRef& ref, brass::verify::MirInputDomain& dom) {
-        if (ref.set < 0 || ref.binding < 0) return;
+        if (ref.set < 0 || ref.binding < 0) {
+            // A fragment input ("dpdx %12", "frag_coord.x"): bound by its kind.
+            std::string kind = ref.label.substr(0, ref.label.find(' '));
+            if (const KernelProveDomain* d = find_bound(opts, kind)) dom = to_mir(*d);
+            return;
+        }
         static const char* kLane[] = {"x", "y", "z", "w"};
         std::string name;
         auto it = blocks.find({static_cast<uint32_t>(ref.set), static_cast<uint32_t>(ref.binding)});
         if (it == blocks.end()) {
             name = "binding(" + std::to_string(ref.set) + "," + std::to_string(ref.binding) + ")";
-            if (ref.lane < 4) name += std::string(".") + kLane[ref.lane];
+            if (ref.length) name += ".length";
+            else if (ref.lane < 4) name += std::string(".") + kLane[ref.lane];
         } else {
             const BlockNames& bn = it->second;
             name = bn.info->name;
-            if (bn.uniform) {
+            if (ref.length) {
+                name += ".length";
+            } else if (bn.uniform) {
                 auto lf = ref.offset >= 0 ? bn.leaves.find(static_cast<uint32_t>(ref.offset)) : bn.leaves.end();
                 name += lf != bn.leaves.end() ? lf->second : "+" + std::to_string(ref.offset);
             } else if (ref.offset >= 0) {

@@ -343,6 +343,7 @@ struct KernelProveOptions {
     KernelProveDomain default_int{-2147483648.0, 2147483647.0};
     KernelProveDomain grid_extent{1.0, 16384.0};    // a grid kernel's width / height / depth
     KernelProveDomain loaded_float{-1e6, 1e6};      // floats read from stores, buffers, textures
+    KernelProveDomain derivative{-1e6, 1e6};        // a fragment's dpdx / dpdy (bounds "dpdx" / "dpdy" override)
     uint32_t loop_unroll_bound = 4;
     uint32_t max_boxes = 256;
     uint64_t query_timeout_ms = 200;

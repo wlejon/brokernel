@@ -304,7 +304,7 @@ CompileResult Compiler::compile_uncached(
 
             if (lowered.gpu_function) {
                 detail::emit_optional_gpu_targets(opts, *fn, *lowered.gpu_function, ck);
-                if (lowered.gpu_module && ck.stage == Stage::Compute && !fn->cpu_only && !fn->uses_f64) {
+                if (lowered.gpu_module && !fn->cpu_only && !fn->uses_f64) {
                     ck.gpu_mir_entry_ = lowered.gpu_function->name();
                     ck.gpu_mir_module_ = std::shared_ptr<brass::Module>(std::move(lowered.gpu_module));
                 }

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -43,15 +44,17 @@ void printUsage(std::ostream& os) {
        << "  --verify                   Verify Compute SPIR-V safety & barrier uniformity\n"
        << "  --no-spirv                 Lex/parse/sema check only (skip SPIR-V & CPU codegen)\n"
        << "  --enable-checks            Compile with runtime check() instrumentation\n"
-       << "  --dump-mir                 Print each compute kernel's GPU MIR (the function SPIR-V is made from)\n"
-       << "  --prove                    Prove each compute kernel's values: NaN / infinity / division by zero /\n"
+       << "  --dump-mir                 Print each GPU build's MIR (the function SPIR-V is made from)\n"
+       << "  --prove                    Prove each GPU build's values: NaN / infinity / division by zero /\n"
        << "                             float-to-int sites (with counterexample inputs), output ranges\n"
        << "  --bound <name>=<lo>:<hi>   Domain of an input for --prove (a parameter, a leaf such as v.uv.x,\n"
        << "                             grid.width, a store: the floats read from it, a resource's field\n"
-       << "                             such as params.city.w, a buffer's segs.z) (repeatable)\n"
+       << "                             such as params.city.w, a buffer's segs.z, a fragment's dpdx / dpdy /\n"
+       << "                             frag_coord.x) (repeatable)\n"
        << "  --floats <lo>:<hi>         Default domain of float inputs for --prove (default -1e6:1e6)\n"
        << "  --loaded <lo>:<hi>         Domain of floats read from memory and textures (default -1e6:1e6)\n"
        << "  --unroll <n>               Loop unroll bound for --prove (default 4)\n"
+       << "  --budget <ms>              Time each function's --prove queries get (default 10000; 0: none)\n"
        << "  --json                     Output machine-readable JSON report\n";
 }
 
@@ -144,19 +147,29 @@ std::string baseName(const std::string& path) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
+// `callers`: the module's builds this function is inlined into. Proved on
+// its own its parameters are unbounded, so what reaches a hazard there is a
+// precondition its callers keep (each caller is proved with it inlined).
 void printProveReport(std::ostream& os, const std::string& file, const std::string& kernel,
-                      const brokernel::KernelProveReport& r) {
+                      const brokernel::KernelProveReport& r, const std::vector<std::string>& callers) {
     os << baseName(file) << ": " << kernel << ": ";
+    if (!callers.empty()) {
+        os << "(helper of";
+        for (size_t i = 0; i < callers.size(); ++i) os << (i ? ", " : " ") << callers[i];
+        os << ") ";
+    }
     if (!r.supported) {
         os << "not proved: " << r.diagnostic << "\n";
         return;
     }
-    os << r.sites << " sites, " << r.proven << " proven, " << r.counterexamples << " counterexample"
+    const bool helper = !callers.empty();
+    const char* cex = helper ? " precondition" : " counterexample";
+    os << r.sites << " sites, " << r.proven << " proven, " << r.counterexamples << cex
        << (r.counterexamples == 1 ? "" : "s") << ", " << r.unknown << " unknown (" << static_cast<int>(r.ms) << " ms)";
     if (r.loops_truncated) os << " [loops cut at the unroll bound: later iterations unchecked]";
     os << "\n";
     for (const auto& f : r.findings) {
-        os << "  " << f.status << " " << f.kind << " " << f.op << " at " << baseName(f.file) << ":" << f.line << ":"
+        os << "  " << (helper && f.status == "counterexample" ? std::string("precondition") : f.status) << " " << f.kind << " " << f.op << " at " << baseName(f.file) << ":" << f.line << ":"
            << f.column << "\n";
         for (const auto& in : f.inlined) os << "      in " << in << "\n";
         if (!f.counterexample.empty()) {
@@ -166,9 +179,8 @@ void printProveReport(std::ostream& os, const std::string& file, const std::stri
             for (double v : f.operands) os << " " << v;
             if (f.kind != "int-div-zero" && f.kind != "float-to-int") os << " -> " << f.result;
             os << "\n";
-        } else if (!f.detail.empty()) {
-            os << "      " << f.detail << "\n";
         }
+        if (!f.detail.empty()) os << "      " << f.detail << "\n";
     }
     for (const auto& o : r.outputs) {
         os << "  output " << o.name << " in [" << o.lo << ", " << o.hi << "]" << (o.may_be_nan ? " or NaN" : "") << "\n";
@@ -289,7 +301,7 @@ int main(int argc, char** argv) {
             prove = true;
             continue;
         }
-        if (arg == "--bound" || arg == "--floats" || arg == "--loaded" || arg == "--unroll") {
+        if (arg == "--bound" || arg == "--floats" || arg == "--loaded" || arg == "--unroll" || arg == "--budget") {
             if (i + 1 >= argc) {
                 std::cerr << "brokernel-check: missing value after " << arg << "\n";
                 return 1;
@@ -297,6 +309,10 @@ int main(int argc, char** argv) {
             const std::string val = argv[++i];
             if (arg == "--unroll") {
                 prove_opts.loop_unroll_bound = static_cast<uint32_t>(std::stoul(val));
+                continue;
+            }
+            if (arg == "--budget") {
+                prove_opts.total_timeout_ms = std::stoull(val);
                 continue;
             }
             std::string range = val;
@@ -430,6 +446,13 @@ int main(int argc, char** argv) {
         out.file = file.string();
         out.ok = res.ok;
         out.diagnostics = res.diagnostics.items();
+        // Which builds each function is inlined into (a helper's callers).
+        std::map<std::string, std::vector<std::string>> callers_of;
+        for (const auto& k : res.kernels) {
+            for (const auto& fc : k.function_costs) {
+                if (fc.name != k.name) callers_of[fc.name].push_back(k.name);
+            }
+        }
         for (const auto& k : res.kernels) {
             out.kernels.push_back(k.name);
             if (dump_mir && k.gpu_mir_module_) {
@@ -441,8 +464,12 @@ int main(int argc, char** argv) {
             }
             if (prove && res.ok && k.gpu_mir_module_) {
                 const brokernel::KernelProveReport pr = k.prove(prove_opts);
-                printProveReport(std::cout, file.string(), k.name, pr);
-                if (pr.counterexamples > 0) out.ok = false;
+                auto cit = callers_of.find(k.name);
+                const std::vector<std::string> callers = cit == callers_of.end() ? std::vector<std::string>{} : cit->second;
+                printProveReport(std::cout, file.string(), k.name, pr, callers);
+                // A helper's are its callers' to keep: they fail the file
+                // only where a caller reaches them.
+                if (pr.counterexamples > 0 && callers.empty()) out.ok = false;
             }
         }
 
