@@ -675,8 +675,15 @@ Value makeFnValueFromResult(
     return g_fnClass.createInstance(std::move(fn_handle));
 }
 
+Value js_fnProve(Value self, std::span<const Value> args) {
+    FnHandle* h = fnHandle(self);
+    if (!h || !h->point_kernel) return ev::throwTypeError("KernelFn.prove: invalid receiver");
+    return proveKernelValue(*h->point_kernel, args);
+}
+
 void decorateFnClass(ev::ObjectBuilder& b) {
     b.def("eval", 0, js_fnEval);
+    b.def("prove", 1, js_fnProve);
     b.def("probe", 0, js_fnProbe);
     b.def("run", 1, js_fnRun);
     b.def("dispatch", 1, js_fnDispatch);

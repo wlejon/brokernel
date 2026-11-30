@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -179,6 +180,145 @@ Value js_kernelVerifySandbox(Value self, std::span<const Value>) {
     return out.get();
 }
 
+namespace {
+
+// A domain option: [lo, hi].
+bool readProveDomain(Value v, KernelProveDomain& d, const std::string& what) {
+    if (ev::isUndefined(v) || ev::isNull(v)) return false;
+    if (!ev::isObject(v) || ev::toDouble(ev::getProperty(v, "length")) != 2.0) {
+        ev::throwTypeError("Kernel.prove: " + what + " expects [lo, hi]");
+    }
+    d.lo = ev::toDouble(ev::getElement(v, 0));
+    d.hi = ev::toDouble(ev::getElement(v, 1));
+    if (!(d.lo <= d.hi)) ev::throwRangeError("Kernel.prove: " + what + " has lo > hi");
+    return true;
+}
+
+Value stringArray(const std::vector<std::string>& v) {
+    ev::Persistent arr(ev::makeArray(static_cast<uint32_t>(v.size())));
+    for (size_t i = 0; i < v.size(); ++i) {
+        ev::Persistent s(ev::fromUtf8(v[i]));
+        arr.set(ev::setElement(arr.get(), static_cast<uint32_t>(i), s.get()));
+    }
+    return arr.get();
+}
+
+} // namespace
+
+Value js_kernelProve(Value self, std::span<const Value> args) {
+    KernelHandle* h = kernelHandle(self);
+    if (!h || !h->kernel) {
+        return ev::throwTypeError("Kernel.prove: invalid receiver");
+    }
+    return proveKernelValue(*h->kernel, args);
+}
+
+Value proveKernelValue(const CompiledKernel& kernel, std::span<const Value> args) {
+    KernelProveOptions opts;
+    if (!args.empty() && !ev::isUndefined(args[0])) {
+        if (!ev::isObject(args[0])) return ev::throwTypeError("Kernel.prove: expects an options object");
+        ev::Persistent o(args[0]);
+        readProveDomain(ev::getProperty(o.get(), "floats"), opts.default_float, "floats");
+        readProveDomain(ev::getProperty(o.get(), "ints"), opts.default_int, "ints");
+        readProveDomain(ev::getProperty(o.get(), "loaded"), opts.loaded_float, "loaded");
+        readProveDomain(ev::getProperty(o.get(), "derivative"), opts.derivative, "derivative");
+        readProveDomain(ev::getProperty(o.get(), "gridExtent"), opts.grid_extent, "gridExtent");
+        auto num = [&](const char* name, auto& field) {
+            const Value v = ev::getProperty(o.get(), name);
+            if (ev::isUndefined(v)) return;
+            const double d = ev::toDouble(v);
+            if (!(d >= 0.0)) ev::throwRangeError(std::string("Kernel.prove: ") + name + " must be >= 0");
+            field = static_cast<std::remove_reference_t<decltype(field)>>(d);
+        };
+        num("unroll", opts.loop_unroll_bound);
+        num("budgetMs", opts.total_timeout_ms);
+        num("queryMs", opts.query_timeout_ms);
+        num("maxBoxes", opts.max_boxes);
+        const Value bounds = ev::getProperty(o.get(), "bounds");
+        if (!ev::isUndefined(bounds)) {
+            if (!ev::isObject(bounds)) return ev::throwTypeError("Kernel.prove: bounds expects an object");
+            ev::Persistent bp(bounds);
+            auto object = ev::globalValue("Object");
+            if (!object.found) return ev::throwError("Kernel.prove: no Object global");
+            ev::Persistent keysFn(ev::getProperty(object.value, "keys"));
+            const Value barg = bp.get();
+            auto keys = ev::call(keysFn.get(), ev::undefined(), std::span<const Value>(&barg, 1));
+            if (keys.thrown) return ev::throwValue(keys.value);
+            ev::Persistent names(keys.value);
+            const uint32_t n = static_cast<uint32_t>(ev::toDouble(ev::getProperty(names.get(), "length")));
+            for (uint32_t i = 0; i < n; ++i) {
+                const std::string k = ev::toUtf8(ev::getElement(names.get(), i));
+                KernelProveDomain d;
+                readProveDomain(ev::getProperty(bp.get(), k), d, "bounds['" + k + "']");
+                opts.bounds[k] = d;
+            }
+        }
+    }
+
+    KernelProveReport rep = kernel.prove(opts);
+
+    ev::Persistent findings(ev::makeArray(static_cast<uint32_t>(rep.findings.size())));
+    for (size_t i = 0; i < rep.findings.size(); ++i) {
+        const KernelProveSite& f = rep.findings[i];
+        ev::Persistent cex(ev::makeArray(static_cast<uint32_t>(f.counterexample.size())));
+        for (size_t j = 0; j < f.counterexample.size(); ++j) {
+            ev::ObjectBuilder in;
+            in.set("name", f.counterexample[j].name);
+            in.set("value", f.counterexample[j].value);
+            ev::Persistent iv(in.get());
+            cex.set(ev::setElement(cex.get(), static_cast<uint32_t>(j), iv.get()));
+        }
+        ev::Persistent ops(ev::makeArray(static_cast<uint32_t>(f.operands.size())));
+        for (size_t j = 0; j < f.operands.size(); ++j) {
+            ev::Persistent d(ev::fromDouble(f.operands[j]));
+            ops.set(ev::setElement(ops.get(), static_cast<uint32_t>(j), d.get()));
+        }
+        ev::Persistent inl(stringArray(f.inlined));
+        ev::ObjectBuilder fb;
+        fb.set("kind", f.kind);
+        fb.set("status", f.status);
+        fb.set("op", f.op);
+        fb.set("file", f.file);
+        fb.set("line", static_cast<double>(f.line));
+        fb.set("column", static_cast<double>(f.column));
+        fb.set("inlined", inl.get());
+        fb.set("counterexample", cex.get());
+        fb.set("operands", ops.get());
+        fb.set("result", f.result);
+        fb.set("detail", f.detail);
+        ev::Persistent fv(fb.get());
+        findings.set(ev::setElement(findings.get(), static_cast<uint32_t>(i), fv.get()));
+    }
+    ev::Persistent outputs(ev::makeArray(static_cast<uint32_t>(rep.outputs.size())));
+    for (size_t i = 0; i < rep.outputs.size(); ++i) {
+        const KernelProveRange& r = rep.outputs[i];
+        ev::ObjectBuilder rb;
+        rb.set("name", r.name);
+        rb.set("file", r.file);
+        rb.set("line", static_cast<double>(r.line));
+        rb.set("lo", r.lo);
+        rb.set("hi", r.hi);
+        rb.set("mayBeNaN", r.may_be_nan);
+        ev::Persistent rv(rb.get());
+        outputs.set(ev::setElement(outputs.get(), static_cast<uint32_t>(i), rv.get()));
+    }
+    ev::Persistent unmodelled(stringArray(rep.unmodelled_calls));
+
+    ev::ObjectBuilder out;
+    out.set("supported", rep.supported);
+    out.set("diagnostic", rep.diagnostic);
+    out.set("loopsTruncated", rep.loops_truncated);
+    out.set("sites", static_cast<double>(rep.sites));
+    out.set("proven", static_cast<double>(rep.proven));
+    out.set("counterexamples", static_cast<double>(rep.counterexamples));
+    out.set("unknown", static_cast<double>(rep.unknown));
+    out.set("findings", findings.get());
+    out.set("outputs", outputs.get());
+    out.set("unmodelledCalls", unmodelled.get());
+    out.set("ms", rep.ms);
+    return out.get();
+}
+
 Value js_kernelSetTelemetry(Value self, std::span<const Value> args) {
     KernelHandle* h = kernelHandle(self);
     if (!h || !h->kernel) {
@@ -260,6 +400,7 @@ void finishKernelTelemetry(KernelHandle& h, bool gpu) {
 void decorateKernelTargetExtras(ev::ObjectBuilder& b) {
     b.def("verify", 0, js_kernelVerify);
     b.def("verifySandbox", 0, js_kernelVerifySandbox);
+    b.def("prove", 1, js_kernelProve);
     b.def("setTelemetry", 1, js_kernelSetTelemetry);
     b.accessor("telemetrySlots", [](Value self, std::span<const Value>) -> Value {
         KernelHandle* h = kernelHandle(self);

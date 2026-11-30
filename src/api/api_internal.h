@@ -393,6 +393,8 @@ Value js_moduleKnobGradGrid(Value self, std::span<const Value> args);
 void syncKernelTelemetry(KernelHandle& h, bool gpu);
 void finishKernelTelemetry(KernelHandle& h, bool gpu);
 void decorateKernelTargetExtras(ev::ObjectBuilder& b);
+// Kernel.prove / KernelFn.prove: the options in args[0], the report as an object.
+Value proveKernelValue(const CompiledKernel& kernel, std::span<const Value> args);
 // Registered and resolved modules of these names take the new sources.
 void updateRegisteredSources(const std::unordered_map<std::string, std::string>& sources);
 void configureCompilerModulesAndOptions(
