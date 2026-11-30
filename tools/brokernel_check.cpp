@@ -45,6 +45,8 @@ void printUsage(std::ostream& os) {
        << "  --no-spirv                 Lex/parse/sema check only (skip SPIR-V & CPU codegen)\n"
        << "  --enable-checks            Compile with runtime check() instrumentation\n"
        << "  --dump-mir                 Print each GPU build's MIR (the function SPIR-V is made from)\n"
+       << "  --costs                    Print each GPU build's MIR instructions by source function\n"
+       << "                             (self, and total with what it inlines; a loop body counts once)\n"
        << "  --prove                    Prove each GPU build's values: NaN / infinity / division by zero /\n"
        << "                             float-to-int sites (with counterexample inputs), output ranges\n"
        << "  --bound <name>=<lo>:<hi>   Domain of an input for --prove (a parameter, a leaf such as v.uv.x,\n"
@@ -268,6 +270,7 @@ int main(int argc, char** argv) {
     bool enable_checks = false;
     bool json = false;
     bool dump_mir = false;
+    bool costs = false;
     bool prove = false;
     brokernel::KernelProveOptions prove_opts;
 
@@ -295,6 +298,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--dump-mir") {
             dump_mir = true;
+            continue;
+        }
+        if (arg == "--costs") {
+            costs = true;
             continue;
         }
         if (arg == "--prove") {
@@ -455,6 +462,17 @@ int main(int argc, char** argv) {
         }
         for (const auto& k : res.kernels) {
             out.kernels.push_back(k.name);
+            if (costs && !k.function_costs.empty()) {
+                // Largest total first; the entry's total is the stage's whole count.
+                std::cout << file.string() << ": " << k.name << ": " << k.function_costs.front().total
+                          << " MIR instructions\n";
+                std::cout << "      total    self  function\n";
+                for (const auto& fc : k.function_costs) {
+                    char row[64];
+                    std::snprintf(row, sizeof(row), "  %9u %7u  ", fc.total, fc.self);
+                    std::cout << row << fc.name << "\n";
+                }
+            }
             if (dump_mir && k.gpu_mir_module_) {
                 if (const brass::Function* fn = k.gpu_mir_module_->get_function(k.gpu_mir_entry_)) {
                     std::cout << "// " << file.string() << ": " << k.name << "\n";

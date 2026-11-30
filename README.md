@@ -107,6 +107,9 @@ rapid world iteration by a coding agent:
   - Type-checks and compiles `.bk` files or directories (`-I <dir>`,
     `--resolve <prefix>=<dir>`, `--verify`, `--no-spirv`, `--enable-checks`, `--json`).
   - `--dump-mir` prints each GPU build's MIR.
+  - `--costs` prints each GPU build's MIR instructions by source function
+    (`CompiledKernel::function_costs`): `self` for its own body, `total` with
+    what it inlines. A loop body counts once, so it is code size, not time.
   - `--prove` runs `CompiledKernel::prove` (brass's MIR value prover over the
     GPU build) on every GPU build, compute, vertex and fragment (a fragment's
     `dpdx` / `dpdy` and `frag_coord` are bounded inputs, `--bound dpdx=lo:hi`):
