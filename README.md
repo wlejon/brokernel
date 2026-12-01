@@ -106,6 +106,11 @@ rapid world iteration by a coding agent:
 - **Standalone CLI checker (`brokernel-check`).**
   - Type-checks and compiles `.bk` files or directories (`-I <dir>`,
     `--resolve <prefix>=<dir>`, `--verify`, `--no-spirv`, `--enable-checks`, `--json`).
+  - `--entry <name>` (repeatable) compiles only that entry, as a host builds
+    one stage of a file; `--each-entry` compiles every `@kernel` / `@compute`
+    / `@vertex` / `@fragment` fn of a file on its own, and in a module with
+    none each fn, one that builds only inside a stage (it samples a texture)
+    reported as a note.
   - `--dump-mir` prints each GPU build's MIR.
   - `--costs` prints each GPU build's MIR instructions by source function
     (`CompiledKernel::function_costs`): `self` for its own body, `total` with
