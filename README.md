@@ -124,8 +124,11 @@ rapid world iteration by a coding agent:
     GPU build) on every GPU build, compute, vertex and fragment (a fragment's
     `dpdx` / `dpdy` and `frag_coord` are bounded inputs, `--bound dpdx=lo:hi`;
     a stage's `@location` inputs are `in<location>.<lane>`, `--bound in0=lo:hi`;
+    with a declared `@workgroup_size`, `local_id.x` is inside [0, size),
+    `workgroup_id.x` [0, 65535] and `global_id.x` below 65536 workgroups;
     stage outputs and buffer / image / shared stores are sinks, and a later
-    read of what was stored takes the `--loaded` domain):
+    read of what was stored takes the `--loaded` domain; a value only one arm
+    of a select takes, `x > 0.0 ? log2(x) : y`, is checked where that arm is):
     each float operation that can make a
     NaN or an infinity from finite operands, divide by zero, or convert a
     float an integer cannot hold, and each integer division by zero, is

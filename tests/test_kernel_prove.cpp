@@ -203,6 +203,24 @@ static void test_workgroup_size_bounds_local_id() {
     KernelProveReport bad = prove(src(9).c_str(), "k");
     CHECK(bad.supported);
     CHECK(has_finding(bad, "div-zero", "counterexample"));
+
+    // A division the coordinates' bounds do not touch keeps its
+    // counterexample, behind guards on them (the integers taken at their
+    // upper bounds: width 0 would fail p.x < width).
+    const char* guarded = R"(
+        struct U { width: i32, height: i32, lo: f32, hi: f32 }
+        @binding(0, 0) var dst: buffer<f32>;
+        @compute @workgroup_size(8, 8, 1)
+        fn k(u: U) {
+            let p = global_id().xy * 4 + vec2<i32>(1, 1);
+            if (p.x < u.width && p.y < u.height) {
+                dst[p.x] = 1.0 / (u.hi - u.lo);
+            }
+        }
+    )";
+    KernelProveReport g = prove(guarded, "k");
+    CHECK(g.supported);
+    CHECK(has_finding(g, "div-zero", "counterexample"));
 }
 
 int main() {

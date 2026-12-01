@@ -346,6 +346,9 @@ struct KernelProveOptions {
     /// its indices ("segs.z"), or any enclosing one ("params.city", "segs").
     /// A stage's @location inputs are "in<location>.<lane>" ("in0.x", or "in0"
     /// for every lane); "vertex_index" / "instance_index" default to [0, 2^24].
+    /// A compute stage with a declared @workgroup_size has "local_id.<axis>"
+    /// in [0, size), "workgroup_id.<axis>" in [0, 65535] and "global_id.x"
+    /// below 65536 workgroups.
     std::unordered_map<std::string, KernelProveDomain> bounds;
     KernelProveDomain default_float{-1e6, 1e6};
     KernelProveDomain default_int{-2147483648.0, 2147483647.0};
