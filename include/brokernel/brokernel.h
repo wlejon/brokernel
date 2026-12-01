@@ -435,6 +435,7 @@ public:
     Stage stage = Stage::Compute;
     uint32_t grid_dim = 0;               // 0 = point kernel, 1..3 = 1D/2D/3D grid kernel
     uint32_t local_size[3] = {64, 1, 1};
+    bool local_size_declared = false;    // from the source's @workgroup_size, not a default
     std::shared_ptr<const TypeRegistry> types;
     std::vector<KernelParamInfo> params; // Source parameters
     std::vector<KernelParamInfo> all_mir_params; // Includes implicit GridDim and ReturnStore

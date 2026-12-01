@@ -163,6 +163,7 @@ CompileResult Compiler::compile_uncached(
         ck.is_pub = fn->is_pub;
         ck.stage = fn->stage;
         ck.grid_dim = fn->grid_dim;
+        ck.local_size_declared = fn->has_explicit_local_size;
         for (int i = 0; i < 3; ++i) {
             ck.local_size[i] = fn->has_explicit_local_size ? fn->local_size[i]
                                : (fn->grid_dim >= 2 ? fn->local_size[i] : opts.local_size[i]);

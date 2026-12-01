@@ -184,7 +184,29 @@ static void test_select_arm_guard() {
     CHECK(has_finding(bad, "overflow", "counterexample"));
 }
 
+// A declared @workgroup_size bounds local_id: 8 - local_id().x is never zero
+// in an 8-wide workgroup, and is in a 9-wide one.
+static void test_workgroup_size_bounds_local_id() {
+    auto src = [](int n) {
+        return std::string(R"(
+            @binding(0, 0) var dst: buffer<f32>;
+            @compute @workgroup_size()") + std::to_string(n) + R"(, 1, 1)
+            fn k() {
+                let t = local_id().x;
+                dst[global_id().x] = 1.0 / f32(8 - t);
+            }
+        )";
+    };
+    KernelProveReport ok = prove(src(8).c_str(), "k");
+    CHECK(ok.supported);
+    CHECK(ok.counterexamples == 0);
+    KernelProveReport bad = prove(src(9).c_str(), "k");
+    CHECK(bad.supported);
+    CHECK(has_finding(bad, "div-zero", "counterexample"));
+}
+
 int main() {
+    test_workgroup_size_bounds_local_id();
     test_select_arm_guard();
     test_slot_reads_agree();
     test_exp2_hazard_kept();

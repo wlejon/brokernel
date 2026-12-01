@@ -108,6 +108,10 @@ KernelProveReport CompiledKernel::prove(const KernelProveOptions& opts) const {
     mo.default_int = to_mir(opts.default_int);
     mo.loaded_float = to_mir(opts.loaded_float);
     mo.derivative = to_mir(opts.derivative);
+    // A declared @workgroup_size is the size the stage runs with.
+    if (local_size_declared && stage == Stage::Compute) {
+        for (int i = 0; i < 3; ++i) mo.workgroup_size[i] = local_size[i];
+    }
     mo.loop_unroll_bound = opts.loop_unroll_bound;
     mo.max_boxes = opts.max_boxes;
     mo.query_timeout_ms = opts.query_timeout_ms;
