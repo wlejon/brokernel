@@ -48,6 +48,11 @@ void printUsage(std::ostream& os) {
     os << "Usage: brokernel-check [options] <file-or-dir>...\n"
        << "Options:\n"
        << "  -h, --help                 Show this help message\n"
+       << "  --entry <name>             Compile only this entry (CompileOptions::entry_name), as a\n"
+       << "                             host builds one stage of a file (repeatable)\n"
+       << "  --each-entry               Compile each entry of a file on its own (each @kernel / @compute /\n"
+       << "                             @vertex / @fragment fn; a module with none: each fn, and one\n"
+       << "                             that builds only inside a stage is a note, not a failure)\n"
        << "  -I <dir>                   Add module search path (repeatable)\n"
        << "  --resolve <prefix>=<dir>   Map <prefix>::name to <dir>/<name>.bk (repeatable)\n"
        << "  --verify                   Verify Compute SPIR-V safety & barrier uniformity\n"
@@ -310,6 +315,8 @@ int main(int argc, char** argv) {
     bool costs = false;
     bool profile = false;
     bool prove = false;
+    bool each_entry = false;
+    std::vector<std::string> only_entries;
     brokernel::KernelProveOptions prove_opts;
 
     for (int i = 1; i < argc; ++i) {
@@ -352,6 +359,18 @@ int main(int argc, char** argv) {
         }
         if (arg == "--prove") {
             prove = true;
+            continue;
+        }
+        if (arg == "--each-entry") {
+            each_entry = true;
+            continue;
+        }
+        if (arg == "--entry") {
+            if (i + 1 >= argc) {
+                std::cerr << "brokernel-check: missing name after --entry\n";
+                return 1;
+            }
+            only_entries.emplace_back(argv[++i]);
             continue;
         }
         if (arg == "--bound" || arg == "--floats" || arg == "--loaded" || arg == "--unroll" || arg == "--budget") {
@@ -475,42 +494,99 @@ int main(int argc, char** argv) {
     size_t failed = 0;
 
     for (const auto& file : files) {
-        brokernel::Compiler compiler;
-        for (const auto& sp : search_paths) {
-            compiler.add_search_path(sp);
-        }
-        if (!resolvers.empty()) {
-            compiler.set_module_resolver([&resolvers](std::string_view name) {
-                return resolvePrefixedModule(name, resolvers);
-            });
-        }
+        auto compile_entry = [&](const std::string& entry) {
+            brokernel::Compiler compiler;
+            for (const auto& sp : search_paths) {
+                compiler.add_search_path(sp);
+            }
+            if (!resolvers.empty()) {
+                compiler.set_module_resolver([&resolvers](std::string_view name) {
+                    return resolvePrefixedModule(name, resolvers);
+                });
+            }
 
-        brokernel::CompileOptions opts;
-        opts.compile_cpu = false;
-        if (no_spirv) {
-            opts.emit_spirv = false;
-        }
-        if (enable_checks) {
-            opts.enable_checks = true;
-        }
-        if (sandbox && !no_spirv) {
-            opts.harden_sandbox = true;
-        }
-        opts.profile = profile;
+            brokernel::CompileOptions opts;
+            opts.compile_cpu = false;
+            if (no_spirv) {
+                opts.emit_spirv = false;
+            }
+            if (enable_checks) {
+                opts.enable_checks = true;
+            }
+            if (sandbox && !no_spirv) {
+                opts.harden_sandbox = true;
+            }
+            opts.profile = profile;
+            opts.entry_name = entry;
+            return compiler.compile_file(file, opts);
+        };
 
-        brokernel::CompileResult res = compiler.compile_file(file, opts);
-        ModuleCheckOutcome out;
-        out.file = file.string();
-        out.ok = res.ok;
-        out.diagnostics = res.diagnostics.items();
-        // Which builds each function is inlined into (a helper's callers).
-        std::map<std::string, std::vector<std::string>> callers_of;
-        for (const auto& k : res.kernels) {
-            for (const auto& fc : k.function_costs) {
-                if (fc.name != k.name) callers_of[fc.name].push_back(k.name);
+        // The builds of this file: the whole module, or each entry on its
+        // own (--entry, --each-entry). A module with no entry is a library:
+        // each of its functions is built alone, and one that builds only
+        // inside a stage (it samples a texture, reads a fragment's input)
+        // is a note.
+        struct Unit {
+            std::string entry;
+            bool library_fn = false;
+            brokernel::CompileResult res;
+        };
+        std::vector<Unit> units;
+        if (each_entry || !only_entries.empty()) {
+            std::vector<std::string> entries, library_fns;
+            std::ifstream in(file, std::ios::binary);
+            std::stringstream ss;
+            ss << in.rdbuf();
+            brokernel::DiagnosticBag pd;
+            if (auto ast = brokernel::parse_source(ss.str(), file.string(), pd)) {
+                for (const auto& fn : ast->functions) {
+                    if (!only_entries.empty()) {
+                        if (std::find(only_entries.begin(), only_entries.end(), fn.name) != only_entries.end()) {
+                            entries.push_back(fn.name);
+                        }
+                    } else if (fn.is_entry_kernel()) {
+                        entries.push_back(fn.name);
+                    } else if (fn.generic_params.empty()) {
+                        library_fns.push_back(fn.name);
+                    }
+                }
+            }
+            if (!only_entries.empty() && entries.empty()) continue;   // none of the named entries here
+            for (const auto& e : entries) units.push_back({e, false, compile_entry(e)});
+            if (entries.empty()) {
+                for (const auto& f : library_fns) units.push_back({f, true, compile_entry(f)});
             }
         }
-        for (const auto& k : res.kernels) {
+        if (units.empty()) units.push_back({std::string(), false, compile_entry(std::string())});
+
+        ModuleCheckOutcome out;
+        out.file = file.string();
+        out.ok = true;
+        for (const auto& u : units) {
+            if (!u.res.ok && u.library_fn) {
+                if (!json) {
+                    const auto& items = u.res.diagnostics.items();
+                    std::cout << baseName(out.file) << ": " << u.entry << ": builds only inside a stage ("
+                              << (items.empty() ? std::string("no build") : items.front().message) << ")\n";
+                }
+                continue;
+            }
+            if (!u.res.ok) out.ok = false;
+            const auto& items = u.res.diagnostics.items();
+            out.diagnostics.insert(out.diagnostics.end(), items.begin(), items.end());
+        }
+        // Which builds each function is inlined into (a helper's callers).
+        std::map<std::string, std::vector<std::string>> callers_of;
+        for (const auto& u : units) {
+            for (const auto& k : u.res.kernels) {
+                for (const auto& fc : k.function_costs) {
+                    if (fc.name != k.name) callers_of[fc.name].push_back(k.name);
+                }
+            }
+        }
+        for (const auto& u : units)
+        for (const auto& k : u.res.kernels) {
+            const brokernel::CompileResult& res = u.res;
             out.kernels.push_back(k.name);
             if (costs && !k.function_costs.empty()) {
                 // Largest total first; the entry's total is the stage's whole count.
@@ -542,7 +618,8 @@ int main(int argc, char** argv) {
         }
 
         if (out.ok && verify && !no_spirv) {
-            for (const auto& k : res.kernels) {
+            for (const auto& u : units)
+            for (const auto& k : u.res.kernels) {
                 if (k.stage != brokernel::Stage::Compute || k.spirv.words.empty()) continue;
                 VerifyEntry ve;
                 ve.kernel = k.name;
@@ -554,7 +631,8 @@ int main(int argc, char** argv) {
         }
 
         if (out.ok && sandbox && !no_spirv) {
-            for (const auto& k : res.kernels) {
+            for (const auto& u : units)
+            for (const auto& k : u.res.kernels) {
                 if (k.stage != brokernel::Stage::Compute || k.spirv.words.empty()) continue;
                 SandboxEntry se;
                 se.kernel = k.name;
@@ -580,8 +658,8 @@ int main(int argc, char** argv) {
         } else {
             ++failed;
             if (!json) {
-                if (!res.ok) {
-                    std::cerr << res.error_message() << "\n";
+                for (const auto& u : units) {
+                    if (!u.res.ok && !u.library_fn) std::cerr << u.res.error_message() << "\n";
                 }
                 for (const auto& ve : out.verify) {
                     if (!ve.ok) {

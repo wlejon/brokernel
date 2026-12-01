@@ -158,7 +158,34 @@ static void test_exp2_hazard_kept() {
     CHECK(has_finding(rep, "div-zero", "counterexample"));
 }
 
+// `c ? log2(x) : y` computes the log on both sides; it is a hazard only where
+// its arm is taken. x > 0 keeps log2 finite; x >= 0 takes log2(0).
+static void test_select_arm_guard() {
+    const char* guarded = R"(
+        @fragment fn f(@location(0) x: f32) {
+            let y = x > 0.0 ? log2(x) : -1.0;
+            set_frag_color(vec4<f32>(y, 0.0, 0.0, 1.0));
+        }
+    )";
+    KernelProveOptions po;
+    po.bounds["in0"] = {0.0, 10.0};
+    KernelProveReport rep = prove(guarded, "f", po);
+    CHECK(rep.supported);
+    CHECK(rep.counterexamples == 0);
+
+    const char* unguarded = R"(
+        @fragment fn f(@location(0) x: f32) {
+            let y = x >= 0.0 ? log2(x) : -1.0;
+            set_frag_color(vec4<f32>(y, 0.0, 0.0, 1.0));
+        }
+    )";
+    KernelProveReport bad = prove(unguarded, "f", po);
+    CHECK(bad.supported);
+    CHECK(has_finding(bad, "overflow", "counterexample"));
+}
+
 int main() {
+    test_select_arm_guard();
     test_slot_reads_agree();
     test_exp2_hazard_kept();
     test_scalar_then_vector_read();

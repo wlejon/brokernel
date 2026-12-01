@@ -183,7 +183,26 @@ static void test_generic_type_pattern_inference() {
     }
 }
 
+// A root-module function wrapping an imported one of the same name (the
+// imported one is instantiated first, as a callee): a call by the plain name
+// is the root module's.
+static void test_same_name_across_modules() {
+    Compiler compiler;
+    compiler.register_module("other", "module other; pub fn pick(x: f64, s: f64) -> f64 { return x * s; }");
+    auto res = compiler.compile_source(R"(
+        import other;
+        fn pick(x: f64) -> f64 { return other::pick(x, 100.0) + 1.0; }
+        @kernel @cpu fn k(x: f64) -> f64 { return pick(x); }
+    )", "same_name.bk");
+    if (!res.ok) std::cerr << res.error_message() << "\n";
+    assert(res.ok);
+    const auto* k = res.find_kernel("k");
+    assert(k != nullptr);
+    assert(std::abs(k->eval_f64({KernelArg(2.0)}) - 201.0) < 1e-12);
+}
+
 int main() {
+    test_same_name_across_modules();
     test_builtin_stdlib_modules();
     test_custom_and_filesystem_modules_and_cycles();
     test_generic_stencil_filter_module();

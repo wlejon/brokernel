@@ -29,8 +29,13 @@ void CheckedParam::record_stencil_offset(int32_t dx, int32_t dy, int32_t dz) {
 }
 
 const CheckedFunction* CheckedModule::find_function(std::string_view name) const noexcept {
+    // Its own name first: an imported function's source name ("helper" of
+    // helpx__helper) must not stand for the root module's function of that name.
     for (const auto& fn : functions) {
-        if (fn.name == name || fn.source_name == name) return &fn;
+        if (fn.name == name) return &fn;
+    }
+    for (const auto& fn : functions) {
+        if (fn.source_name == name) return &fn;
     }
     return nullptr;
 }

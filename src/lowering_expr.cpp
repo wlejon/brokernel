@@ -246,6 +246,12 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                 }
                 return out;
             }
+            if (lv.empty() || rv.empty()) {
+                diags.error((lv.empty() ? e->lhs : e->rhs)->span,
+                            "internal error: an operand of type '" + (lv.empty() ? lt : rt).to_string() +
+                                "' lowered to no value");
+                return make_zero_leaves(e->resolved_type);
+            }
             if (lt.scalar == ScalarKind::DF32) return lower_df32_binary(e->binary_op, lv, rv);
             size_t n = std::max(lv.size(), rv.size());
             ValueList out;
@@ -301,6 +307,11 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                 return lower_df32_field(recv, rt, e->name);
             }
             if (rt.is_scalar()) return recv;
+            if (recv.empty()) {
+                diags.error(e->span, "internal error: '." + e->name + "' of a '" + rt.to_string() +
+                                     "' that lowered to no value");
+                return make_zero_leaves(e->resolved_type);
+            }
             if (rt.is_vector()) {
                 ValueList out;
                 out.reserve(e->name.size());
