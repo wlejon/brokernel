@@ -34,6 +34,7 @@ target_compile_definitions(test_df32 PRIVATE
 brokernel_add_test(test_runtime_knobs_ad)
 brokernel_add_test(test_knob_grid_opt)
 brokernel_add_test(test_verify_multitarget)
+brokernel_add_test(test_kernel_prove)
 brokernel_add_test(test_telemetry)
 brokernel_add_test(test_diagnostics)
 brokernel_add_test(test_stdlib_domains)

@@ -117,7 +117,10 @@ rapid world iteration by a coding agent:
     slots). bro's `scene.profileShaders` runs and reads them.
   - `--prove` runs `CompiledKernel::prove` (brass's MIR value prover over the
     GPU build) on every GPU build, compute, vertex and fragment (a fragment's
-    `dpdx` / `dpdy` and `frag_coord` are bounded inputs, `--bound dpdx=lo:hi`):
+    `dpdx` / `dpdy` and `frag_coord` are bounded inputs, `--bound dpdx=lo:hi`;
+    a stage's `@location` inputs are `in<location>.<lane>`, `--bound in0=lo:hi`;
+    stage outputs and buffer / image / shared stores are sinks, and a later
+    read of what was stored takes the `--loaded` domain):
     each float operation that can make a
     NaN or an infinity from finite operands, divide by zero, or convert a
     float an integer cannot hold, and each integer division by zero, is

@@ -64,7 +64,7 @@ void printUsage(std::ostream& os) {
        << "  --bound <name>=<lo>:<hi>   Domain of an input for --prove (a parameter, a leaf such as v.uv.x,\n"
        << "                             grid.width, a store: the floats read from it, a resource's field\n"
        << "                             such as params.city.w, a buffer's segs.z, a fragment's dpdx / dpdy /\n"
-       << "                             frag_coord.x) (repeatable)\n"
+       << "                             frag_coord.x, a stage input in0 / in0.x) (repeatable)\n"
        << "  --floats <lo>:<hi>         Default domain of float inputs for --prove (default -1e6:1e6)\n"
        << "  --loaded <lo>:<hi>         Domain of floats read from memory and textures (default -1e6:1e6)\n"
        << "  --unroll <n>               Loop unroll bound for --prove (default 4)\n"

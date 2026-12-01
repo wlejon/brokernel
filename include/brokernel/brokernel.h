@@ -344,6 +344,8 @@ struct KernelProveOptions {
     /// reads are named by the field they read ("params.city.w", a buffer's
     /// "segs[3].z" or "segs[i].z"), and bound by that name, the same without
     /// its indices ("segs.z"), or any enclosing one ("params.city", "segs").
+    /// A stage's @location inputs are "in<location>.<lane>" ("in0.x", or "in0"
+    /// for every lane); "vertex_index" / "instance_index" default to [0, 2^24].
     std::unordered_map<std::string, KernelProveDomain> bounds;
     KernelProveDomain default_float{-1e6, 1e6};
     KernelProveDomain default_int{-2147483648.0, 2147483647.0};

@@ -1,0 +1,170 @@
+// CompiledKernel::prove over real stages: a fragment's outputs, its stage
+// inputs and their bounds, an image store of a vector texel, and the fast
+// exp2 a GPU build calls.
+#include "brokernel/brokernel.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+using namespace brokernel;
+
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::fprintf(stderr, "CHECK FAILED (%s:%d): %s\n", __FILE__, __LINE__, #cond);         \
+            std::abort();                                                                          \
+        }                                                                                          \
+    } while (0)
+
+static KernelProveReport prove(const char* src, const char* entry, const KernelProveOptions& po = {}) {
+    CompileOptions opts;
+    opts.compile_cpu = false;
+    auto res = compile_source(src, "prove.bk", opts);
+    if (!res.ok) std::fprintf(stderr, "compile err: %s\n", res.error_message().c_str());
+    CHECK(res.ok);
+    const CompiledKernel* k = res.find_kernel(entry);
+    CHECK(k);
+    KernelProveReport rep = k->prove(po);
+    if (!rep.supported) std::fprintf(stderr, "%s: %s\n", entry, rep.diagnostic.c_str());
+    return rep;
+}
+
+static bool has_finding(const KernelProveReport& rep, const std::string& kind, const std::string& status) {
+    for (const auto& f : rep.findings) {
+        if (f.kind == kind && f.status == status) return true;
+    }
+    return false;
+}
+
+// A fragment that writes its colour is proved: the output is a sink, and the
+// stage input it divides by is named in<location>.<lane>.
+static void test_fragment_stage_input() {
+    const char* src = R"(
+        @fragment fn f(@location(0) uv: vec2<f32>) {
+            set_frag_color(vec4<f32>(1.0 / uv.x, uv.y, 0.0, 1.0));
+        }
+    )";
+    KernelProveReport wide = prove(src, "f");
+    CHECK(wide.supported);
+    CHECK(has_finding(wide, "div-zero", "counterexample"));
+    bool named = false;
+    for (const auto& f : wide.findings) {
+        for (const auto& in : f.counterexample) named = named || in.name == "in0.x";
+    }
+    CHECK(named);
+
+    KernelProveOptions po;
+    po.bounds["in0"] = {0.5, 1.0};
+    KernelProveReport narrow = prove(src, "f", po);
+    CHECK(narrow.supported);
+    CHECK(narrow.counterexamples == 0);
+    CHECK(narrow.unknown == 0);
+}
+
+// A compute kernel storing a vector texel: the store's vector argument is
+// passed through, not an undefined value.
+static void test_image_store_vector() {
+    const char* src = R"(
+        @binding(0, 0) var src_buf: read_buffer<vec4<f32>>;
+        @binding(0, 1) @format(rgba32f) var dst: image2d<vec4<f32>>;
+
+        @compute @workgroup_size(16, 16, 1)
+        fn blit(w: i32) {
+            let p = global_id().xy;
+            if (p.x >= w) {
+                return;
+            }
+            let t = src_buf[p.y * w + p.x];
+            dst.store(p, t / max(t.w, 1.0));
+        }
+    )";
+    KernelProveReport rep = prove(src, "blit");
+    CHECK(rep.supported);
+    CHECK(rep.diagnostic.empty());
+    CHECK(rep.counterexamples == 0);
+}
+
+// exp2 is positive: 1 / exp2(x) cannot divide by zero for x in [-10, 10].
+static void test_exp2_positive() {
+    const char* src = R"(
+        @fragment fn f(@location(0) x: f32) {
+            set_frag_color(vec4<f32>(1.0 / exp2(x), 0.0, 0.0, 1.0));
+        }
+    )";
+    KernelProveOptions po;
+    po.bounds["in0"] = {-10.0, 10.0};
+    KernelProveReport rep = prove(src, "f", po);
+    CHECK(rep.supported);
+    CHECK(rep.counterexamples == 0);
+    CHECK(!has_finding(rep, "div-zero", "unknown"));
+}
+
+// One uniform field read as a scalar and then as the vector holding it: two
+// values, not one, so the vector keeps its four lanes.
+static void test_scalar_then_vector_read() {
+    const char* src = R"(
+        struct U {
+            v: vec4<f32>,
+        }
+        @fragment fn g(@binding(0, 0) u: uniform<U>) {
+            let a = u.v.x;
+            if (a > 0.5) {
+                set_frag_color(vec4<f32>(1.0, 0.0, 0.0, 1.0));
+                return;
+            }
+            let b = u.v;
+            set_frag_color(vec4<f32>(a, b.y, b.z / max(b.w, 1.0), 1.0));
+        }
+    )";
+    KernelProveReport rep = prove(src, "g");
+    CHECK(rep.supported);
+    CHECK(rep.counterexamples == 0);
+}
+
+// Reads of one uniform slot are one value: past `u.v.x > 0.5` returning,
+// `b.x - 1.0` (b = u.v) is never zero, so no counterexample may pick
+// u.v.x = 0 for the guard and b.x = 1 for the division.
+static void test_slot_reads_agree() {
+    const char* src = R"(
+        struct U {
+            v: vec4<f32>,
+        }
+        @fragment fn g(@binding(0, 0) u: uniform<U>) {
+            if (u.v.x > 0.5) {
+                set_frag_color(vec4<f32>(1.0, 0.0, 0.0, 1.0));
+                return;
+            }
+            let b = u.v;
+            set_frag_color(vec4<f32>(1.0 / (b.x - 1.0), b.y, 0.0, 1.0));
+        }
+    )";
+    KernelProveReport rep = prove(src, "g");
+    CHECK(rep.supported);
+    CHECK(!has_finding(rep, "div-zero", "counterexample"));
+}
+
+// The tightened range of a math result keeps a real hazard: exp2(0) - 1 is 0.
+static void test_exp2_hazard_kept() {
+    const char* src = R"(
+        @fragment fn f(@location(0) x: f32) {
+            set_frag_color(vec4<f32>(1.0 / (exp2(x) - 1.0), 0.0, 0.0, 1.0));
+        }
+    )";
+    KernelProveOptions po;
+    po.bounds["in0"] = {-1.0, 1.0};
+    KernelProveReport rep = prove(src, "f", po);
+    CHECK(rep.supported);
+    CHECK(has_finding(rep, "div-zero", "counterexample"));
+}
+
+int main() {
+    test_slot_reads_agree();
+    test_exp2_hazard_kept();
+    test_scalar_then_vector_read();
+    test_fragment_stage_input();
+    test_exp2_positive();
+    test_image_store_vector();
+    std::printf("test_kernel_prove: ALL PASSED\n");
+    return 0;
+}
