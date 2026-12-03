@@ -213,11 +213,14 @@ CompileResult Compiler::compile_uncached(
                 const auto t_opt0 = clock::now();
                 brass::GpuOptOptions gpu_opts;
                 gpu_opts.opt_level = opts.opt_level;
-                // Superoptimization & SMT guard elimination run expensive bitvector SAT queries;
-                // reserve them for explicit opt_level >= 3 (matching new_cpu_build).
+                // SMT guard elimination asks brass's bitvector solver whether a
+                // guard can fail; it runs from opt_level 2, the default, as in
+                // new_cpu_build. Superoptimization asks it far more (the engine's
+                // shaders compile ~15x slower with it, to no fewer instructions
+                // than guard elimination alone) and waits for opt_level 3.
                 gpu_opts.enable_superopt = (opts.opt_level >= 3);
                 gpu_opts.enable_gpu_superopt = (opts.opt_level >= 3);
-                gpu_opts.enable_smt_guard_elim = (opts.opt_level >= 3);
+                gpu_opts.enable_smt_guard_elim = (opts.opt_level >= 2);
                 const brass::verify::GpuKernelContract gpu_contract =
                     ck.build_gpu_contract(lowered.gpu_function);
                 gpu_opts.enable_proof_guided_opt = true;

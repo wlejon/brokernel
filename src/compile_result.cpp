@@ -121,8 +121,10 @@ std::shared_ptr<CompiledKernel::CpuBuild> new_cpu_build(const CompileOptions& op
     // Fast math fuses multiply-adds where the host has FMA.
     cpu->options.enable_fma = brass::host_has_fma();
     cpu->options.enable_parallel = false;
+    // Guard elimination, as on the GPU; superoptimization is off (it makes the
+    // std::noise kernels JIT about 15x slower).
     cpu->options.enable_superopt = false;
-    cpu->options.enable_smt_guard_elim = false;
+    cpu->options.enable_smt_guard_elim = (opts.opt_level >= 2);
     return cpu;
 }
 
