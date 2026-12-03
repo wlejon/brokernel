@@ -286,8 +286,6 @@ void ModuleRegistry::register_builtin_modules() {
 
     register_module("noise", std_noise_source(), "<builtin:noise.bk>");
     aliases_["std::noise"] = "noise";
-    aliases_["fastnoise"] = "noise";
-    aliases_["std::fastnoise"] = "noise";
 
     register_module("filter", kStdFilterSource, "<builtin:filter.bk>");
     aliases_["std::filter"] = "filter";
