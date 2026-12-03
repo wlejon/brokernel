@@ -174,6 +174,8 @@ Value js_kernelVerifySandbox(Value self, std::span<const Value>) {
     out.set("collectivesProven", static_cast<double>(rep.collectives_proven));
     out.set("clampedGlobalLoads", static_cast<double>(rep.clamped_global_loads));
     out.set("clampedGlobalStores", static_cast<double>(rep.clamped_global_stores));
+    out.set("clampedSharedLoads", static_cast<double>(rep.clamped_shared_loads));
+    out.set("clampedSharedStores", static_cast<double>(rep.clamped_shared_stores));
     out.set("skippedProvenAccesses", static_cast<double>(rep.skipped_proven_accesses));
     out.set("loopsFuelInstrumented", static_cast<double>(rep.loops_fuel_instrumented));
     out.set("hasProofReceipt", rep.proof_receipt.has_value());

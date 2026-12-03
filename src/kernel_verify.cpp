@@ -52,7 +52,8 @@ brass::verify::GpuProofReceipt make_sandbox_receipt(
     bar.barriers_proven = static_cast<uint32_t>(sb.barriers_proven);
     bar.collectives_proven = static_cast<uint32_t>(sb.collectives_proven);
 
-    const uint32_t clamped = static_cast<uint32_t>(sb.clamped_global_loads + sb.clamped_global_stores);
+    const uint32_t clamped = static_cast<uint32_t>(sb.clamped_global_loads + sb.clamped_global_stores +
+                                                   sb.clamped_shared_loads + sb.clamped_shared_stores);
     return brass::verify::issue_gpu_proof_receipt(
         spirv_words, contract, mem, bar, sb.hardening_tier, clamped);
 }

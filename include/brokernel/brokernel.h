@@ -323,6 +323,8 @@ struct KernelSandboxReport {
     size_t collectives_proven = 0;
     size_t clamped_global_loads = 0;
     size_t clamped_global_stores = 0;
+    size_t clamped_shared_loads = 0;  // workgroup `shared` arrays; atomics included
+    size_t clamped_shared_stores = 0;
     size_t skipped_proven_accesses = 0;
     size_t loops_fuel_instrumented = 0;
     std::vector<std::string> violations;

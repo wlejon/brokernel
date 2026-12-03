@@ -273,6 +273,8 @@ CompileResult Compiler::compile_uncached(
                 sb.collectives_proven = sr.collectives_proven;
                 sb.clamped_global_loads = hres.clamp.clamped_global_loads;
                 sb.clamped_global_stores = hres.clamp.clamped_global_stores;
+                sb.clamped_shared_loads = hres.clamp.clamped_shared_loads;
+                sb.clamped_shared_stores = hres.clamp.clamped_shared_stores;
                 sb.skipped_proven_accesses = hres.clamp.skipped_proven_accesses;
                 sb.loops_fuel_instrumented = hres.fuel.loops_fuel_instrumented;
                 sb.violations = hres.violations;
@@ -327,8 +329,9 @@ CompileResult Compiler::compile_uncached(
                     bar.barriers_proven = static_cast<uint32_t>(sb.barriers_proven);
                     bar.collectives_proven = static_cast<uint32_t>(sb.collectives_proven);
 
-                    const uint32_t clamped =
-                        static_cast<uint32_t>(sb.clamped_global_loads + sb.clamped_global_stores);
+                    const uint32_t clamped = static_cast<uint32_t>(
+                        sb.clamped_global_loads + sb.clamped_global_stores +
+                        sb.clamped_shared_loads + sb.clamped_shared_stores);
                     sb.proof_receipt = brass::verify::issue_gpu_proof_receipt(
                         ck.spirv.words, ck.build_gpu_contract(lowered.gpu_function),
                         mem, bar, sb.hardening_tier, clamped);

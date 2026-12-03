@@ -274,6 +274,8 @@ void put(ByteWriter& w, const CompiledKernel& k) {
         w.u64(sb.collectives_proven);
         w.u64(sb.clamped_global_loads);
         w.u64(sb.clamped_global_stores);
+        w.u64(sb.clamped_shared_loads);
+        w.u64(sb.clamped_shared_stores);
         w.u64(sb.skipped_proven_accesses);
         w.u64(sb.loops_fuel_instrumented);
         put_strings(w, sb.violations);
@@ -365,6 +367,8 @@ void get_kernel(ByteReader& r, CompiledKernel& k, uint8_t& had_cpu) {
         sb.collectives_proven = static_cast<size_t>(r.u64());
         sb.clamped_global_loads = static_cast<size_t>(r.u64());
         sb.clamped_global_stores = static_cast<size_t>(r.u64());
+        sb.clamped_shared_loads = static_cast<size_t>(r.u64());
+        sb.clamped_shared_stores = static_cast<size_t>(r.u64());
         sb.skipped_proven_accesses = static_cast<size_t>(r.u64());
         sb.loops_fuel_instrumented = static_cast<size_t>(r.u64());
         get_strings(r, sb.violations);

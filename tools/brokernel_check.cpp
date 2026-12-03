@@ -645,7 +645,8 @@ int main(int argc, char** argv) {
                               << ": sandbox " << (se.ok ? "passed" : "failed")
                               << " (tier=" << static_cast<int>(se.report.hardening_tier)
                               << ", skipped=" << se.report.skipped_proven_accesses
-                              << ", clamped=" << (se.report.clamped_global_loads + se.report.clamped_global_stores)
+                              << ", clamped=" << (se.report.clamped_global_loads + se.report.clamped_global_stores +
+                                                   se.report.clamped_shared_loads + se.report.clamped_shared_stores)
                               << ", fuel=" << se.report.loops_fuel_instrumented
                               << ", receipt=" << (se.receipt_valid ? "valid" : "invalid") << ")\n";
                 }
