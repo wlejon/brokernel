@@ -23,8 +23,9 @@ target_compile_definitions(test_spirv_stages PRIVATE
     BROKERNEL_SPIRV_VAL="$<$<BOOL:${BROKERNEL_SPIRV_VAL}>:${BROKERNEL_SPIRV_VAL}>")
 brokernel_add_test(test_cpu_gpu_parity)
 brokernel_add_test(test_math_parity)
-brokernel_add_test(test_fastnoise2_parity)
-target_link_libraries(test_fastnoise2_parity PRIVATE FastNoise)
+brokernel_add_test(test_noise_reference)
+target_compile_definitions(test_noise_reference PRIVATE
+    BROKERNEL_NOISE_REFERENCE="${CMAKE_CURRENT_SOURCE_DIR}/noise_reference.bin")
 brokernel_add_test(test_wishlist)
 brokernel_add_test(test_compile_cache)
 brokernel_add_test(test_struct_stores)

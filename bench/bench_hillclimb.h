@@ -1,9 +1,13 @@
 // Hill-Climb Benchmark & Parity Harness for brokernel:
-// - Tier 1: FastNoise2 Node Suite across 2D, 3D, 4D + f64 planetary origin (43 configs)
-//   * Parity oracle: FastNoise2 C++ SIMD
-//   * CPU speed baseline: FastNoise2 C++ SIMD (best of kCpuReps runs, single thread)
+// - Tier 1: std::noise's node suite across 2D, 3D, 4D + f64 planetary origin (43 configs)
+//   * Parity oracle: FastNoise2's outputs (the library std::noise ports) at the
+//     positions of tests/noise_reference.bin (tests/noise_reference.h); the rows
+//     are timed on their own positions
+//   * CPU speed baseline: FastNoise2's rate for the row as goldens.windows.json
+//     recorded it on the golden machine (the library is no longer built), so a
+//     row's CPU ratio is its rate on that machine's scale
 //   * GPU speed baseline: the same node as a GLSL 450 compute shader compiled by glslc (-O),
-//     every f32 node (kGlslNoiseHeader); its output is checked against FastNoise2 before
+//     every f32 node (kGlslNoiseHeader); its output is checked against the oracle before
 //     it counts. The f64 rows are CPU only (@cpu): no GPU column. The cheap nodes are memory-bound at
 //     ~130,000 Mpt/s on a 4090 either way; the fractal, cellular and warp rows are the
 //     ones whose ratio measures the code.
@@ -16,7 +20,8 @@
 // - Capstone: the planet's noise fields (broworkshop 1fbd228^:demos/planet/terrain.js),
 //   eight FractalFBm-of-Simplex fields summed, in f64 about a double origin on the sphere
 //   (on the CPU: f64 has no GPU build).
-//   * Parity in metres against FastNoise2's tree of the same nodes; CPU speed against it.
+//   * Parity in metres against FastNoise2's tree of the same nodes (the oracle file);
+//     CPU speed against its recorded rate.
 // The GPU is timed with timestamp queries on 4M points (a 2048 x 2048 grid).
 // --write-golden writes bench/goldens.windows.json; --check-golden fails on any
 // parity failure or a geomean more than 10% under the golden's.
@@ -24,7 +29,7 @@
 #pragma once
 
 #include "brokernel/brokernel.h"
-#include <FastNoise/FastNoise.h>
+#include "../tests/noise_reference.h"
 
 #include <algorithm>
 #include <chrono>
@@ -44,7 +49,8 @@
 namespace fs = std::filesystem;
 using namespace brokernel;
 
-// Parity runs on kParityPoints (and stencils on a 256 x 256 grid); the GPU is
+// The CPU times the noise rows on kParityPoints, their parity runs on the
+// reference file's 4096 positions (stencils run on a 256 x 256 grid); the GPU is
 // timed on kGpuTimePoints (a 2048 x 2048 grid), large enough to fill it: at
 // 65536 points every kernel took the same ~2 us of dispatch and nothing else.
 inline constexpr uint32_t kParityPoints = 65536;
@@ -53,7 +59,7 @@ inline constexpr uint32_t kGpuTimePoints = kGpuTimeSide * kGpuTimeSide;
 inline constexpr uint32_t kGpuRepeat = 20;
 inline constexpr int kCpuReps = 3;
 
-// Parity against FastNoise2, absolute. Both builds are fast math (fused
+// Parity against FastNoise2's recorded outputs, absolute. Both builds are fast math (fused
 // multiply-adds, at different sites; FastLengthSqrt is an approximate
 // inverse square root): the lattice noises differ by up to ~9e-5 where a
 // corner's falloff is steep, the cellular distances and the warps, which
@@ -135,7 +141,7 @@ struct BenchRow {
     float gpu_max_abs = 0.0f;
     uint32_t gpu_max_ulp = 0;
     double cpu_bk_mpts = 0.0;
-    double cpu_ref_mpts = 0.0;
+    double cpu_ref_mpts = 0.0;   // the C++ reference's rate; a noise row's, FastNoise2's as recorded
     double cpu_ratio = 0.0;
     double gpu_bk_mpts = 0.0;
     double gpu_glsl_mpts = 0.0;

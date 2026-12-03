@@ -41,11 +41,6 @@ else()
     set(_brokernel_brass_target brass)
 endif()
 
-if(BROKERNEL_BUILD_TESTS OR BROKERNEL_BUILD_BENCH)
-    bro_dependency(FastNoise2 GITHUB wlejon/FastNoise2 TARGET FastNoise
-        OPTIONS FASTNOISE2_TOOLS=OFF FASTNOISE2_TESTS=OFF FASTNOISE2_UTILITY=OFF)
-endif()
-
 set(BROKERNEL_SOURCES
     src/brokernel.cpp
     src/brokernel_c.cpp
@@ -155,9 +150,10 @@ if(BROKERNEL_BUILD_BENCH)
         bench/bench_hillclimb_shipped.cpp
         tests/no_dialogs.cpp
     )
-    target_link_libraries(bench_hillclimb PRIVATE brokernel FastNoise)
+    target_link_libraries(bench_hillclimb PRIVATE brokernel)
     target_compile_definitions(bench_hillclimb PRIVATE
-        BROKERNEL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        BROKERNEL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        BROKERNEL_NOISE_REFERENCE="${CMAKE_CURRENT_SOURCE_DIR}/tests/noise_reference.bin")
     if(MSVC)
         target_compile_options(bench_hillclimb PRIVATE /W4 /permissive- /utf-8)
     endif()

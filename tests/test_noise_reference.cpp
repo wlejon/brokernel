@@ -1,15 +1,16 @@
-// FastNoise2 CPU and GPU parity test suite for brokernel.
-// Compares std::noise (in 2D, 3D, 4D, and f64 planetary origin) on CPU and GPU
-// directly against FastNoise2's C++ SIMD reference implementation.
+// std::noise on the CPU and the GPU (2D, 3D, 4D, and Simplex about an f64
+// planetary origin) against FastNoise2's outputs, the library it ports,
+// recorded in tests/noise_reference.bin (noise_reference.h).
 
 #include "brokernel/brokernel.h"
-#include <FastNoise/FastNoise.h>
+#include "noise_reference.h"
 
 #undef NDEBUG
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -89,8 +90,14 @@ void check_node_parity(
 
 int main() {
     if (!brass::gpu::vulkan_available()) {
-        std::cout << "test_fastnoise2_parity: no Vulkan device, skipped\n";
+        std::cout << "test_noise_reference: no Vulkan device, skipped\n";
         return 77;
+    }
+    NoiseReference noise_ref;
+    std::string load_error;
+    if (!load_noise_reference(BROKERNEL_NOISE_REFERENCE, noise_ref, &load_error)) {
+        std::cerr << "test_noise_reference: " << load_error << "\n";
+        return 1;
     }
 
     const char* bk_src = R"(
@@ -337,210 +344,70 @@ int main() {
         }
     )";
 
-    auto res = compile_source(bk_src, "fastnoise2_parity.bk");
+    auto res = compile_source(bk_src, "noise_reference.bk");
     if (!res.ok) {
         std::cerr << res.error_message() << "\n";
     }
     assert(res.ok);
 
-    constexpr uint32_t N = 4096;
     constexpr int kSeed = 1337;
-    std::vector<float> px(N), py(N), pz(N), pw(N);
-    for (uint32_t i = 0; i < N; ++i) {
-        float t = static_cast<float>(i) * 0.03125f - 32.0f;
-        px[i] = t * 1.13f + 0.17f;
-        py[i] = std::sin(t * 0.37f) * 14.3f - 2.1f;
-        pz[i] = std::cos(t * 0.23f) * 11.7f + 3.4f;
-        pw[i] = std::sin(t * 0.19f + 1.1f) * 9.5f - 1.3f;
-    }
-
-    std::vector<float> ref(N), cpu_out(N), gpu_out(N);
+    const std::vector<float>& px = noise_ref.px;
+    const std::vector<float>& py = noise_ref.py;
+    const std::vector<float>& pz = noise_ref.pz;
+    const std::vector<float>& pw = noise_ref.pw;
+    const uint32_t N = static_cast<uint32_t>(px.size());
+    std::vector<float> cpu_out(N), gpu_out(N);
+    auto reference = [&](const std::string& name) -> const std::vector<float>& {
+        const std::vector<float>* v = noise_ref.find(name);
+        if (!v) {
+            std::cerr << "test_noise_reference: no reference for " << name << "\n";
+            std::exit(1);
+        }
+        return *v;
+    };
 
     // Both builds are fast math (fused multiply-adds, fused at different
     // sites; FastNoise2's FastLengthSqrt is an approximate inverse square
     // root), so a lattice noise differs by up to ~6e-5 where a corner's
     // falloff is steep, and the cellular distances and the warps, which move
     // positions by them, by up to ~1e-4.
-    auto tol_for = [](const char*) { return 1.5e-4f; };
-    auto run_2d = [&](const char* name, const char* kname, FastNoise::SmartNode<> fn) {
-        const float tol = tol_for(name);
-        fn->GenPositionArray2D(ref.data(), N, px.data(), py.data(), 0.0f, 0.0f, kSeed);
-        std::vector<KernelArg> cargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(cpu_out), KernelArg(kSeed)};
-        std::vector<KernelArg> gargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(gpu_out), KernelArg(kSeed)};
-        check_node_parity(name, res.find_kernel(kname), ref, cpu_out, gpu_out, cargs, gargs, N, tol);
-    };
-    auto run_3d = [&](const char* name, const char* kname, FastNoise::SmartNode<> fn) {
-        const float tol = tol_for(name);
-        fn->GenPositionArray3D(ref.data(), N, px.data(), py.data(), pz.data(), 0.0f, 0.0f, 0.0f, kSeed);
-        std::vector<KernelArg> cargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(pz), KernelArg::store(cpu_out), KernelArg(kSeed)};
-        std::vector<KernelArg> gargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(pz), KernelArg::store(gpu_out), KernelArg(kSeed)};
-        check_node_parity(name, res.find_kernel(kname), ref, cpu_out, gpu_out, cargs, gargs, N, tol);
-    };
-    auto run_4d = [&](const char* name, const char* kname, FastNoise::SmartNode<> fn) {
-        const float tol = tol_for(name);
-        fn->GenPositionArray4D(ref.data(), N, px.data(), py.data(), pz.data(), pw.data(), 0.0f, 0.0f, 0.0f, 0.0f, kSeed);
-        std::vector<KernelArg> cargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(pz), KernelArg::store(pw), KernelArg::store(cpu_out), KernelArg(kSeed)};
-        std::vector<KernelArg> gargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(pz), KernelArg::store(pw), KernelArg::store(gpu_out), KernelArg(kSeed)};
-        check_node_parity(name, res.find_kernel(kname), ref, cpu_out, gpu_out, cargs, gargs, N, tol);
-    };
-
-    // 1. Value (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::Value>();
-        fn->SetScale(1.0f);
-        run_2d("Value 2D", "k_value2d", fn);
-        run_3d("Value 3D", "k_value3d", fn);
-        run_4d("Value 4D", "k_value4d", fn);
-    }
-
-    // 2. Perlin (2D, 3D, 4D)
-    auto fn_perlin = FastNoise::New<FastNoise::Perlin>();
-    fn_perlin->SetScale(1.0f);
-    run_2d("Perlin 2D", "k_perlin2d", fn_perlin);
-    run_3d("Perlin 3D", "k_perlin3d", fn_perlin);
-    run_4d("Perlin 4D", "k_perlin4d", fn_perlin);
-
-    // 3. Simplex (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::Simplex>();
-        fn->SetScale(1.0f);
-        run_2d("Simplex 2D", "k_simplex2d", fn);
-        run_3d("Simplex 3D", "k_simplex3d", fn);
-        run_4d("Simplex 4D", "k_simplex4d", fn);
-    }
-
-    // 4. SuperSimplex (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::SuperSimplex>();
-        fn->SetScale(1.0f);
-        run_2d("SuperSimplex 2D", "k_supersimplex2d", fn);
-        run_3d("SuperSimplex 3D", "k_supersimplex3d", fn);
-        run_4d("SuperSimplex 4D", "k_supersimplex4d", fn);
-    }
-
-    // 5. White (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::White>();
-        run_2d("White 2D", "k_white2d", fn);
-        run_3d("White 3D", "k_white3d", fn);
-        run_4d("White 4D", "k_white4d", fn);
-    }
-
-    // 6. FractalFBm (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::FractalFBm>();
-        fn->SetSource(fn_perlin);
-        fn->SetOctaveCount(4);
-        fn->SetLacunarity(2.0f);
-        fn->SetGain(0.5f);
-        fn->SetWeightedStrength(0.25f);
-        run_2d("FractalFBm 2D", "k_fbm2d", fn);
-        run_3d("FractalFBm 3D", "k_fbm3d", fn);
-        run_4d("FractalFBm 4D", "k_fbm4d", fn);
-    }
-
-    // 7. FractalRidged (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::FractalRidged>();
-        fn->SetSource(fn_perlin);
-        fn->SetOctaveCount(4);
-        fn->SetLacunarity(2.0f);
-        fn->SetGain(0.5f);
-        fn->SetWeightedStrength(0.25f);
-        run_2d("FractalRidged 2D", "k_ridged2d", fn);
-        run_3d("FractalRidged 3D", "k_ridged3d", fn);
-        run_4d("FractalRidged 4D", "k_ridged4d", fn);
-    }
-
-    // 8. PingPong (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::PingPong>();
-        fn->SetSource(fn_perlin);
-        fn->SetPingPongStrength(2.0f);
-        run_2d("PingPong 2D", "k_pingpong2d", fn);
-        run_3d("PingPong 3D", "k_pingpong3d", fn);
-        run_4d("PingPong 4D", "k_pingpong4d", fn);
-    }
-
-    // 9. CellularValue (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::CellularValue>();
-        fn->SetScale(1.0f);
-        fn->SetDistanceFunction(FastNoise::DistanceFunction::Euclidean);
-        fn->SetGridJitter(1.0f);
-        run_2d("CellularValue 2D", "k_cell_val2d", fn);
-        run_3d("CellularValue 3D", "k_cell_val3d", fn);
-        run_4d("CellularValue 4D", "k_cell_val4d", fn);
-    }
-
-    // 10. CellularDistance (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::CellularDistance>();
-        fn->SetScale(1.0f);
-        fn->SetDistanceFunction(FastNoise::DistanceFunction::Euclidean);
-        fn->SetReturnType(FastNoise::CellularDistance::ReturnType::Index0);
-        fn->SetGridJitter(1.0f);
-        run_2d("CellularDistance 2D", "k_cell_dist2d", fn);
-        run_3d("CellularDistance 3D", "k_cell_dist3d", fn);
-        run_4d("CellularDistance 4D", "k_cell_dist4d", fn);
-    }
-
-    // 11. CellularLookup (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::CellularLookup>();
-        fn->SetScale(1.0f);
-        fn->SetLookup(fn_perlin);
-        fn->SetDistanceFunction(FastNoise::DistanceFunction::Euclidean);
-        fn->SetGridJitter(1.0f);
-        run_2d("CellularLookup 2D", "k_cell_lookup2d", fn);
-        run_3d("CellularLookup 3D", "k_cell_lookup3d", fn);
-        run_4d("CellularLookup 4D", "k_cell_lookup4d", fn);
-    }
-
-    // 12. DomainWarpGradient (2D, 3D, 4D)
-    auto fn_warp_grad = FastNoise::New<FastNoise::DomainWarpGradient>();
-    fn_warp_grad->SetSource(fn_perlin);
-    fn_warp_grad->SetWarpAmplitude(1.5f);
-    fn_warp_grad->SetScale(2.0f); // frequency = 0.5
-    run_2d("DomainWarpGradient 2D", "k_warp_grad2d", fn_warp_grad);
-    run_3d("DomainWarpGradient 3D", "k_warp_grad3d", fn_warp_grad);
-    run_4d("DomainWarpGradient 4D", "k_warp_grad4d", fn_warp_grad);
-
-    // 13. DomainWarpFractalProgressive (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::DomainWarpFractalProgressive>();
-        fn->SetSource(fn_warp_grad);
-        fn->SetOctaveCount(3);
-        fn->SetLacunarity(2.0f);
-        fn->SetGain(0.5f);
-        fn->SetWeightedStrength(0.25f);
-        run_2d("DomainWarpFractalProgressive 2D", "k_warp_prog2d", fn);
-        run_3d("DomainWarpFractalProgressive 3D", "k_warp_prog3d", fn);
-        run_4d("DomainWarpFractalProgressive 4D", "k_warp_prog4d", fn);
-    }
-
-    // 14. DomainWarpFractalIndependent (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::DomainWarpFractalIndependent>();
-        fn->SetSource(fn_warp_grad);
-        fn->SetOctaveCount(3);
-        fn->SetLacunarity(2.0f);
-        fn->SetGain(0.5f);
-        fn->SetWeightedStrength(0.25f);
-        run_2d("DomainWarpFractalIndependent 2D", "k_warp_indep2d", fn);
-        run_3d("DomainWarpFractalIndependent 3D", "k_warp_indep3d", fn);
-        run_4d("DomainWarpFractalIndependent 4D", "k_warp_indep4d", fn);
-    }
-
-    // 15. Planetary double origin (6,371,000 m) Simplex 3D, on the CPU (f64
-    // has no GPU build).
-    {
-        auto fn = FastNoise::New<FastNoise::Simplex>();
-        fn->SetScale(1.0f);
-        const double origin = 6371000.0;
-        for (uint32_t i = 0; i < N; ++i) {
-            ref[i] = fn->GenSingle3D(double(px[i]) + origin, double(py[i]) + origin, double(pz[i]) + origin, kSeed);
+    constexpr float kTol = 1.5e-4f;
+    auto run_dims = [&](const std::string& node, const char* kname_prefix) {
+        for (int dim = 2; dim <= 4; ++dim) {
+            const std::string name = node + " " + std::to_string(dim) + "D";
+            const std::string kname = std::string(kname_prefix) + std::to_string(dim) + "d";
+            std::vector<KernelArg> cargs = {KernelArg::store(px), KernelArg::store(py)};
+            std::vector<KernelArg> gargs = cargs;
+            if (dim >= 3) { cargs.push_back(KernelArg::store(pz)); gargs.push_back(KernelArg::store(pz)); }
+            if (dim >= 4) { cargs.push_back(KernelArg::store(pw)); gargs.push_back(KernelArg::store(pw)); }
+            cargs.push_back(KernelArg::store(cpu_out));
+            gargs.push_back(KernelArg::store(gpu_out));
+            cargs.push_back(KernelArg(kSeed));
+            gargs.push_back(KernelArg(kSeed));
+            check_node_parity(name.c_str(), res.find_kernel(kname), reference(name), cpu_out, gpu_out, cargs, gargs, N, kTol);
         }
+    };
+
+    run_dims("Value", "k_value");
+    run_dims("Perlin", "k_perlin");
+    run_dims("Simplex", "k_simplex");
+    run_dims("SuperSimplex", "k_supersimplex");
+    run_dims("White", "k_white");
+    run_dims("FractalFBm", "k_fbm");
+    run_dims("FractalRidged", "k_ridged");
+    run_dims("PingPong", "k_pingpong");
+    run_dims("CellularValue", "k_cell_val");
+    run_dims("CellularDistance", "k_cell_dist");
+    run_dims("CellularLookup", "k_cell_lookup");
+    run_dims("DomainWarpGradient", "k_warp_grad");
+    run_dims("DomainWarpFractalProgressive", "k_warp_prog");
+    run_dims("DomainWarpFractalIndependent", "k_warp_indep");
+
+    // Planetary double origin (6,371,000 m) Simplex 3D, on the CPU (f64 has
+    // no GPU build).
+    {
+        const double origin = 6371000.0;
+        const std::vector<float>& ref = reference("Simplex 3D f64 planet");
         std::vector<KernelArg> cargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(pz), KernelArg::store(cpu_out), KernelArg(origin), KernelArg(kSeed)};
         const CompiledKernel* k = res.find_kernel("k_planet_f64_simplex3d");
         assert(k != nullptr && k->cpu_only && k->spirv.words.empty());
@@ -554,6 +421,6 @@ int main() {
     }
 
     assert(g_failures == 0);
-    std::cout << "test_fastnoise2_parity: ALL 43 NODE/DIMENSION CONFIGURATIONS PASSED\n";
+    std::cout << "test_noise_reference: ALL 43 NODE/DIMENSION CONFIGURATIONS PASSED\n";
     return 0;
 }

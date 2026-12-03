@@ -48,7 +48,18 @@ double read_golden_number(const fs::path& path, const std::string& key) {
     return at == std::string::npos ? -1.0 : std::strtod(text.c_str() + at + 1, nullptr);
 }
 
-// One of the planet's FastNoise fields (broworkshop 1fbd228^:demos/planet/terrain.js):
+// A row's "cpu_ref_mpts" in the golden file's text, or 0 when it has none.
+double recorded_ref_mpts(const std::string& golden_text, const std::string& row_name) {
+    size_t at = golden_text.find("\"name\": \"" + row_name + "\"");
+    if (at == std::string::npos) return 0.0;
+    size_t end = golden_text.find('}', at);
+    at = golden_text.find("\"cpu_ref_mpts\"", at);
+    if (at == std::string::npos || at > end) return 0.0;
+    at = golden_text.find(':', at);
+    return std::strtod(golden_text.c_str() + at + 1, nullptr);
+}
+
+// One of the planet's noise fields (broworkshop 1fbd228^:demos/planet/terrain.js):
 // FractalFBm of Simplex at a feature scale, lacunarity 2.03, times an amplitude.
 struct PlanetField {
     float scale;
@@ -70,41 +81,11 @@ const PlanetField kPlanetFields[] = {
     {120.0f, 3, 3, 0.5f, 3.0f},
 };
 
-// The fields summed as one FastNoise2 tree: Add(Add(f0, f1), f2)..., a field
-// with an amplitude a Multiply by it.
-FastNoise::SmartNode<> planet_fields_tree() {
-    FastNoise::SmartNode<> sum;
-    for (const auto& f : kPlanetFields) {
-        auto simplex = FastNoise::New<FastNoise::Simplex>();
-        simplex->SetScale(f.scale);
-        simplex->SetSeedOffset(f.seed_offset);
-        auto fbm = FastNoise::New<FastNoise::FractalFBm>();
-        fbm->SetSource(simplex);
-        fbm->SetOctaveCount(f.octaves);
-        fbm->SetLacunarity(2.03f);
-        fbm->SetGain(f.gain);
-        FastNoise::SmartNode<> field = fbm;
-        if (f.amp != 1.0f) {
-            auto mul = FastNoise::New<FastNoise::Multiply>();
-            mul->SetLHS(fbm);
-            mul->SetRHS(f.amp);
-            field = mul;
-        }
-        if (!sum) {
-            sum = field;
-        } else {
-            auto add = FastNoise::New<FastNoise::Add>();
-            add->SetLHS(sum);
-            add->SetRHS(field);
-            sum = add;
-        }
-    }
-    return sum;
-}
-
-// The same fields as one brokernel kernel, in f64 about a double origin. Its
+// The fields as one brokernel kernel, in f64 about a double origin. Its
 // constants are FastNoise2's floats (1 / scale, 2.03, the gains) widened, so
-// both evaluate the same lattice positions.
+// it evaluates the lattice positions the recorded "Planet fields" did (the
+// same fields as one FastNoise2 tree, Add(Add(f0, f1), f2)..., a Multiply
+// for an amplitude).
 // The grid kernel k_planet_fields over position stores, and the point kernel
 // k_planet_point at one position (what a height query for physics or the
 // camera calls), both summing the fields at p in planet_height.
@@ -162,6 +143,27 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    NoiseReference noise_ref;
+    std::string load_error;
+    if (!load_noise_reference(BROKERNEL_NOISE_REFERENCE, noise_ref, &load_error)) {
+        std::cerr << "bench_hillclimb: " << load_error << "\n";
+        return 1;
+    }
+    auto reference = [&](const std::string& name) -> const std::vector<float>& {
+        static const std::vector<float> none;
+        const std::vector<float>* v = noise_ref.find(name);
+        if (!v) std::cerr << "bench_hillclimb: no reference for " << name << "\n";
+        return v ? *v : none;
+    };
+    // FastNoise2's CPU rates, as the committed golden recorded them.
+    std::string recorded_rates;
+    {
+        std::ifstream ifs(fs::path(BROKERNEL_SOURCE_DIR) / "bench" / "goldens.windows.json");
+        std::stringstream ss;
+        ss << ifs.rdbuf();
+        recorded_rates = ss.str();
+    }
+
     auto suite_t0 = std::chrono::high_resolution_clock::now();
 
     CompileOptions copts;
@@ -199,7 +201,25 @@ int main(int argc, char** argv) {
     d_pz.upload(pz.data(), NT * sizeof(float));
     d_pw.upload(pw.data(), NT * sizeof(float));
 
-    // The GLSL baselines: the same FastNoise2 node, hand-written. A row whose
+    // The reference positions, for parity (tests/noise_reference.bin; a
+    // multiple of 64, the GLSL baselines' workgroup).
+    const std::vector<float>& rpx = noise_ref.px;
+    const std::vector<float>& rpy = noise_ref.py;
+    const std::vector<float>& rpz = noise_ref.pz;
+    const std::vector<float>& rpw = noise_ref.pw;
+    const uint32_t NR = static_cast<uint32_t>(rpx.size());
+    const GridShape shape_ref(NR);
+    brass::gpu::VulkanBuffer dr_px = brass::gpu::VulkanBuffer::alloc(NR * sizeof(float));
+    brass::gpu::VulkanBuffer dr_py = brass::gpu::VulkanBuffer::alloc(NR * sizeof(float));
+    brass::gpu::VulkanBuffer dr_pz = brass::gpu::VulkanBuffer::alloc(NR * sizeof(float));
+    brass::gpu::VulkanBuffer dr_pw = brass::gpu::VulkanBuffer::alloc(NR * sizeof(float));
+    brass::gpu::VulkanBuffer dr_out = brass::gpu::VulkanBuffer::alloc(NR * sizeof(float));
+    dr_px.upload(rpx.data(), NR * sizeof(float));
+    dr_py.upload(rpy.data(), NR * sizeof(float));
+    dr_pz.upload(rpz.data(), NR * sizeof(float));
+    dr_pw.upload(rpw.data(), NR * sizeof(float));
+
+    // The GLSL baselines: the same node, hand-written. A row whose
     // node has none here has no GPU ratio.
     std::vector<brass::Type> layout2 = {brass::Type::ptr(), brass::Type::ptr(), brass::Type::ptr(), brass::Type::i32(), brass::Type::i32()};
     std::vector<brass::Type> layout3 = {brass::Type::ptr(), brass::Type::ptr(), brass::Type::ptr(), brass::Type::ptr(), brass::Type::i32(), brass::Type::i32()};
@@ -241,251 +261,148 @@ int main(int argc, char** argv) {
     auto vmod_warp_prog = glsl_set("fn_perlin(fn_warp_fractal(p, seed, 3, 2.0, 0.5, 0.25, 1.5, 0.5, true), seed)", "glsl_warp_prog");
     auto vmod_warp_indep = glsl_set("fn_perlin(fn_warp_fractal(p, seed, 3, 2.0, 0.5, 0.25, 1.5, 0.5, false), seed)", "glsl_warp_indep");
 
-    std::vector<float> ref(N), cpu_out(N), gpu_out(N), glsl_out(N);
+    std::vector<float> cpu_out(N);
+    std::vector<float> rcpu_out(NR), rgpu_out(NR), glsl_out(NR);
     std::vector<BenchRow> all_rows;
 
+    // The CPU ratio against FastNoise2's recorded rate, 0 (out of the geomean)
+    // when the golden has none for the row.
+    auto ref_ratio = [&](bool pass, const BenchRow& r) {
+        return (pass && r.cpu_ref_mpts > 0.0) ? (r.cpu_bk_mpts / r.cpu_ref_mpts) : 0.0;
+    };
+
     auto bench_noise = [&](const std::string& tier, const std::string& name, int dim, const char* kname,
-                           FastNoise::SmartNode<> fn, const brass::gpu::VulkanModule* baseline, float tol) {
+                           const std::string& ref_name, const brass::gpu::VulkanModule* baseline, float tol) {
         BenchRow row;
         row.tier = tier;
         row.name = name;
         row.dim = dim;
         row.points = N;
+        row.cpu_ref_mpts = recorded_ref_mpts(recorded_rates, name);
 
         const auto* k = noise_res.find_kernel(kname);
+        const std::vector<float>& ref = reference(ref_name);
 
-        double fn_ms = best_cpu_ms([&] {
-            if (dim == 2) fn->GenPositionArray2D(ref.data(), N, px.data(), py.data(), 0.0f, 0.0f, kSeed);
-            else if (dim == 3) fn->GenPositionArray3D(ref.data(), N, px.data(), py.data(), pz.data(), 0.0f, 0.0f, 0.0f, kSeed);
-            else fn->GenPositionArray4D(ref.data(), N, px.data(), py.data(), pz.data(), pw.data(), 0.0f, 0.0f, 0.0f, 0.0f, kSeed);
-        });
-        row.cpu_ref_mpts = mpts(N, fn_ms);
-
-        std::vector<KernelArg> cargs, gargs;
-        std::vector<GpuArg> vk_args;
-        if (dim == 2) {
-            cargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(cpu_out), KernelArg(kSeed)};
-            gargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(gpu_out), KernelArg(kSeed)};
-            vk_args = {d_px, d_py, d_out, kSeed};
-        } else if (dim == 3) {
-            cargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(pz), KernelArg::store(cpu_out), KernelArg(kSeed)};
-            gargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(pz), KernelArg::store(gpu_out), KernelArg(kSeed)};
-            vk_args = {d_px, d_py, d_pz, d_out, kSeed};
-        } else {
-            cargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(pz), KernelArg::store(pw), KernelArg::store(cpu_out), KernelArg(kSeed)};
-            gargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(pz), KernelArg::store(pw), KernelArg::store(gpu_out), KernelArg(kSeed)};
-            vk_args = {d_px, d_py, d_pz, d_pw, d_out, kSeed};
+        // Stores over (positions..., out) then the seed.
+        auto store_args = [&](const std::vector<const std::vector<float>*>& pos, std::vector<float>& out) {
+            std::vector<KernelArg> a;
+            for (int d = 0; d < dim; ++d) a.push_back(KernelArg::store(*pos[d]));
+            a.push_back(KernelArg::store(out));
+            a.push_back(KernelArg(kSeed));
+            return a;
+        };
+        std::vector<KernelArg> cargs = store_args({&px, &py, &pz, &pw}, cpu_out);
+        std::vector<KernelArg> rcargs = store_args({&rpx, &rpy, &rpz, &rpw}, rcpu_out);
+        std::vector<KernelArg> rgargs = store_args({&rpx, &rpy, &rpz, &rpw}, rgpu_out);
+        const brass::gpu::VulkanBuffer* dpos[] = {&d_px, &d_py, &d_pz, &d_pw};
+        const brass::gpu::VulkanBuffer* drpos[] = {&dr_px, &dr_py, &dr_pz, &dr_pw};
+        std::vector<GpuArg> vk_args, vk_ref_args;
+        for (int d = 0; d < dim; ++d) {
+            vk_args.emplace_back(*dpos[d]);
+            vk_ref_args.emplace_back(*drpos[d]);
         }
+        vk_args.emplace_back(d_out);
+        vk_args.emplace_back(kSeed);
+        vk_ref_args.emplace_back(dr_out);
+        vk_ref_args.emplace_back(kSeed);
 
         double bk_cpu_ms = best_cpu_ms([&] { k->dispatch_cpu(shape1d, cargs); });
         row.cpu_bk_mpts = mpts(N, bk_cpu_ms);
 
-        k->dispatch_gpu(shape1d, gargs);
+        k->dispatch_cpu(shape_ref, rcargs);
+        k->dispatch_gpu(shape_ref, rgargs);
 
-        // The baseline counts only if it computes the node: its first N
-        // points against FastNoise2. Not to the kernel's tolerance: the GLSL
-        // is not precise, so the driver fuses multiply-adds, and Simplex's
-        // small output bound turns that into ~1e-4. A wrong node is off by O(1).
+        // The baseline counts only if it computes the node: its output at the
+        // reference positions against the oracle. Not to the kernel's
+        // tolerance: the GLSL is not precise, so the driver fuses
+        // multiply-adds, and Simplex's small output bound turns that into
+        // ~1e-4. A wrong node is off by O(1).
         if (baseline) {
-            std::vector<brass::gpu::VulkanArg> bargs = glsl_args(vk_args);
-            bargs.emplace_back(static_cast<int32_t>(NT));
-            double glsl_ms = time_glsl_gpu_ms(*baseline, NT / 64, 1, 1, 64, 1, 1, bargs);
-            d_out.download(glsl_out.data(), N * sizeof(float));
+            std::vector<brass::gpu::VulkanArg> rbargs = glsl_args(vk_ref_args);
+            rbargs.emplace_back(static_cast<int32_t>(NR));
+            time_glsl_gpu_ms(*baseline, NR / 64, 1, 1, 64, 1, 1, rbargs, 1);
+            dr_out.download(glsl_out.data(), NR * sizeof(float));
             auto bs = compare_buffers(glsl_out, ref, std::max(tol, 1e-3f));
             if (bs.pass) {
+                std::vector<brass::gpu::VulkanArg> bargs = glsl_args(vk_args);
+                bargs.emplace_back(static_cast<int32_t>(NT));
+                double glsl_ms = time_glsl_gpu_ms(*baseline, NT / 64, 1, 1, 64, 1, 1, bargs);
                 row.has_gpu_baseline = true;
                 row.gpu_glsl_mpts = mpts(NT, std::max(glsl_ms, 1e-4));
             } else {
-                std::cerr << name << ": the GLSL baseline does not match FastNoise2 (max err "
+                std::cerr << name << ": the GLSL baseline does not match the oracle (max err "
                           << bs.max_abs << "), no GPU ratio\n";
             }
         }
         double bk_gpu_ms = time_bk_gpu_ms(k, shape_time, vk_args);
         row.gpu_bk_mpts = mpts(NT, std::max(bk_gpu_ms, 1e-4));
 
-        auto cs = compare_buffers(cpu_out, ref, tol);
-        auto gs = compare_buffers(gpu_out, ref, tol);
+        auto cs = compare_buffers(rcpu_out, ref, tol);
+        auto gs = compare_buffers(rgpu_out, ref, tol);
         row.cpu_pass = cs.pass; row.cpu_max_abs = cs.max_abs; row.cpu_max_ulp = cs.max_ulp;
         row.gpu_pass = gs.pass; row.gpu_max_abs = gs.max_abs; row.gpu_max_ulp = gs.max_ulp;
 
         bool pass = row.cpu_pass && row.gpu_pass;
-        row.cpu_ratio = pass ? (row.cpu_bk_mpts / row.cpu_ref_mpts) : 0.0;
+        row.cpu_ratio = ref_ratio(pass, row);
         row.gpu_ratio = (pass && row.has_gpu_baseline) ? (row.gpu_bk_mpts / row.gpu_glsl_mpts) : 0.0;
         all_rows.push_back(row);
     };
 
-    // 1. Value (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::Value>();
-        fn->SetScale(1.0f);
-        bench_noise("Noise", "Value_2D", 2, "k_value2d", fn, &vmod_val2, kTol);
-        bench_noise("Noise", "Value_3D", 3, "k_value3d", fn, &vmod_val3, kTol);
-        bench_noise("Noise", "Value_4D", 4, "k_value4d", fn, &vmod_val4, kTol);
-    }
-    // 2. Perlin (2D, 3D, 4D)
-    auto fn_perlin = FastNoise::New<FastNoise::Perlin>();
-    fn_perlin->SetScale(1.0f);
-    bench_noise("Noise", "Perlin_2D", 2, "k_perlin2d", fn_perlin, &vmod_perlin2, kTol);
-    bench_noise("Noise", "Perlin_3D", 3, "k_perlin3d", fn_perlin, &vmod_perlin3, kTol);
-    bench_noise("Noise", "Perlin_4D", 4, "k_perlin4d", fn_perlin, &vmod_perlin4, kTol);
-
-    // 3. Simplex (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::Simplex>();
-        fn->SetScale(1.0f);
-        bench_noise("Noise", "Simplex_2D", 2, "k_simplex2d", fn, &vmod_simplex[0], kTol);
-        bench_noise("Noise", "Simplex_3D", 3, "k_simplex3d", fn, &vmod_simplex[1], kTol);
-        bench_noise("Noise", "Simplex_4D", 4, "k_simplex4d", fn, &vmod_simplex[2], kTol);
-    }
-    // 4. SuperSimplex (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::SuperSimplex>();
-        fn->SetScale(1.0f);
-        bench_noise("Noise", "SuperSimplex_2D", 2, "k_supersimplex2d", fn, &vmod_supersimplex[0], kTol);
-        bench_noise("Noise", "SuperSimplex_3D", 3, "k_supersimplex3d", fn, &vmod_supersimplex[1], kTol);
-        bench_noise("Noise", "SuperSimplex_4D", 4, "k_supersimplex4d", fn, &vmod_supersimplex[2], kTol);
-    }
-    // 5. White (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::White>();
-        bench_noise("Noise", "White_2D", 2, "k_white2d", fn, &vmod_white[0], kTol);
-        bench_noise("Noise", "White_3D", 3, "k_white3d", fn, &vmod_white[1], kTol);
-        bench_noise("Noise", "White_4D", 4, "k_white4d", fn, &vmod_white[2], kTol);
-    }
-    // 6. FractalFBm (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::FractalFBm>();
-        fn->SetSource(fn_perlin);
-        fn->SetOctaveCount(4);
-        fn->SetLacunarity(2.0f);
-        fn->SetGain(0.5f);
-        fn->SetWeightedStrength(0.25f);
-        bench_noise("Noise", "FractalFBm_2D", 2, "k_fbm2d", fn, &vmod_fbm2, kTol);
-        bench_noise("Noise", "FractalFBm_3D", 3, "k_fbm3d", fn, &vmod_fbm3, kTol);
-        bench_noise("Noise", "FractalFBm_4D", 4, "k_fbm4d", fn, &vmod_fbm4, kTol);
-    }
-    // 7. FractalRidged (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::FractalRidged>();
-        fn->SetSource(fn_perlin);
-        fn->SetOctaveCount(4);
-        fn->SetLacunarity(2.0f);
-        fn->SetGain(0.5f);
-        fn->SetWeightedStrength(0.25f);
-        bench_noise("Noise", "FractalRidged_2D", 2, "k_ridged2d", fn, &vmod_ridged2, kTol);
-        bench_noise("Noise", "FractalRidged_3D", 3, "k_ridged3d", fn, &vmod_ridged3, kTol);
-        bench_noise("Noise", "FractalRidged_4D", 4, "k_ridged4d", fn, &vmod_ridged4, kTol);
-    }
-    // 8. PingPong (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::PingPong>();
-        fn->SetSource(fn_perlin);
-        fn->SetPingPongStrength(2.0f);
-        bench_noise("Noise", "PingPong_2D", 2, "k_pingpong2d", fn, &vmod_pingpong[0], kTol);
-        bench_noise("Noise", "PingPong_3D", 3, "k_pingpong3d", fn, &vmod_pingpong[1], kTol);
-        bench_noise("Noise", "PingPong_4D", 4, "k_pingpong4d", fn, &vmod_pingpong[2], kTol);
-    }
-    // 9. CellularValue (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::CellularValue>();
-        fn->SetScale(1.0f);
-        fn->SetDistanceFunction(FastNoise::DistanceFunction::Euclidean);
-        fn->SetGridJitter(1.0f);
-        bench_noise("Noise", "CellularValue_2D", 2, "k_cell_val2d", fn, &vmod_cell_val[0], kTolRelaxed);
-        bench_noise("Noise", "CellularValue_3D", 3, "k_cell_val3d", fn, &vmod_cell_val[1], kTolRelaxed);
-        bench_noise("Noise", "CellularValue_4D", 4, "k_cell_val4d", fn, &vmod_cell_val[2], kTolRelaxed);
-    }
-    // 10. CellularDistance (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::CellularDistance>();
-        fn->SetScale(1.0f);
-        fn->SetDistanceFunction(FastNoise::DistanceFunction::Euclidean);
-        fn->SetReturnType(FastNoise::CellularDistance::ReturnType::Index0);
-        fn->SetGridJitter(1.0f);
-        bench_noise("Noise", "CellularDistance_2D", 2, "k_cell_dist2d", fn, &vmod_cell_dist[0], kTolRelaxed);
-        bench_noise("Noise", "CellularDistance_3D", 3, "k_cell_dist3d", fn, &vmod_cell_dist[1], kTolRelaxed);
-        bench_noise("Noise", "CellularDistance_4D", 4, "k_cell_dist4d", fn, &vmod_cell_dist[2], kTolRelaxed);
-    }
-    // 11. CellularLookup (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::CellularLookup>();
-        fn->SetScale(1.0f);
-        fn->SetLookup(fn_perlin);
-        fn->SetDistanceFunction(FastNoise::DistanceFunction::Euclidean);
-        fn->SetGridJitter(1.0f);
-        bench_noise("Noise", "CellularLookup_2D", 2, "k_cell_lookup2d", fn, &vmod_cell_lookup[0], kTolRelaxed);
-        bench_noise("Noise", "CellularLookup_3D", 3, "k_cell_lookup3d", fn, &vmod_cell_lookup[1], kTolRelaxed);
-        bench_noise("Noise", "CellularLookup_4D", 4, "k_cell_lookup4d", fn, &vmod_cell_lookup[2], kTolRelaxed);
-    }
-    // 12. DomainWarpGradient (2D, 3D, 4D)
-    auto fn_warp_grad = FastNoise::New<FastNoise::DomainWarpGradient>();
-    fn_warp_grad->SetSource(fn_perlin);
-    fn_warp_grad->SetWarpAmplitude(1.5f);
-    fn_warp_grad->SetScale(2.0f);
-    bench_noise("Noise", "DomainWarpGrad_2D", 2, "k_warp_grad2d", fn_warp_grad, &vmod_warp_grad[0], kTolRelaxed);
-    bench_noise("Noise", "DomainWarpGrad_3D", 3, "k_warp_grad3d", fn_warp_grad, &vmod_warp_grad[1], kTolRelaxed);
-    bench_noise("Noise", "DomainWarpGrad_4D", 4, "k_warp_grad4d", fn_warp_grad, &vmod_warp_grad[2], kTolRelaxed);
-
-    // 13. DomainWarpFractalProgressive (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::DomainWarpFractalProgressive>();
-        fn->SetSource(fn_warp_grad);
-        fn->SetOctaveCount(3);
-        fn->SetLacunarity(2.0f);
-        fn->SetGain(0.5f);
-        fn->SetWeightedStrength(0.25f);
-        bench_noise("Noise", "DomainWarpProg_2D", 2, "k_warp_prog2d", fn, &vmod_warp_prog[0], kTolRelaxed);
-        bench_noise("Noise", "DomainWarpProg_3D", 3, "k_warp_prog3d", fn, &vmod_warp_prog[1], kTolRelaxed);
-        bench_noise("Noise", "DomainWarpProg_4D", 4, "k_warp_prog4d", fn, &vmod_warp_prog[2], kTolRelaxed);
-    }
-    // 14. DomainWarpFractalIndependent (2D, 3D, 4D)
-    {
-        auto fn = FastNoise::New<FastNoise::DomainWarpFractalIndependent>();
-        fn->SetSource(fn_warp_grad);
-        fn->SetOctaveCount(3);
-        fn->SetLacunarity(2.0f);
-        fn->SetGain(0.5f);
-        fn->SetWeightedStrength(0.25f);
-        bench_noise("Noise", "DomainWarpIndep_2D", 2, "k_warp_indep2d", fn, &vmod_warp_indep[0], kTolRelaxed);
-        bench_noise("Noise", "DomainWarpIndep_3D", 3, "k_warp_indep3d", fn, &vmod_warp_indep[1], kTolRelaxed);
-        bench_noise("Noise", "DomainWarpIndep_4D", 4, "k_warp_indep4d", fn, &vmod_warp_indep[2], kTolRelaxed);
+    // The nodes, each in 2D, 3D and 4D: the row name, its kernel, its
+    // reference entry, its GLSL baselines and tolerance.
+    struct NoiseNode {
+        const char* row;
+        const char* kernel;
+        const char* ref;
+        const brass::gpu::VulkanModule* glsl[3];
+        float tol;
+    };
+    const NoiseNode nodes[] = {
+        {"Value", "k_value", "Value", {&vmod_val2, &vmod_val3, &vmod_val4}, kTol},
+        {"Perlin", "k_perlin", "Perlin", {&vmod_perlin2, &vmod_perlin3, &vmod_perlin4}, kTol},
+        {"Simplex", "k_simplex", "Simplex", {&vmod_simplex[0], &vmod_simplex[1], &vmod_simplex[2]}, kTol},
+        {"SuperSimplex", "k_supersimplex", "SuperSimplex", {&vmod_supersimplex[0], &vmod_supersimplex[1], &vmod_supersimplex[2]}, kTol},
+        {"White", "k_white", "White", {&vmod_white[0], &vmod_white[1], &vmod_white[2]}, kTol},
+        {"FractalFBm", "k_fbm", "FractalFBm", {&vmod_fbm2, &vmod_fbm3, &vmod_fbm4}, kTol},
+        {"FractalRidged", "k_ridged", "FractalRidged", {&vmod_ridged2, &vmod_ridged3, &vmod_ridged4}, kTol},
+        {"PingPong", "k_pingpong", "PingPong", {&vmod_pingpong[0], &vmod_pingpong[1], &vmod_pingpong[2]}, kTol},
+        {"CellularValue", "k_cell_val", "CellularValue", {&vmod_cell_val[0], &vmod_cell_val[1], &vmod_cell_val[2]}, kTolRelaxed},
+        {"CellularDistance", "k_cell_dist", "CellularDistance", {&vmod_cell_dist[0], &vmod_cell_dist[1], &vmod_cell_dist[2]}, kTolRelaxed},
+        {"CellularLookup", "k_cell_lookup", "CellularLookup", {&vmod_cell_lookup[0], &vmod_cell_lookup[1], &vmod_cell_lookup[2]}, kTolRelaxed},
+        {"DomainWarpGrad", "k_warp_grad", "DomainWarpGradient", {&vmod_warp_grad[0], &vmod_warp_grad[1], &vmod_warp_grad[2]}, kTolRelaxed},
+        {"DomainWarpProg", "k_warp_prog", "DomainWarpFractalProgressive", {&vmod_warp_prog[0], &vmod_warp_prog[1], &vmod_warp_prog[2]}, kTolRelaxed},
+        {"DomainWarpIndep", "k_warp_indep", "DomainWarpFractalIndependent", {&vmod_warp_indep[0], &vmod_warp_indep[1], &vmod_warp_indep[2]}, kTolRelaxed},
+    };
+    for (const auto& n : nodes) {
+        for (int dim = 2; dim <= 4; ++dim) {
+            const std::string d = std::to_string(dim);
+            bench_noise("Noise", std::string(n.row) + "_" + d + "D", dim, (std::string(n.kernel) + d + "d").c_str(),
+                        std::string(n.ref) + " " + d + "D", n.glsl[dim - 2], n.tol);
+        }
     }
 
-    // 15. Planetary double origin (6,371,000 m) Simplex 3D
+    // Planetary double origin (6,371,000 m) Simplex 3D
     {
         BenchRow row;
         row.tier = "Noise";
         row.name = "Simplex_3D_f64_Planet";
         row.dim = 3;
         row.points = N;
+        row.cpu_ref_mpts = recorded_ref_mpts(recorded_rates, row.name);
 
-        auto fn = FastNoise::New<FastNoise::Simplex>();
-        fn->SetScale(1.0f);
         const double origin = 6371000.0;
-        std::vector<float> px_zero(N, 0.0f);
-
-        // Reference via GenSingle3D at (double(px[i]) + origin) for exact parity oracle
-        for (uint32_t i = 0; i < N; ++i) {
-            ref[i] = fn->GenSingle3D(double(px[i]) + origin, double(py[i]) + origin, double(pz[i]) + origin, kSeed);
-        }
-        // FastNoise2's own speed: GenPositionArray3D about the double origin.
-        std::vector<float> fn_bench_out(N);
-        double fn_ms = best_cpu_ms([&] {
-            fn->GenPositionArray3D(fn_bench_out.data(), N, px.data(), py.data(), pz.data(), origin, origin, origin, kSeed);
-        });
-        row.cpu_ref_mpts = mpts(N, fn_ms);
-
         const auto* k = noise_res.find_kernel("k_planet_f64_simplex3d");
         std::vector<KernelArg> cargs = {KernelArg::store(px), KernelArg::store(py), KernelArg::store(pz), KernelArg::store(cpu_out), KernelArg(origin), KernelArg(kSeed)};
-
         double bk_cpu_ms = best_cpu_ms([&] { k->dispatch_cpu(shape1d, cargs); });
         row.cpu_bk_mpts = mpts(N, bk_cpu_ms);
 
         // f64 is CPU only (@cpu): no GPU column.
-        auto cs = compare_buffers(cpu_out, ref, kTol);
+        std::vector<KernelArg> rcargs = {KernelArg::store(rpx), KernelArg::store(rpy), KernelArg::store(rpz), KernelArg::store(rcpu_out), KernelArg(origin), KernelArg(kSeed)};
+        k->dispatch_cpu(shape_ref, rcargs);
+        auto cs = compare_buffers(rcpu_out, reference("Simplex 3D f64 planet"), kTol);
         row.cpu_pass = cs.pass; row.cpu_max_abs = cs.max_abs; row.cpu_max_ulp = cs.max_ulp;
         row.gpu_pass = true;
-        row.cpu_ratio = (row.cpu_pass && row.gpu_pass) ? (row.cpu_bk_mpts / row.cpu_ref_mpts) : 0.0;
+        row.cpu_ratio = ref_ratio(row.cpu_pass && row.gpu_pass, row);
         all_rows.push_back(row);
     }
 
@@ -496,7 +413,7 @@ int main(int argc, char** argv) {
     // Capstone: the planet's noise fields (kPlanetFields), summed, over an
     // 8 km patch of its surface: float offsets about a double origin on the
     // sphere, as the planet sampled them. Parity is in metres of height, and
-    // FastNoise2 scales the offsets in float, so a wider patch is less exact
+    // FastNoise2 scaled the offsets in float, so a wider patch is less exact
     // on its side (16 km out a float's step is a millimetre).
     {
         BenchRow row;
@@ -504,6 +421,7 @@ int main(int argc, char** argv) {
         row.name = "PlanetFields_3D_f64";
         row.dim = 3;
         row.points = N;
+        row.cpu_ref_mpts = recorded_ref_mpts(recorded_rates, row.name);
 
         auto planet_res = compile_source(planet_fields_source(), "planet_fields.bk", copts);
         if (!planet_res.ok) {
@@ -511,20 +429,16 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto* k = planet_res.find_kernel("k_planet_fields");
-        auto tree = planet_fields_tree();
 
         const double R = 6371000.0;
         const double ox = R * 0.36, oy = R * 0.48, oz = R * 0.8;
-        std::vector<float> qx(NT), qy(NT), qz(NT);
-        for (uint32_t i = 0; i < NT; ++i) {
-            qx[i] = px[i] * 100.0f;
-            qy[i] = py[i] * 100.0f;
-            qz[i] = pz[i] * 100.0f;
-        }
-        double fn_ms = best_cpu_ms([&] {
-            tree->GenPositionArray3D(ref.data(), N, qx.data(), qy.data(), qz.data(), ox, oy, oz, kSeed);
-        });
-        row.cpu_ref_mpts = mpts(N, fn_ms);
+        auto scaled = [](const std::vector<float>& v) {
+            std::vector<float> s(v.size());
+            for (size_t i = 0; i < v.size(); ++i) s[i] = v[i] * 100.0f;
+            return s;
+        };
+        const std::vector<float> qx = scaled(px), qy = scaled(py), qz = scaled(pz);
+        const std::vector<float> rqx = scaled(rpx), rqy = scaled(rpy), rqz = scaled(rpz);
 
         std::vector<KernelArg> cargs = {KernelArg::store(qx), KernelArg::store(qy), KernelArg::store(qz), KernelArg::store(cpu_out),
                                         KernelArg(ox), KernelArg(oy), KernelArg(oz), KernelArg(kSeed)};
@@ -533,22 +447,26 @@ int main(int argc, char** argv) {
 
         // Heights of up to ~1000 m (the bands' amplitudes), to a millimetre.
         // f64 is CPU only (@cpu): no GPU column.
-        auto cs = compare_buffers(cpu_out, ref, 1e-3f);
+        std::vector<KernelArg> rcargs = {KernelArg::store(rqx), KernelArg::store(rqy), KernelArg::store(rqz), KernelArg::store(rcpu_out),
+                                         KernelArg(ox), KernelArg(oy), KernelArg(oz), KernelArg(kSeed)};
+        k->dispatch_cpu(shape_ref, rcargs);
+        auto cs = compare_buffers(rcpu_out, reference("Planet fields"), 1e-3f);
         row.cpu_pass = cs.pass; row.cpu_max_abs = cs.max_abs; row.cpu_max_ulp = cs.max_ulp;
         row.gpu_pass = true;
-        row.cpu_ratio = (row.cpu_pass && row.gpu_pass) ? (row.cpu_bk_mpts / row.cpu_ref_mpts) : 0.0;
+        row.cpu_ratio = ref_ratio(row.cpu_pass && row.gpu_pass, row);
         all_rows.push_back(row);
 
         // The same fields one position at a time, as physics, the camera and
-        // placement ask for a height: k_planet_point's eval_f32 per call
-        // against FastNoise2's GenSingle3D on the same tree. Its rate is the
-        // call's whole cost, argument packing included.
+        // placement ask for a height: k_planet_point's eval_f32 per call,
+        // against FastNoise2's GenSingle3D on the same tree (its recorded
+        // rate). Its rate is the call's whole cost, argument packing included.
         BenchRow prow;
         prow.tier = "Point";
         prow.name = "PlanetPoint_3D_f64";
         prow.dim = 3;
         constexpr uint32_t kPoints = 1u << 14;
         prow.points = kPoints;
+        prow.cpu_ref_mpts = recorded_ref_mpts(recorded_rates, prow.name);
         const auto* kp = planet_res.find_kernel("k_planet_point");
         std::vector<double> wx(kPoints), wy(kPoints), wz(kPoints);
         for (uint32_t i = 0; i < kPoints; ++i) {
@@ -556,22 +474,21 @@ int main(int argc, char** argv) {
             wy[i] = oy + double(qy[i]);
             wz[i] = oz + double(qz[i]);
         }
-        std::vector<float> pref(kPoints), pbk(kPoints);
-        double pfn_ms = best_cpu_ms([&] {
-            for (uint32_t i = 0; i < kPoints; ++i) pref[i] = tree->GenSingle3D(wx[i], wy[i], wz[i], kSeed);
-        });
+        std::vector<float> pbk(kPoints), rpbk(NR);
         double pbk_ms = best_cpu_ms([&] {
             for (uint32_t i = 0; i < kPoints; ++i) {
                 pbk[i] = kp->eval_f32({KernelArg(wx[i]), KernelArg(wy[i]), KernelArg(wz[i]), KernelArg(kSeed)});
             }
         });
-        prow.cpu_ref_mpts = mpts(kPoints, pfn_ms);
+        for (uint32_t i = 0; i < NR; ++i) {
+            rpbk[i] = kp->eval_f32({KernelArg(ox + double(rqx[i])), KernelArg(oy + double(rqy[i])), KernelArg(oz + double(rqz[i])), KernelArg(kSeed)});
+        }
         prow.cpu_bk_mpts = mpts(kPoints, pbk_ms);
         prow.gpu_bk_mpts = row.gpu_bk_mpts;
-        auto ps = compare_buffers(pbk, pref, 1e-3f);
+        auto ps = compare_buffers(rpbk, reference("Planet point"), 1e-3f);
         prow.cpu_pass = ps.pass; prow.cpu_max_abs = ps.max_abs; prow.cpu_max_ulp = ps.max_ulp;
         prow.gpu_pass = row.gpu_pass; prow.gpu_max_abs = row.gpu_max_abs; prow.gpu_max_ulp = row.gpu_max_ulp;
-        prow.cpu_ratio = (prow.cpu_pass && prow.gpu_pass) ? (prow.cpu_bk_mpts / prow.cpu_ref_mpts) : 0.0;
+        prow.cpu_ratio = ref_ratio(prow.cpu_pass && prow.gpu_pass, prow);
         all_rows.push_back(prow);
     }
 
@@ -646,12 +563,12 @@ int main(int argc, char** argv) {
     std::printf("ROLL-UP SCORES:\n");
     std::printf("  1. Completeness / Parity : %d / %d (%5.1f%%) nodes & stencils pass CPU and GPU parity\n",
                 parity_passed, parity_total, 100.0 * parity_passed / std::max(parity_total, 1));
-    std::printf("  2. Speed (GeoMean CPU)   : %.3fx relative to FastNoise2 SIMD / C++ Reference\n", geomean_cpu);
+    std::printf("  2. Speed (GeoMean CPU)   : %.3fx relative to FastNoise2's recorded rate / C++ Reference\n", geomean_cpu);
     std::printf("  3. Speed (GeoMean GPU)   : %.3fx relative to glslc SPIR-V of the same node (%d rows with one)\n",
                 geomean_gpu, gpu_count);
     std::printf("     of which compute-bound: %.3fx (%d noise rows under %.0f%% of White's memory-bound rate)\n",
                 geomean_gpu_compute, compute_count, kComputeBound * 100);
-    std::printf("  4. Capstone Planet Fields: %s (CPU: %.2f Mpt/s [%.2fx FastNoise2], GPU: %.2f Mpt/s, MaxErr: %.2e m)\n",
+    std::printf("  4. Capstone Planet Fields: %s (CPU: %.2f Mpt/s [%.2fx FastNoise2 as recorded], GPU: %.2f Mpt/s, MaxErr: %.2e m)\n",
                 (capstone.cpu_pass && capstone.gpu_pass) ? "PASS" : "FAIL",
                 capstone.cpu_bk_mpts, capstone.cpu_ratio, capstone.gpu_bk_mpts,
                 std::max(capstone.cpu_max_abs, capstone.gpu_max_abs));

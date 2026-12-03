@@ -243,8 +243,8 @@ compiler with `Compiler::set_use_compile_cache(false)`).
 | `src/lowering_*.cpp` | AST to brass MIR: GPU SPIR-V entry points, CPU point/grid functions, and CPU/GPU/fragment probes |
 | `src/stdlib_*.cpp` | built-in modules `std::math`, `std::noise`, `std::filter`, `std::sphere`, `std::color` |
 | `src/api/api.h`, `src/api/api*.cpp` | bronze JS bindings (`bro.kernel`): `compile`, `compileAsync` (off-thread compiles under a host wait pump, `api_async.cpp`), `resolve`, `registerModule`, `KernelModule` (`kernel`, `fn`, `cpuReady`, `consts`, `knobs`, `withKnobs`, `structLayout`), `Kernel` (`eval`, `run`, `dispatch`, `probe`, `knobs`), `KernelBuffer` |
-| `tests/` | unit and parity tests for lexer/parser, sema, modules/generics, SPIR-V stages, CPU/GPU parity, math, FastNoise2 parity, and agent wishlist features (`test_wishlist.cpp`) |
-| `bench/bench_hillclimb*.cpp` | parity and speed harness for `std::noise`, 2D stencils, and planetary `f64` height fields against FastNoise2 and `glslc` |
+| `tests/` | unit and parity tests for lexer/parser, sema, modules/generics, SPIR-V stages, CPU/GPU parity, math, `std::noise` against FastNoise2's recorded outputs (`noise_reference.bin`), and agent wishlist features (`test_wishlist.cpp`) |
+| `bench/bench_hillclimb*.cpp` | parity and speed harness for `std::noise`, 2D stencils, and planetary `f64` height fields against FastNoise2's recorded outputs and rates and `glslc` |
 
 ## Building
 
@@ -278,4 +278,4 @@ See [`docs/embedding.md`](docs/embedding.md) and [`examples/`](examples/).
 
 ## License
 
-MIT (see `LICENSE`).
+MIT (see `LICENSE`). `std::noise` ports FastNoise2's nodes, under FastNoise2's MIT license (`LICENSE-FastNoise2`).
