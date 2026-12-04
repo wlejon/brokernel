@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <set>
 
 namespace brokernel::detail {
@@ -216,10 +217,76 @@ struct AdSynthesizer {
     Type target_knob_type;
     std::string knob_suffix;
 
+    // The entry's JVP: a tangent parameter after every differentiable one.
+    // Differentiating by a knob, the caller passes zero tangents, so the
+    // parameters are inactive inside (nothing is differentiated that only
+    // they reach, such as a noise's hashed position).
     std::string ensure_jvp_function(const std::string& fn_name) {
+        return build_jvp_function(fn_name, nullptr);
+    }
+
+    // ---- Activity: what depends on the target ------------------------------
+    //
+    // A value is active when it depends on what is differentiated: a diff var,
+    // the target knob, or a call to a function that reads the knob. A call
+    // with nothing active has a zero derivative and is left alone, and a call
+    // with some active arguments gets a JVP specialised to them: an inactive
+    // parameter has no tangent, so its uses (a hash, an index, a bitcast) are
+    // never differentiated.
+    std::map<std::string, bool> reads_knob_memo;
+
+    bool fn_reads_knob(const std::string& name) {
+        if (target_knob_key.empty()) return false;
+        auto it = reads_knob_memo.find(name);
+        if (it != reads_knob_memo.end()) return it->second;
+        reads_knob_memo[name] = false;  // a cycle adds nothing
+        const CheckedFunction* f = ctx.out->find_function(name);
+        bool r = false;
+        if (f) {
+            for (const auto& s : f->body) {
+                if (stmt_reads_knob(s.get())) { r = true; break; }
+            }
+        }
+        reads_knob_memo[name] = r;
+        return r;
+    }
+
+    bool expr_reads_knob(const Expr* e) {
+        if (!e || target_knob_key.empty()) return false;
+        if (e->knob_key == target_knob_key) return true;
+        if (e->kind == Expr::Kind::Call && ctx.out->find_function(e->name) && fn_reads_knob(e->name)) return true;
+        if (expr_reads_knob(e->lhs.get()) || expr_reads_knob(e->rhs.get()) || expr_reads_knob(e->cond.get())) return true;
+        for (const auto& a : e->args) if (expr_reads_knob(a.get())) return true;
+        for (const auto& f : e->fields) if (expr_reads_knob(f.value.get())) return true;
+        return false;
+    }
+
+    bool stmt_reads_knob(const Stmt* s) {
+        if (!s) return false;
+        for (const Expr* e : {s->init_expr.get(), s->assign_target.get(), s->assign_value.get(), s->cond.get(),
+                              s->range_start.get(), s->range_end.get(), s->range_step.get(), s->expr.get()}) {
+            if (expr_reads_knob(e)) return true;
+        }
+        for (const auto& b : s->body) if (stmt_reads_knob(b.get())) return true;
+        for (const auto& b : s->else_body) if (stmt_reads_knob(b.get())) return true;
+        return stmt_reads_knob(s->for_init.get()) || stmt_reads_knob(s->for_step.get());
+    }
+
+    bool is_active(const Expr* e) {
+        return expr_uses_diff_var(e, diff_vars, target_knob_key) || expr_reads_knob(e);
+    }
+
+    // active == nullptr: the entry's signature (see ensure_jvp_function).
+    // Otherwise one flag per parameter; the JVP takes tangents for the active
+    // differentiable ones only, and its name says which.
+    std::string build_jvp_function(const std::string& fn_name, const std::vector<bool>* active) {
         std::string jvp_name = target_knob_key.empty()
                                    ? ("__ad_jvp_" + fn_name)
                                    : ("__ad_jvp_" + fn_name + "_knob_" + knob_suffix);
+        if (active) {
+            jvp_name += "_a";
+            for (bool a : *active) jvp_name += a ? '1' : '0';
+        }
         if (ctx.out->find_function(jvp_name)) return jvp_name;
 
         const CheckedFunction* orig_ptr = ctx.out->find_function(fn_name);
@@ -248,14 +315,15 @@ struct AdSynthesizer {
         std::set<std::string> saved_vars = diff_vars;
         diff_vars.clear();
 
-        for (const auto& p : orig_ptr->params) {
+        for (size_t i = 0; i < orig_ptr->params.size(); ++i) {
+            const auto& p = orig_ptr->params[i];
             jvp.params.push_back(p);
-            if (is_diff_type(p.type, ctx.out->types)) {
-                CheckedParam dp = p;
-                dp.name = "_d_" + p.name;
-                jvp.params.push_back(std::move(dp));
-                diff_vars.insert(p.name);
-            }
+            if (!is_diff_type(p.type, ctx.out->types)) continue;
+            if (active && !(i < active->size() && (*active)[i])) continue;
+            CheckedParam dp = p;
+            dp.name = "_d_" + p.name;
+            jvp.params.push_back(std::move(dp));
+            if (active || target_knob_key.empty()) diff_vars.insert(p.name);
         }
         if (!target_knob_key.empty()) {
             CheckedParam dk;
@@ -458,11 +526,20 @@ struct AdSynthesizer {
 
         if (const CheckedFunction* callee = ctx.out->find_function(n)) {
             std::vector<CheckedParam> cparams = callee->params;
-            std::string jvp_name = ensure_jvp_function(n);
+            std::vector<bool> active(cparams.size(), false);
+            bool any = false;
+            for (size_t i = 0; i < e->args.size() && i < cparams.size(); ++i) {
+                active[i] = is_diff_type(cparams[i].type, ctx.out->types) && is_active(e->args[i].get());
+                any = any || active[i];
+            }
+            if (!any && !fn_reads_knob(n)) {
+                return make_zero_expr(t, ctx.out->types, sp);
+            }
+            std::string jvp_name = build_jvp_function(n, &active);
             std::vector<ExprPtr> jvp_args;
             for (size_t i = 0; i < e->args.size() && i < cparams.size(); ++i) {
                 jvp_args.push_back(clone_expr(e->args[i].get()));
-                if (is_diff_type(cparams[i].type, ctx.out->types)) {
+                if (active[i]) {
                     jvp_args.push_back(diff_expr(e->args[i].get()));
                 }
             }
@@ -786,7 +863,10 @@ struct AdSynthesizer {
             case Stmt::Kind::Var: {
                 bool is_var = (s->kind == Stmt::Kind::Var);
                 const Type& vt = s->resolved_var_type;
-                if (!s->is_shared && is_diff_type(vt, ctx.out->types)) {
+                // A `let` is active only when its value is; a `var` may be
+                // assigned an active value later, so it always is.
+                const bool active = is_var || !s->init_expr || is_active(s->init_expr.get());
+                if (!s->is_shared && is_diff_type(vt, ctx.out->types) && active) {
                     ExprPtr d_init = s->init_expr ? diff_expr(s->init_expr.get()) : make_zero_expr(vt, ctx.out->types, sp);
                     out.push_back(make_let_stmt("_d_" + s->var_name, vt, std::move(d_init), sp, is_var));
                     diff_vars.insert(s->var_name);
