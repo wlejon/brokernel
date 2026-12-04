@@ -99,6 +99,7 @@ std::string Type::to_string() const {
             if (image_cube()) oss << "_cube";
             else oss << dimension << "d";
             if (image_arrayed()) oss << "_array";
+            if (image_multisampled()) oss << "_ms";
             if (image_shadow()) return oss.str() + "_shadow";
             oss << "<" << element_type().to_string() << ">";
             return oss.str();

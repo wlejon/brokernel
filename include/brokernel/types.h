@@ -65,8 +65,10 @@ struct Type {
     // comparison, a cube.
     // kImageSeparate: a texture sampled through a separate `sampler` (a
     // Sampler type with it); kSamplerOnly: that sampler.
+    // kImageMultisampled: several samples a texel (a 2D one), only fetched,
+    // by sample.
     static constexpr uint8_t kImageArrayed = 1, kImageShadow = 2, kImageCube = 4, kImageSeparate = 8,
-                             kSamplerOnly = 16, kMatrix = 32;
+                             kSamplerOnly = 16, kMatrix = 32, kImageMultisampled = 64;
     uint8_t image_flags = 0;
 
     static Type void_type() noexcept { return Type{}; }
@@ -218,6 +220,7 @@ struct Type {
     bool image_arrayed() const noexcept { return (image_flags & kImageArrayed) != 0; }
     bool image_shadow() const noexcept { return (image_flags & kImageShadow) != 0; }
     bool image_cube() const noexcept { return (image_flags & kImageCube) != 0; }
+    bool image_multisampled() const noexcept { return (image_flags & kImageMultisampled) != 0; }
     bool image_separate() const noexcept { return (image_flags & kImageSeparate) != 0; }
     bool sampler_only() const noexcept { return (image_flags & kSamplerOnly) != 0; }
     // An image's or a sampler's coordinate components: its dimensions and,

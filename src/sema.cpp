@@ -729,6 +729,7 @@ Type SemaContext::resolve_type(
         static const struct { const char* name; uint32_t dim; uint8_t flags; } kSamplers[] = {
             {"sampler1d", 1, 0},
             {"sampler2d", 2, 0},
+            {"sampler2d_ms", 2, Type::kImageMultisampled},
             {"sampler3d", 3, 0},
             {"sampler_cube", 3, Type::kImageCube},
             {"sampler2d_array", 2, Type::kImageArrayed},

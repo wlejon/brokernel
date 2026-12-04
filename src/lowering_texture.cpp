@@ -33,6 +33,7 @@ brass::codegen::KernelBuilder::ImageRef image_ref(const CheckedParam& p) {
     else r.dim = brass::target::SpirvImageDim::D2;
     r.arrayed = t.image_arrayed();
     r.depth = t.image_shadow();
+    r.multisampled = t.image_multisampled();
     r.scalar = t.scalar == ScalarKind::U32 ? brass::target::SpirvImageScalar::U32 : brass::target::SpirvImageScalar::F32;
     r.format = t.is_image() ? p.image_format : 0;
     if (t.image_separate()) r.sampler_set = r.sampler_binding = -2;   // read with no sampler, until given one

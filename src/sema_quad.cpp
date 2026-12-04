@@ -153,6 +153,8 @@ Type FnCheckState::check_texture_method(Expr* e, const Type& recv_t) {
             return done(Type::void_type());
         }
         if (m == "size") { takes({}, ""); return done(Type::vec(ScalarKind::I32, n)); }
+    } else if (recv_t.image_multisampled()) {
+        if (m == "fetch") { takes({icoord, Type::i32()}, "texel coordinates, sample"); return done(elem); }
     } else {
         if (m == "size") { takes({Type::i32()}, "lod"); return done(size); }
         if (m == "levels") { takes({}, ""); return done(Type::i32()); }

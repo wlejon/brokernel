@@ -1001,7 +1001,41 @@ static void test_dynamic_local_and_const_arrays() {
     }
 }
 
+// A multisampled image (a G-buffer drawn at MSAA) fetched sample by sample,
+// combined and separate; anything but a fetch of one is refused.
+static void test_multisampled_fetch() {
+    const char* src = R"(
+        @binding(0, 0) var normals: sampler2d_ms<vec4<f32>>;
+        @binding(0, 1) var ids: texture2d_ms<u32>;
+        @fragment fn shade(push: vec4<f32>) {
+            let px = vec2<i32>(frag_coord().x as i32, frag_coord().y as i32);
+            var sum: vec4<f32> = vec4<f32>(0.0);
+            for (var s: i32 = 0; s < (push.x as i32); s += 1) {
+                sum += normals.fetch(px, s) * (ids.fetch(px, s) as f32);
+            }
+            set_frag_color(sum);
+        }
+    )";
+    auto res = compile_source(src, "ms.bk");
+    if (!res.ok) std::cerr << res.error_message() << "\n";
+    assert(res.ok);
+    require_valid(res);
+    const auto& desc = res.kernels[0].spirv.descriptors;
+    assert(desc.size() == 2);
+    for (const auto& b : desc) assert(b.multisampled && !b.arrayed);
+
+    for (const char* bad : {
+             "@fragment fn f(@binding(0) t: sampler2d_ms<vec4<f32>>) { set_frag_color(t.sample(vec2<f32>(0.0, 0.0))); }",
+             "@fragment fn f(@binding(0) t: sampler2d_ms<vec4<f32>>) { let s = t.size(0); set_frag_color(vec4<f32>(0.0)); }",
+         }) {
+        auto r = compile_source(bad, "bad_ms.bk");
+        if (r.ok) std::cerr << "multisampled: accepted\n" << bad << "\n";
+        assert(!r.ok);
+    }
+}
+
 int main() {
+    test_multisampled_fetch();
     test_compute_spirv_and_ptx();
     test_vertex_stage_spirv();
     test_fragment_stage_spirv();
