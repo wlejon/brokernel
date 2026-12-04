@@ -195,6 +195,10 @@ bool expr_uses_diff_var(const Expr* e, const std::set<std::string>& diff_vars,
     if (!target_knob_key.empty() && e->knob_key == target_knob_key) {
         return true;
     }
+    // An integer or boolean value carries no tangent, whatever it was
+    // computed from (a lattice cell, a hash, a comparison).
+    const Type& rt = e->resolved_type;
+    if ((rt.is_scalar() || rt.is_vector()) && !rt.is_float()) return false;
     if (e->kind == Expr::Kind::Ident) {
         return diff_vars.count(e->name) > 0;
     }

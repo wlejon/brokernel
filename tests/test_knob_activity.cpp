@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <unordered_map>
 #include <vector>
 
 using namespace brokernel;
@@ -26,9 +27,10 @@ const char* kSrc = R"(
 
     @knob const AMP: f32 = 0.7;
     @knob const SEA: f32 = 0.1;
+    @knob const FREQ: f32 = 1.7;
 
     fn height(p: vec3<f32>) -> f32 {
-        let c: f32 = simplex3d(p * 1.7, 3);
+        let c: f32 = simplex3d(p * FREQ, 3);
         let shore: f32 = c - SEA;
         return AMP * simplex3d(p * 4.0, 1) + shore * shore;
     }
@@ -58,7 +60,7 @@ void test_knob_activity() {
     CHECK(res.ok);
     const CompiledKernel* k_loss = res.find_kernel("loss");
     CHECK(k_loss);
-    auto grad_res = res.compile_knob_grid_grads("cell_loss", {"AMP", "SEA"}, 1);
+    auto grad_res = res.compile_knob_grid_grads("cell_loss", {"AMP", "SEA", "FREQ"}, 1);
     if (!grad_res.ok) std::fprintf(stderr, "knob grads failed: %s\n", grad_res.error_message().c_str());
     CHECK(grad_res.ok);
     const CompiledKernel* k_grad = grad_res.find_kernel("grad_grid_cell_loss");
@@ -70,22 +72,30 @@ void test_knob_activity() {
     const float scale = 1.3f;
     std::string err;
 
-    auto loss_at = [&](float amp, float sea) {
-        CHECK(k_loss->set_knobs({{"AMP", ConstValue::from_f32(amp)}, {"SEA", ConstValue::from_f32(sea)}}));
+    // FREQ scales the noise's position: its gradient runs through the
+    // noise's interpolation and gradients, past the lattice hash.
+    auto knobs = [](float amp, float sea, float freq) {
+        return std::unordered_map<std::string, ConstValue>{
+            {"AMP", ConstValue::from_f32(amp)}, {"SEA", ConstValue::from_f32(sea)}, {"FREQ", ConstValue::from_f32(freq)}};
+    };
+    auto loss_at = [&](float amp, float sea, float freq) {
+        CHECK(k_loss->set_knobs(knobs(amp, sea, freq)));
         float acc = 0.0f;
         KernelArg args[] = {KernelArg::store(ys), KernelArg(scale), KernelArg::buffer(&acc, sizeof(acc))};
         CHECK(k_loss->dispatch_cpu(GridShape(N), args, nullptr, &err));
         return acc;
     };
-    const float a0 = 0.7f, s0 = 0.1f, eps = 1e-3f;
-    CHECK(k_grad->set_knobs({{"AMP", ConstValue::from_f32(a0)}, {"SEA", ConstValue::from_f32(s0)}}));
-    float g[2] = {0.0f, 0.0f};
+    const float a0 = 0.7f, s0 = 0.1f, f0 = 1.7f, eps = 1e-3f;
+    CHECK(k_grad->set_knobs(knobs(a0, s0, f0)));
+    float g[3] = {0.0f, 0.0f, 0.0f};
     KernelArg args[] = {KernelArg::store(ys), KernelArg(scale), KernelArg::buffer(g, sizeof(g))};
     CHECK(k_grad->dispatch_cpu(GridShape(N), args, nullptr, &err));
-    const float fd[2] = {(loss_at(a0 + eps, s0) - loss_at(a0 - eps, s0)) / (2 * eps),
-                         (loss_at(a0, s0 + eps) - loss_at(a0, s0 - eps)) / (2 * eps)};
-    for (int j = 0; j < 2; ++j) {
-        std::printf("  d/d%s: knob grad %.5f, finite difference %.5f\n", j == 0 ? "AMP" : "SEA", g[j], fd[j]);
+    const float fd[3] = {(loss_at(a0 + eps, s0, f0) - loss_at(a0 - eps, s0, f0)) / (2 * eps),
+                         (loss_at(a0, s0 + eps, f0) - loss_at(a0, s0 - eps, f0)) / (2 * eps),
+                         (loss_at(a0, s0, f0 + eps) - loss_at(a0, s0, f0 - eps)) / (2 * eps)};
+    const char* names[] = {"AMP", "SEA", "FREQ"};
+    for (int j = 0; j < 3; ++j) {
+        std::printf("  d/d%s: knob grad %.5f, finite difference %.5f\n", names[j], g[j], fd[j]);
         CHECK(std::fabs(g[j] - fd[j]) < 1e-2f * std::fmax(1.0f, std::fabs(fd[j])));
         CHECK(std::fabs(g[j]) > 1e-3f);
     }

@@ -88,12 +88,10 @@ pub fn get_value_coord4d<T>(seed: i32, x: i32, y: i32, z: i32, w: i32) -> T {
 }
 
 pub fn xor_sign_t<T>(val: T, sign_bit: i32) -> T {
+    // Negation flips just the sign bit, as the xor would, and has a
+    // derivative (gradients through a noise's position need it).
     let sign_mask: i32 = -2147483647 - 1;
-    if is_f64<T>() {
-        return ((sign_bit & sign_mask) != 0) ? -val : val;
-    } else {
-        return bitcast<f32>(bitcast<i32>(val as f32) ^ (sign_bit & sign_mask)) as T;
-    }
+    return ((sign_bit & sign_mask) != 0) ? -val : val;
 }
 
 pub fn grad_dot_perlin2d<T>(hash: i32, fx: T, fy: T) -> T {
