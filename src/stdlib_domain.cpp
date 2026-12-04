@@ -227,6 +227,85 @@ pub fn collide_circle_boundary(s: BodyState, center: vec2<f32>, radius: f32, res
 }
 )BK";
 
+// Fuzzy logic: truths in [0, 1] in place of bools, so a rule written with
+// them has a derivative everywhere, and its thresholds and widths, made
+// @knobs, fit to data through mod.knobGrad / knobGradGrid. A width of 0 is
+// the hard comparison: the rule is then exactly the program it reads as.
+constexpr const char* kStdFuzzySource = R"BK(
+module fuzzy;
+
+// The logistic of z, without overflow for any z.
+pub fn sigmoid(z: f32) -> f32 {
+    if z >= 0.0 {
+        return 1.0 / (1.0 + exp(-z));
+    }
+    let e: f32 = exp(z);
+    return e / (1.0 + e);
+}
+
+// How true a > b is: a logistic of their difference over `width` (the
+// difference at which it is 73% true); width <= 0 is the hard comparison.
+pub fn gt(a: f32, b: f32, width: f32) -> f32 {
+    if width <= 0.0 {
+        if a > b {
+            return 1.0;
+        }
+        return 0.0;
+    }
+    return sigmoid((a - b) / width);
+}
+
+pub fn lt(a: f32, b: f32, width: f32) -> f32 {
+    return gt(b, a, width);
+}
+
+// a > b for positive quantities spanning decades (energies, masses): the
+// comparison of their logs, `width` in natural-log units (0.1 is about 10%).
+pub fn gt_ratio(a: f32, b: f32, width: f32) -> f32 {
+    return gt(log(max(a, 1.0e-30)), log(max(b, 1.0e-30)), width);
+}
+
+pub fn lt_ratio(a: f32, b: f32, width: f32) -> f32 {
+    return gt_ratio(b, a, width);
+}
+
+// How true lo < x < hi is, each edge as soft as `width`.
+pub fn between(x: f32, lo: f32, hi: f32, width: f32) -> f32 {
+    return gt(x, lo, width) * lt(x, hi, width);
+}
+
+// The connectives, as products (independent truths).
+pub fn both(a: f32, b: f32) -> f32 {
+    return a * b;
+}
+
+pub fn either(a: f32, b: f32) -> f32 {
+    return a + b - a * b;
+}
+
+pub fn invert(a: f32) -> f32 {
+    return 1.0 - a;
+}
+
+// `if c { x } else { y }` with a truth: x as far as c holds, y as far as
+// it does not. Both are evaluated.
+pub fn pick(c: f32, x: f32, y: f32) -> f32 {
+    return y + c * (x - y);
+}
+
+// A truth's log-odds, for a loss: ln(p / (1 - p)), p kept off 0 and 1.
+pub fn logit(p: f32) -> f32 {
+    let q: f32 = clamp(p, 1.0e-6, 1.0 - 1.0e-6);
+    return log(q / (1.0 - q));
+}
+
+// Binary cross-entropy of a truth p against a label y in {0, 1}.
+pub fn bce(p: f32, y: f32) -> f32 {
+    let q: f32 = clamp(p, 1.0e-6, 1.0 - 1.0e-6);
+    return -(y * log(q) + (1.0 - y) * log(1.0 - q));
+}
+)BK";
+
 } // namespace
 
 void ModuleRegistry::register_domain_builtin_modules() {
@@ -238,6 +317,9 @@ void ModuleRegistry::register_domain_builtin_modules() {
 
     register_module("sim", kStdSimSource, "<builtin:sim.bk>");
     aliases_["std::sim"] = "sim";
+
+    register_module("fuzzy", kStdFuzzySource, "<builtin:fuzzy.bk>");
+    aliases_["std::fuzzy"] = "fuzzy";
 }
 
 } // namespace brokernel

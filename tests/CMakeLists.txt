@@ -34,6 +34,7 @@ target_compile_definitions(test_df32 PRIVATE
     BROKERNEL_SPIRV_VAL="$<$<BOOL:${BROKERNEL_SPIRV_VAL}>:${BROKERNEL_SPIRV_VAL}>")
 brokernel_add_test(test_runtime_knobs_ad)
 brokernel_add_test(test_knob_grid_opt)
+brokernel_add_test(test_fuzzy)
 brokernel_add_test(test_verify_multitarget)
 brokernel_add_test(test_kernel_prove)
 brokernel_add_test(test_telemetry)
