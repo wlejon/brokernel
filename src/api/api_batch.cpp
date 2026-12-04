@@ -77,6 +77,13 @@ Value js_bufferReadAsync(Value self, std::span<const Value> args) {
     if (n > rem) {
         return ev::throwRangeError("KernelBuffer.readAsync: read range exceeds buffer length");
     }
+    // The result is one ArrayBuffer, which cannot hold more: refused here,
+    // not by the copy's completion, where the RangeError would be thrown
+    // outside any caller once the GPU had staged the whole range.
+    if (n > ev::kMaxArrayBufferBytes) {
+        return ev::throwRangeError("KernelBuffer.readAsync: " + std::to_string(n) +
+                                   " bytes are more than an ArrayBuffer holds; read the buffer in parts");
+    }
 
     ev::Persistent promise(ev::createPromise());
 
