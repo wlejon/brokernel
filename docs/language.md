@@ -1,0 +1,111 @@
+# brokernel Language, Execution Model & CLI Checker
+
+`brokernel` is a statically typed, WGSL-family kernel language (`.bk`) designed for rapid world iteration by coding agents. One source compiles through [brass](https://github.com/wlejon/brass) to SPIR-V for the GPU and native x64/arm64 code for the CPU.
+
+## Agent-First Language Features
+
+### Named Probes (`probe("label", expr)`)
+
+Wrap any scalar or vector subexpression in `probe("cu", cu)` inside any function, compute kernel, or fragment stage:
+
+- Returns its argument unchanged and compiles to a zero-cost no-op in normal builds.
+- When probed (`kernel.probe(...)`, `fn.probe(...)`, `CompiledKernel::probe_cpu` / `probe_gpu`, or fragment stage probing at `@binding(4, 23)`), records the exact intermediate value at the target cell or pixel (`{ cu: 0.041, ridge: 0.72, ... }`) without debug packing into color outputs.
+
+### Knobs Without Source Edits (`@knob const`)
+
+Mark tunable constants with `@knob const CU_CAP: f32 = 0.06;`:
+
+- Override any set of knobs at compile time or on a compiled module/kernel (`mod.withKnobs({ CU_CAP: 0.04 })`, `k.knobs({ CU_CAP: 0.04 }).dispatch(...)`, `CompileResult::with_knobs`) to sweep parameters in-process without rewriting `.bk` files.
+- `mod.knobs` reflects all declared knobs and their current values.
+
+### Forward-Mode Automatic Differentiation (`grad`)
+
+`grad(f, x, ...extra)` differentiates any function `f` in scope with respect to its first parameter `x` (`f32`, `f64`, or `vec2`..`vec4` for scalar-returning `f`), returning the exact analytical derivative or gradient vector $\nabla f(x)$. Terrain slopes, B-spline derivatives, soil gradients, and flow directions stay in sync with the height function automatically.
+
+### Quadrature & Footprint Moments (`expect`, `moments`, `cell_expect`)
+
+- `expect(f, mean, sigma, ...extra)` evaluates $\mathbb{E}[f(X)]$ for $X \sim \mathcal{N}(\text{mean}, \sigma^2)$ via 3-point Gauss-Hermite quadrature (scalar or vector returns).
+- `moments(f, mean, sigma, ...extra)` returns `vec2(E[f(X)], Var[f(X)])` from the same 3 quadrature points.
+- `cell_expect(f, center, du, dv, ...extra)` integrates `f(center + s*du + t*dv, ...)` over $[-0.5, 0.5]^2$ via $2 \times 2$ Gauss-Legendre quadrature for coarse LOD cell averages.
+
+### Direct Function Harnesses (`mod.fn(name)`)
+
+Call any `pub fn` directly from JavaScript without writing a `@kernel` wrapper by hand:
+
+- `f.eval(...args)`: evaluates one point on the CPU.
+- `f.run(count, ...args)`: runs `count` invocations on the CPU where each argument is either a broadcast scalar/vector or a per-invocation `TypedArray`.
+- `f.dispatch(count, ...args)`: runs `count` invocations on the GPU with `KernelBuffer`s for per-invocation arguments.
+
+### Modules & Re-Exports (`pub import` / `pub use`)
+
+- `import` and `use` are synonyms (`import a::b::*;`, `use a::b::{x, y};`, `from a::b import x, y;`).
+- Prefixing with `pub` (`pub import sub::*;`, `pub use sub::{foo, BAR};`, `pub from sub import foo;`) re-exports functions, structs, constants, and descriptor bindings through the module so facades can split internals across files without breaking callers.
+- `bro.kernel.resolve(fn)` and `bro.kernel.registerModule(name, source)` (and `Compiler::set_module_resolver` in C++) resolve imported modules on demand by name (`"world::fields"`), removing the need to pass `{ modules }` maps manually.
+
+### Shared Declarations & Reflection
+
+- **`mod.consts` (`CompileResult::constants`):** reflects every `pub const` (and re-exported `pub const`) as a JS number, boolean, or array.
+- **`mod.enums` (`CompileResult::enums`) & nominal types:** supports `pub enum Name : i32|u32 { ... }`, `pub newtype Name = T;`, and compile-time `sizeof<T>()` / `offsetof<S, field>()`.
+- **`bro.kernel.registerConstants(name, decls)`:** generates and registers a `.bk` constants/enums module from JS values, `[type, value]` tuples, or `{ __enum: 'i32'|'u32', ...variants }` objects.
+- **`mod.structLayout(name)`:** returns `{ name, byteSize, std140Size, std140Align, std430Size, std430Align, fields: [{ name, type, byteOffset, std140Offset, std430Offset }] }` so host code and kernels share one source of truth for buffer layouts.
+
+### Runtime Diagnostics & CPU/GPU Parity
+
+- **`check("label", cond)`:** returns `cond` as a `bool` and records the first failing `(x, y, z)` coordinate when compiled with `enable_checks` / `{ enableChecks: true }` or inspected via `kernel.check(...)` / `CompiledKernel::check_cpu` / `check_gpu`. Enabling `trap_non_finite` / `trapNonFinite` also traps NaN/Inf store and return writes.
+- **`probe_if("label", cond, expr)`:** captures up to `maxSamples` conditional samples with coordinates via `kernel.probeIf(...)` / `probe_if_cpu` / `probe_if_gpu`.
+- **`compare_cpu_gpu`:** `kernel.compareCpuGpu(grid, ...args, { relTol, absTol, ulpTol })` reports `worst_coord` (`worstCoord`), `cpu_val` (`cpuVal`), and `gpu_val` (`gpuVal`).
+
+## Core Execution Model
+
+- **Generics:** write a noise function or filter once over its dimension and scalar type.
+- **GPU is `f32`; `f64` is CPU-only:** a GPU kernel reaching `f64` is a compile error at the `f64` site. Precision far from the origin uses anchors (compute an anchor in `f64` on CPU, pass `f32` offsets to GPU). Kernels marked `@cpu` have no GPU build and use `f64` freely (e.g. planetary height queries for physics and camera).
+- **Grids, stencils & bounded stores:** kernels run per point of `grid<1..3>`; neighbor reads use `stencil<T, D>` visible to the compiler; `read_store` / `write_store` / `rw_store` carry element bounds on both CPU and GPU (out-of-bounds reads return zero; out-of-bounds writes are ignored). `g.linear_index()` and `g.total_cells()` are 64-bit.
+- **Vertex & fragment stages (`@vertex`, `@fragment`):** stage inputs at `@location(n)` (`@flat` supported); outputs via `set_vertex_output`, `set_frag_output`, `set_frag_color`, `set_vertex_position`, `set_frag_depth`, `set_frag_depth_less` (preserves early depth tests by never writing a depth greater than rasterized); builtins `vertex_index()`, `instance_index()`, `frag_coord()`, `front_facing()`, `discard_fragment()`.
+- **Descriptor resources (`@binding(set, binding)`):** combined samplers (`sampler2d<T>`, `sampler_cube<T>`, shadow samplers), separate `texture*` and `sampler`, storage images (`image2d<T>`, `@format(...)`), `uniform<T>` (`std140`), and `buffer<T>` / `read_buffer<T>` (`std430`). Module-scope `@binding(set, binding) pub var camera: uniform<Camera>;` declarations bind automatically for any stage that references them.
+- **Fast math & CPU vectorization:** GPU builds use `GLSL.std.450` fast math; CPU builds use FMA and Cephes polynomials (`src/lowering_math.cpp`), vectorizing grid loops 8-wide (or 4-wide for 64-bit) on AVX2 hosts (`src/lowering_ops.cpp`).
+
+## Standalone CLI Checker (`brokernel-check`)
+
+Type-checks and compiles `.bk` files or directories.
+
+### General Flags
+
+- `-I <dir>`, `--resolve <prefix>=<dir>`: module search paths and prefix resolvers.
+- `--verify`, `--no-spirv`, `--enable-checks`, `--json`: control verification, SPIR-V emission, runtime checks, and JSON output.
+- `--entry <name>` (repeatable): compile only the named entry, as a host builds one stage of a file.
+- `--each-entry`: compile every `@kernel` / `@compute` / `@vertex` / `@fragment` fn of a file individually (in a module with none, compiles each fn; one that builds only inside a stage, such as sampling a texture, is reported as a note).
+- `--dump-mir`: print each GPU build's Brass MIR.
+- `--costs`: print each GPU build's MIR instruction count by source function (`CompiledKernel::function_costs`): `self` for its own body and `total` including inlined callees (a loop body counts once — code size, not execution time).
+- `--profile`: compile fragment stages with `CompileOptions::profile` — each inlined call is timed by the subgroup clock, per-lane sums stay in private memory, and one lane per subgroup accumulates into set 4 binding 23 (`CompiledKernel::profile_functions` names slots; `bro`'s `scene.profileShaders` runs and reads them).
+
+### Static Value Proving (`--prove`)
+
+Runs `CompiledKernel::prove` (Brass's MIR value prover over the GPU build) on every compute, vertex, and fragment GPU build. A counterexample fails the file.
+
+- **Checked hazards:** every float op that can produce `NaN` or `Inf` from finite operands, float division by zero, out-of-range float-to-int conversions, and integer division by zero. Each site is reported by source line and inlined call chain as proven unreachable, shown with a concretely checked counterexample input, or left unknown — followed by value ranges of what the kernel returns or stores.
+- **Stage & workgroup domains:**
+  - Fragment `dpdx` / `dpdy` and `frag_coord` are bounded inputs (`--bound dpdx=lo:hi`).
+  - Stage `@location` inputs are named `in<location>.<lane>` (`--bound in0=lo:hi`).
+  - With a declared `@workgroup_size`, `local_id.x` is bounded to `[0, size)`, `workgroup_id.x` to `[0, 65535]`, and `global_id.x` below 65,536 workgroups.
+- **Sinks, loads & selects:**
+  - Stage outputs and buffer / image / shared stores are sinks; a later read of stored data takes the `--loaded` domain.
+  - A value consumed by only one arm of a select (e.g. `x > 0.0 ? log2(x) : y`) is checked under that arm's condition.
+- **Bounds, loops & solver budget:**
+  - `--bound name=lo:hi` bounds a parameter leaf (`origin.x`), a whole parameter, a module resource field (`params.city.w`), or a buffer field (`segs.z`).
+  - `--floats lo:hi` sets bounds for unbounded float parameters; `--loaded lo:hi` sets bounds for floats loaded from buffers and textures (all default to `±1e6`).
+  - `--unroll n` sets loop unroll count; `--budget ms` sets the per-function query budget (every site is tried cheaply first, then undecided sites in full while budget remains).
+
+## Source Layout
+
+| Path | What |
+|---|---|
+| `include/brokernel/brokernel.h` | Public C++ API: `compile_source` / `compile_file` / `Compiler`, `CompileResult`, `CompiledKernel` |
+| `include/brokernel/{ast,types,sema,lowering,module_loader,diagnostics}.h` | Compiler stages and `ModuleRegistry` |
+| `include/brokernel/compile_cache.h`, `src/compile_cache.cpp`, `src/compile_result_io.cpp` | On-disk compile cache & native CPU image cache over Brass's `ArtifactCache` |
+| `src/lexer.cpp`, `src/parser.cpp` | Source to AST (`import` / `use`, `pub import`, `@knob`, `probe`) |
+| `src/sema*.cpp`, `src/types.cpp` | Name resolution, re-exports, generics, type checking, forward-mode AD (`sema_ad.cpp`), quadrature |
+| `src/lowering_*.cpp` | AST to Brass MIR: GPU SPIR-V entry points, CPU point/grid functions, CPU/GPU/fragment probes |
+| `src/stdlib_*.cpp` | Built-in modules: `std::math`, `std::noise`, `std::filter`, `std::sphere`, `std::color` |
+| `src/api/api.h`, `src/api/api*.cpp` | Bronze JS bindings (`bro.kernel`): `compile`, `compileAsync` (`api_async.cpp`), `resolve`, `registerModule`, `KernelModule`, `Kernel`, `KernelBuffer` |
+| `tests/` | Unit & parity tests (lexer/parser, sema, modules/generics, SPIR-V stages, CPU/GPU parity, math, `std::noise` vs. `noise_reference.bin`, `test_wishlist.cpp`) |
+| `bench/bench_hillclimb*.cpp` | Parity and speed harness for `std::noise`, 2D stencils, and planetary `f64` height fields against FastNoise2 and `glslc` |
