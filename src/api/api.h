@@ -238,4 +238,11 @@ void settleAsyncCompiles(bool waitAll);
 /// settleAsyncCompiles.
 void shutdownKernelAsync();
 
+/// What is being built now, on any thread, for a host's loading screens and
+/// work status: kernel modules compiling (compile's and compileAsync's
+/// workers), and kernels' CPU builds running off the page thread (a module's
+/// @cpu kernels made after it compiles, cpuReady's).
+int compilesInFlight();
+int cpuBuildsInFlight();
+
 } // namespace brokernel::api

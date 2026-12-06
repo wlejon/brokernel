@@ -77,15 +77,21 @@ struct Waiter {
     }
 };
 
+// What runs now (compilesInFlight, cpuBuildsInFlight).
+std::atomic<int> g_compiling{0};
+std::atomic<int> g_cpuBuilding{0};
+
 // `work` (which must not throw) on a new worker answering to this thread.
 void startWorker(Waiter& w, std::function<void()> work) {
     w.ch = std::make_shared<Channel>();
     w.ch->wake = ownerWake();
     w.ch->askOwner = threadHasJsResolver();
+    g_compiling.fetch_add(1, std::memory_order_relaxed);
     w.thread = std::thread([ch = w.ch, work = std::move(work)] {
         t_channel = ch.get();
         work();
         t_channel = nullptr;
+        g_compiling.fetch_sub(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(ch->wake->mu);
         ch->done = true;
         signal(*ch->wake);
@@ -398,6 +404,7 @@ Value cpuBuildsPromise(CpuBuilds builds) {
 void startCpuBuilds(CpuBuilds builds) {
     joinPrebuilds(/*finishedOnly=*/true);
     auto done = std::make_shared<std::atomic<bool>>(false);
+    g_cpuBuilding.fetch_add(1, std::memory_order_relaxed);
     std::thread t([builds = std::move(builds), done] {
         // Module requests from the tables alone: no owner answers this thread.
         Channel ch;
@@ -408,6 +415,7 @@ void startCpuBuilds(CpuBuilds builds) {
             (void)k.cpu_error();
         }
         t_channel = nullptr;
+        g_cpuBuilding.fetch_sub(1, std::memory_order_relaxed);
         done->store(true, std::memory_order_release);
     });
     std::lock_guard<std::mutex> lock(g_prebuildMu);
@@ -460,6 +468,9 @@ void runCompileWork(const std::function<void()>& work) {
         ev::throwError("bro.kernel: " + what);
     }
 }
+
+int compilesInFlight() { return g_compiling.load(std::memory_order_relaxed); }
+int cpuBuildsInFlight() { return g_cpuBuilding.load(std::memory_order_relaxed); }
 
 void decorateAsync(ev::ObjectBuilder& b) {
     b.def("compileAsync", 2, js_compileAsync);
