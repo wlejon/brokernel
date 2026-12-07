@@ -344,9 +344,16 @@ static void test_select_comparisons_bool_casts_and_u32_f32_casts() {
 
     std::vector<float> out(16 * 4, 0.0f);
     std::vector<KernelArg> args = {KernelArg::store(out)};
-    auto rep = k->compare_cpu_gpu(GridShape(16), args, 1e-6, 1e-6);
-    if (!rep.ok) std::cerr << "edge_cases parity failed: " << rep.message << "\n";
-    assert(rep.ok);
+    if (brass::gpu::vulkan_available()) {
+        auto rep = k->compare_cpu_gpu(GridShape(16), args, 1e-6, 1e-6);
+        if (!rep.ok) std::cerr << "edge_cases parity failed: " << rep.message << "\n";
+        assert(rep.ok);
+    } else {
+        std::string err;
+        bool ok = k->dispatch_cpu(GridShape(16), args, nullptr, &err);
+        if (!ok) std::cerr << "edge_cases cpu dispatch failed: " << err << "\n";
+        assert(ok);
+    }
     // Verify radical_inverse_vdc(1) == 0.5f (bits = 0x80000000u -> float(bits) = +2147483648.0f, NOT negative!)
     assert(std::abs(out[0 * 4 + 2] - 0.5f) < 1e-6f);
     assert(out[0 * 4 + 3] == 3.0f);
