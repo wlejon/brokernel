@@ -37,9 +37,23 @@ DfPair two_sum(Ops& b, brass::Value* x, brass::Value* y) {
     return {s, e};
 }
 
+DfPair split_f32(Ops& b, brass::Value* a) {
+    brass::Value* c = exact(b.build_mul(b.build_fconst_f32(4097.0f), a));
+    brass::Value* hi = exact(b.build_sub(c, exact(b.build_sub(c, a))));
+    brass::Value* lo = exact(b.build_sub(a, hi));
+    return {hi, lo};
+}
+
 DfPair two_prod(Ops& b, brass::Value* x, brass::Value* y) {
     brass::Value* p = exact(b.build_mul(x, y));
-    brass::Value* e = exact(b.build_fma(x, y, exact(b.build_neg(p))));
+    // Veltkamp/Dekker exact split: works identically on drivers without single-rounding
+    // SPIR-V FMA (e.g. Mesa Lavapipe software Vulkan) as well as hardware GPUs.
+    DfPair xs = split_f32(b, x);
+    DfPair ys = split_f32(b, y);
+    brass::Value* t1 = exact(b.build_sub(exact(b.build_mul(xs.first, ys.first)), p));
+    brass::Value* t2 = exact(b.build_add(t1, exact(b.build_mul(xs.first, ys.second))));
+    brass::Value* t3 = exact(b.build_add(t2, exact(b.build_mul(xs.second, ys.first))));
+    brass::Value* e = exact(b.build_add(t3, exact(b.build_mul(xs.second, ys.second))));
     return {p, e};
 }
 
