@@ -40,7 +40,7 @@ brass MIR (KernelBuilder)
 ## Capabilities
 
 - **Single source for GPU & CPU:** `f32` GPU compute/vertex/fragment stages (`@kernel`, `@vertex`, `@fragment`, `@binding(set, binding)` descriptors, `GLSL.std.450` math) plus `@cpu` kernels with `f64` precision and AVX2 8-wide/4-wide vectorized grid loops.
-- **Generics, grids & bounded stores:** generic math/noise/filters, `grid<1..3>` with 64-bit linear indices, compiler-visible `stencil<T, D>`, bounded `read_store`/`write_store`/`rw_store`, and built-in `std::math`, `std::noise` (FastNoise2 nodes), `std::filter`, `std::sphere`, `std::color`.
+- **Generics, grids & bounded stores:** generic math/noise/filters, `grid<1..3>` with 64-bit linear indices, compiler-visible `stencil<T, D>`, bounded `read_store`/`write_store`/`rw_store`, and built-in `std::math`, `std::noise` (FastNoise2 nodes), `std::filter`, `std::sphere`, `std::color`, `std::dsp`, `std::image`, `std::sim`, and `std::fuzzy`.
 - **Inspect & tune without edits:** zero-cost `probe("label", expr)` value capture at any cell/pixel, `@knob const` runtime parameter overrides (`mod.withKnobs(...)`), and direct `mod.fn(name)` CPU/GPU test harnesses.
 - **Autodiff & quadrature:** built-in forward-mode `grad(f, x)` for exact analytical derivatives, plus Gauss-Hermite `expect`/`moments` and 2×2 Gauss-Legendre `cell_expect` for LOD footprints.
 - **Modules & JS reflection:** `import`/`use` with `pub` re-exports, on-demand module resolvers, `mod.consts`, `mod.enums`, `mod.structLayout(name)` (`std140`/`std430`), and `bro.kernel.registerConstants`.

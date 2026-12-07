@@ -71,7 +71,7 @@ Type-checks and compiles `.bk` files or directories.
 ### General Flags
 
 - `-I <dir>`, `--resolve <prefix>=<dir>`: module search paths and prefix resolvers.
-- `--verify`, `--no-spirv`, `--enable-checks`, `--json`: control verification, SPIR-V emission, runtime checks, and JSON output.
+- `--verify`, `--sandbox`, `--no-spirv`, `--enable-checks`, `--json`: control compute SPIR-V safety & barrier uniformity verification, compute sandbox hardening & proof receipt verification (`--sandbox`), SPIR-V emission, runtime checks, and JSON output.
 - `--entry <name>` (repeatable): compile only the named entry, as a host builds one stage of a file.
 - `--each-entry`: compile every `@kernel` / `@compute` / `@vertex` / `@fragment` fn of a file individually (in a module with none, compiles each fn; one that builds only inside a stage, such as sampling a texture, is reported as a note).
 - `--dump-mir`: print each GPU build's Brass MIR.
@@ -99,13 +99,15 @@ Runs `CompiledKernel::prove` (Brass's MIR value prover over the GPU build) on ev
 
 | Path | What |
 |---|---|
-| `include/brokernel/brokernel.h` | Public C++ API: `compile_source` / `compile_file` / `Compiler`, `CompileResult`, `CompiledKernel` |
+| `include/brokernel/brokernel.h`, `include/brokernel/brokernel_c.h`, `src/brokernel_c.cpp` | Public C++20 API (`compile_source`, `compile_file`, `Compiler`, `CompileResult`, `CompiledKernel`) and pure-C11 API wrapper |
 | `include/brokernel/{ast,types,sema,lowering,module_loader,diagnostics}.h` | Compiler stages and `ModuleRegistry` |
 | `include/brokernel/compile_cache.h`, `src/compile_cache.cpp`, `src/compile_result_io.cpp` | On-disk compile cache & native CPU image cache over Brass's `ArtifactCache` |
-| `src/lexer.cpp`, `src/parser.cpp` | Source to AST (`import` / `use`, `pub import`, `@knob`, `probe`) |
+| `src/lexer.cpp`, `src/parser.cpp`, `src/parser_decls.cpp` | Source to AST (`import` / `use`, `pub import`, declarations, `@knob`, `probe`) |
 | `src/sema*.cpp`, `src/types.cpp` | Name resolution, re-exports, generics, type checking, forward-mode AD (`sema_ad.cpp`), quadrature |
 | `src/lowering_*.cpp` | AST to Brass MIR: GPU SPIR-V entry points, CPU point/grid functions, CPU/GPU/fragment probes |
-| `src/stdlib_*.cpp` | Built-in modules: `std::math`, `std::noise`, `std::filter`, `std::sphere`, `std::color` |
+| `src/kernel_verify.cpp`, `src/kernel_prove.cpp`, `src/kernel_report.cpp` | Multi-target verification, SMT value proving, and JSON/text reporting |
+| `src/stdlib_*.cpp` | Built-in modules: `std::math`, `std::noise`, `std::filter`, `std::sphere`, `std::color`, `std::dsp`, `std::image`, `std::sim`, `std::fuzzy` |
 | `src/api/api.h`, `src/api/api*.cpp` | Bronze JS bindings (`bro.kernel`): `compile`, `compileAsync` (`api_async.cpp`), `resolve`, `registerModule`, `KernelModule`, `Kernel`, `KernelBuffer` |
+| `tools/brokernel_check.cpp` | Standalone `brokernel-check` CLI checker (`--verify`, `--sandbox`, `--costs`, `--profile`, `--prove`) |
 | `tests/` | Unit & parity tests (lexer/parser, sema, modules/generics, SPIR-V stages, CPU/GPU parity, math, `std::noise` vs. `noise_reference.bin`, `test_wishlist.cpp`) |
 | `bench/bench_hillclimb*.cpp` | Parity and speed harness for `std::noise`, 2D stencils, and planetary `f64` height fields against FastNoise2 and `glslc` |
