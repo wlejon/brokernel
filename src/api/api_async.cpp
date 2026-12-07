@@ -80,6 +80,7 @@ struct Waiter {
 // What runs now (compilesInFlight, cpuBuildsInFlight).
 std::atomic<int> g_compiling{0};
 std::atomic<int> g_cpuBuilding{0};
+std::atomic<bool> g_cancelPrebuilds{false};
 
 // `work` (which must not throw) on a new worker answering to this thread.
 void startWorker(Waiter& w, std::function<void()> work) {
@@ -204,7 +205,9 @@ void startJob(std::span<const Value> args, Value promise) {
     startWorker(raw->w, [raw, compiler, source = std::move(source), file, opts] {
         try {
             CompileResult r = compiler->compile_source(source, file, opts);
-            prebuildCpuOnlyKernels(r);
+            if (!raw->w.ch->closed && !g_cancelPrebuilds.load(std::memory_order_acquire)) {
+                prebuildCpuOnlyKernels(r);
+            }
             raw->result = std::make_shared<CompileResult>(std::move(r));
         } catch (const std::exception& e) {
             raw->failure = e.what();
@@ -403,23 +406,35 @@ Value cpuBuildsPromise(CpuBuilds builds) {
 
 void startCpuBuilds(CpuBuilds builds) {
     joinPrebuilds(/*finishedOnly=*/true);
-    auto done = std::make_shared<std::atomic<bool>>(false);
-    g_cpuBuilding.fetch_add(1, std::memory_order_relaxed);
-    std::thread t([builds = std::move(builds), done] {
-        // Module requests from the tables alone: no owner answers this thread.
-        Channel ch;
-        t_channel = &ch;
-        for (const auto& b : builds) {
-            CompiledKernel k;
-            k.cpu_ = b;
-            (void)k.cpu_error();
-        }
-        t_channel = nullptr;
-        g_cpuBuilding.fetch_sub(1, std::memory_order_relaxed);
-        done->store(true, std::memory_order_release);
-    });
+    if (builds.empty() || g_cancelPrebuilds.load(std::memory_order_acquire)) return;
+    const size_t nThreads = std::min<size_t>(builds.size(), 4);
+    auto sharedBuilds = std::make_shared<CpuBuilds>(std::move(builds));
+    auto nextIdx = std::make_shared<std::atomic<size_t>>(0);
+    std::vector<Prebuild> spawned;
+    spawned.reserve(nThreads);
+    for (size_t i = 0; i < nThreads; ++i) {
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        g_cpuBuilding.fetch_add(1, std::memory_order_relaxed);
+        std::thread t([sharedBuilds, nextIdx, done] {
+            // Module requests from the tables alone: no owner answers this thread.
+            Channel ch;
+            t_channel = &ch;
+            for (;;) {
+                if (g_cancelPrebuilds.load(std::memory_order_acquire)) break;
+                const size_t idx = nextIdx->fetch_add(1, std::memory_order_relaxed);
+                if (idx >= sharedBuilds->size()) break;
+                CompiledKernel k;
+                k.cpu_ = (*sharedBuilds)[idx];
+                (void)k.cpu_error();
+            }
+            t_channel = nullptr;
+            g_cpuBuilding.fetch_sub(1, std::memory_order_relaxed);
+            done->store(true, std::memory_order_release);
+        });
+        spawned.push_back({std::move(t), std::move(done)});
+    }
     std::lock_guard<std::mutex> lock(g_prebuildMu);
-    g_prebuilds.push_back({std::move(t), std::move(done)});
+    for (auto& p : spawned) g_prebuilds.push_back(std::move(p));
 }
 
 } // namespace
@@ -525,6 +540,7 @@ void settleAsyncCompiles(bool waitAll) {
 }
 
 void shutdownKernelAsync() {
+    g_cancelPrebuilds.store(true, std::memory_order_release);
     std::vector<std::unique_ptr<AsyncJob>> jobs = std::move(t_jobs);
     t_jobs.clear();
     for (auto& j : jobs) dropJob(*j);
@@ -533,6 +549,7 @@ void shutdownKernelAsync() {
     }
     t_cpuWaits.clear();
     joinPrebuilds(/*finishedOnly=*/false);
+    g_cancelPrebuilds.store(false, std::memory_order_release);
 }
 
 } // namespace brokernel::api
