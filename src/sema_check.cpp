@@ -277,9 +277,30 @@ Type FnCheckState::check_user_call(Expr* e, const FnDecl& callee_decl, const std
         if (!seen) fn.check_labels.push_back(lbl);
     }
     // Coerce and validate arguments against instantiated parameter types, and propagate stencil offsets
+    std::set<std::string> mut_borrowed_roots;
     for (size_t i = 0; i < e->args.size() && i < inst_params.size(); ++i) {
         const auto& cparam = inst_params[i];
-        if (cparam.type.is_stencil()) {
+        if (cparam.is_ref) {
+            const Expr* arg = e->args[i].get();
+            if (arg->kind != Expr::Kind::Borrow) {
+                ctx.diags.error(arg->span, std::string("parameter '") + cparam.name + "' expects " +
+                                           (cparam.is_mut_ref ? "'&mut " : "'&") + cparam.type.to_string() + "'");
+            } else if (cparam.is_mut_ref && !arg->is_mut) {
+                ctx.diags.error(arg->span, "parameter '" + cparam.name + "' requires mutable reference '&mut'");
+            } else if (cparam.is_mut_ref) {
+                const Expr* root = arg->lhs.get();
+                while (root && (root->kind == Expr::Kind::Field || root->kind == Expr::Kind::Index)) root = root->lhs.get();
+                if (root && root->kind == Expr::Kind::Ident && !mut_borrowed_roots.insert(root->name).second) {
+                    ctx.diags.error(arg->span, "cannot pass '&mut " + root->name + "' multiple times in the same call");
+                }
+            }
+            if (arg->resolved_type != cparam.type && !arg->resolved_type.is_void()) {
+                ctx.diags.error(arg->span, "reference parameter '" + cparam.name + "' expects '" +
+                                           cparam.type.to_string() + "', got '" + arg->resolved_type.to_string() + "'");
+            }
+        } else if (e->args[i]->kind == Expr::Kind::Borrow) {
+            ctx.diags.error(e->args[i]->span, "cannot pass reference to by-value parameter '" + cparam.name + "'");
+        } else if (cparam.type.is_stencil()) {
             if (!e->args[i]->resolved_type.is_stencil() ||
                 e->args[i]->resolved_type.element_type() != cparam.type.element_type() ||
                 e->args[i]->resolved_type.dimension != cparam.type.dimension) {
@@ -772,6 +793,19 @@ Type FnCheckState::check_expr(Expr* e, std::optional<Type> expected) {
             e->resolved_type = st_type;
             return st_type;
         }
+        case Expr::Kind::Borrow: {
+            Type inner = check_expr(e->lhs.get(), expected);
+            const Expr* root = e->lhs.get();
+            while (root && (root->kind == Expr::Kind::Field || root->kind == Expr::Kind::Index)) root = root->lhs.get();
+            LocalVar* lv = (root && root->kind == Expr::Kind::Ident) ? lookup_var(root->name) : nullptr;
+            if (!lv) {
+                ctx.diags.error(e->span, "cannot take reference of non-variable expression");
+            } else if (e->is_mut && !lv->is_mutable && !(lv->type.is_buffer() && lv->type.access != AccessMode::Read)) {
+                ctx.diags.error(e->span, "cannot take mutable reference '&mut' of immutable variable '" + root->name + "'");
+            }
+            e->resolved_type = inner;
+            return inner;
+        }
     }
     return Type::void_type();
 }
@@ -853,6 +887,11 @@ const CheckedFunction* SemaContext::instantiate_function(
         CheckedParam cp;
         cp.span = pdecl.span;
         cp.name = pdecl.name;
+        cp.is_ref = pdecl.is_ref;
+        cp.is_mut_ref = pdecl.is_mut_ref;
+        if (cfn.is_entry_kernel && cp.is_ref) {
+            diags.error(cp.span, "entry kernel parameter '" + cp.name + "' cannot be a reference (& / &mut)");
+        }
         cp.type = resolve_type(pdecl.type.get(), decl_mod, genv);
         cp.access = cp.type.access;
         if (cp.type.scalar == ScalarKind::F64 ||
@@ -931,7 +970,8 @@ const CheckedFunction* SemaContext::instantiate_function(
                                       cfn.params[i].role == ParamRole::Vector ||
                                       cfn.params[i].role == ParamRole::Struct ||
                                       cfn.params[i].role == ParamRole::Array;
-            state.scopes.back()[cfn.params[i].name] = LocalVar{cfn.params[i].name, cfn.params[i].type, is_val_param, false, false, {}, static_cast<int>(i)};
+            const bool is_mut_param = cfn.params[i].is_ref ? cfn.params[i].is_mut_ref : is_val_param;
+            state.scopes.back()[cfn.params[i].name] = LocalVar{cfn.params[i].name, cfn.params[i].type, is_mut_param, false, false, {}, static_cast<int>(i)};
         }
         for (const auto& [cname, cval] : genv.const_params) {
             state.scopes.back()[cname] = LocalVar{cname, cval.type, false, true, false, cval, -1};

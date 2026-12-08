@@ -27,6 +27,34 @@ Value js_kernelSetKnobs(Value self, std::span<const Value> args) {
     return self;
 }
 
+Value js_moduleSetKnobs(Value self, std::span<const Value> args) {
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(self));
+    if (!h || !h->cell || !h->cell->result) {
+        return ev::throwTypeError("KernelModule.setKnobs: invalid receiver");
+    }
+    if (args.empty() || !ev::isObject(args[0])) {
+        return ev::throwTypeError("KernelModule.setKnobs: expects an object of knob overrides");
+    }
+    const CompileResult& res = *h->cell->result;
+    if (!res.options.runtime_knobs) {
+        return ev::throwError("KernelModule.setKnobs: module was not compiled with { runtimeKnobs: true }");
+    }
+    auto overrides = parseKnobOverrides(args[0], "KernelModule.setKnobs");
+    if (overrides.empty()) return self;
+    bool any_with_knobs = false;
+    for (const auto& k : res.kernels) {
+        if (k.runtime_knobs.empty()) continue;
+        any_with_knobs = true;
+        if (!k.set_knobs(overrides)) {
+            return ev::throwError("KernelModule.setKnobs: unknown knob or incompatible type on kernel '" + k.name + "'");
+        }
+    }
+    if (!any_with_knobs && !res.kernels.empty()) {
+        return ev::throwError("KernelModule.setKnobs: module has no runtime @knob constants");
+    }
+    return self;
+}
+
 Value js_moduleKnobGrad(Value self, std::span<const Value> args) {
     auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(self));
     if (!h || !h->cell || !h->cell->result) {

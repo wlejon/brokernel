@@ -321,6 +321,21 @@ ExprPtr Parser::parse_cast() {
 }
 
 ExprPtr Parser::parse_unary() {
+    if (match(TokenKind::Amp)) {
+        Token amp_tok = previous();
+        bool is_mut = false;
+        if (check(TokenKind::Ident) && peek().text == "mut") {
+            advance();
+            is_mut = true;
+        }
+        ExprPtr sub = parse_unary();
+        auto b = std::make_unique<Expr>();
+        b->kind = Expr::Kind::Borrow;
+        b->is_mut = is_mut;
+        b->span = SourceSpan::merge(amp_tok.span, sub->span);
+        b->lhs = std::move(sub);
+        return b;
+    }
     if (match(TokenKind::Minus) || match(TokenKind::Plus) ||
         match(TokenKind::Bang) || match(TokenKind::Tilde)) {
         Token op_tok = previous();

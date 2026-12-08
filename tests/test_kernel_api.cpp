@@ -815,6 +815,65 @@ void test_cross_lang_features() {
     std::cout << "  cross-lang (plain struct, df32, bind, exportNative MIR, StructView, batch, readAsync): ok\n";
 }
 
+void test_module_set_knobs_and_fast_eval() {
+    const char* js = R"JS(
+        const m = bro.kernel.compile(`
+            @knob pub const SCALE: f32 = 2.0;
+            @knob pub const BIAS: f32 = 1.0;
+
+            pub struct Pair { a: f32, b: f32 }
+
+            pub fn helper_vec(v: vec3<f32>) -> vec3<f32> {
+                return v * SCALE + vec3<f32>(BIAS, BIAS * 2.0, BIAS * 3.0);
+            }
+
+            @kernel fn k_vec(v: vec3<f32>) -> vec3<f32> {
+                return helper_vec(v);
+            }
+
+            @kernel fn k_pair(x: f32) -> Pair {
+                return Pair { a: x * SCALE, b: x + BIAS };
+            }
+        `, { runtimeKnobs: true });
+
+        const kv = m.kernel('k_vec');
+        const kp = m.kernel('k_pair');
+        const fnH = m.fn('helper_vec');
+
+        const r0 = kv.eval([1, 2, 3]);
+        if (Math.abs(r0[0] - 3) > 1e-4 || Math.abs(r0[1] - 6) > 1e-4 || Math.abs(r0[2] - 9) > 1e-4) {
+            throw new Error('k_vec default mismatch: ' + JSON.stringify(r0));
+        }
+        const p0 = kp.eval(4);
+        if (Math.abs(p0[0] - 8) > 1e-4 || Math.abs(p0[1] - 5) > 1e-4) {
+            throw new Error('k_pair default mismatch: ' + JSON.stringify(p0));
+        }
+
+        // Update all kernels in module at once via mod.setKnobs()
+        const ret = m.setKnobs({ SCALE: 5.0, BIAS: 10.0 });
+        if (ret !== m) throw new Error('mod.setKnobs should return module');
+
+        const r1 = kv.eval(new Float32Array([1, 2, 3]));
+        if (Math.abs(r1[0] - 15) > 1e-4 || Math.abs(r1[1] - 30) > 1e-4 || Math.abs(r1[2] - 45) > 1e-4) {
+            throw new Error('k_vec updated mismatch: ' + JSON.stringify(r1));
+        }
+        const p1 = kp.eval(4);
+        if (Math.abs(p1[0] - 20) > 1e-4 || Math.abs(p1[1] - 14) > 1e-4) {
+            throw new Error('k_pair updated mismatch: ' + JSON.stringify(p1));
+        }
+        const f1 = fnH.eval([1, 2, 3]);
+        if (Math.abs(f1[0] - 3) > 1e-4 || Math.abs(f1[1] - 6) > 1e-4 || Math.abs(f1[2] - 9) > 1e-4) {
+            throw new Error('fnH eval mismatch: ' + JSON.stringify(f1));
+        }
+    )JS";
+    auto res = bronze::eval::evalScript(js, bronze::eval::EvalOptions{.filename = "test_module_set_knobs.js"});
+    if (res.thrown) {
+        std::cerr << "test_module_set_knobs_and_fast_eval threw: " << ev::uncaughtReport(res.value) << "\n";
+        CHECK(false);
+    }
+    std::cout << "  mod.setKnobs & tryFastEval (runtimeKnobs, vec3, struct, KernelFn): ok\n";
+}
+
 } // namespace
 
 int main() {
@@ -826,6 +885,7 @@ int main() {
     test_realm_destroy();
     test_diag_constants_and_enums();
     test_cross_lang_features();
+    test_module_set_knobs_and_fast_eval();
     setThreadWaitPump(nullptr, 0);
     std::cout << "test_kernel_api: all passed\n";
     return 0;

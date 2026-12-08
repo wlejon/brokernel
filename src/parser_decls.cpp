@@ -375,6 +375,13 @@ FnDecl Parser::parse_fn(bool is_pub, std::vector<Attribute> attrs) {
         }
         p.name = consume(TokenKind::Ident, "parameter name").text;
         consume(TokenKind::Colon, "':' after parameter name");
+        if (match(TokenKind::Amp)) {
+            p.is_ref = true;
+            if (check(TokenKind::Ident) && peek().text == "mut") {
+                advance();
+                p.is_mut_ref = true;
+            }
+        }
         p.type = parse_type();
         if (match(TokenKind::Eq)) {
             p.default_value = parse_expr();

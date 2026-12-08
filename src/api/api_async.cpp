@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <exception>
 #include <iterator>
 #include <mutex>
@@ -62,7 +63,6 @@ thread_local Channel* t_channel = nullptr;
 // The owner's side of one worker.
 struct Waiter {
     std::shared_ptr<Channel> ch;
-    std::thread thread;
     bool threw = false;          // the JS resolver threw: `thrown`
     ev::Persistent thrown;
 
@@ -75,6 +75,11 @@ struct Waiter {
         ch->closed = true;
         signal(*ch->wake);
     }
+    void waitDone() const {
+        if (!ch) return;
+        std::unique_lock<std::mutex> lock(ch->wake->mu);
+        ch->wake->cv.wait(lock, [&] { return ch->done; });
+    }
 };
 
 // What runs now (compilesInFlight, cpuBuildsInFlight).
@@ -82,13 +87,118 @@ std::atomic<int> g_compiling{0};
 std::atomic<int> g_cpuBuilding{0};
 std::atomic<bool> g_cancelPrebuilds{false};
 
-// `work` (which must not throw) on a new worker answering to this thread.
+// Bounded worker pool for compile and CPU prebuild tasks. Spawns a temporary
+// overflow thread only if every pool thread is blocked on Channel::cv so a
+// nested resolver callback can never deadlock.
+class CompilePool {
+public:
+    void submit(std::function<void()> task) {
+        std::unique_lock<std::mutex> lock(mu_);
+        reapOverflowLocked();
+        queue_.push_back(std::move(task));
+        const size_t idle = threads_.size() > active_ ? (threads_.size() - active_) : 0;
+        if (idle == 0) {
+            if (threads_.size() < max_workers_) {
+                threads_.emplace_back([this] { workerLoop(); });
+            } else if (static_cast<size_t>(waiting_on_channel_.load(std::memory_order_acquire)) >= threads_.size()) {
+                auto done = std::make_shared<std::atomic<bool>>(false);
+                auto one = std::move(queue_.back());
+                queue_.pop_back();
+                overflow_.push_back({std::thread([one = std::move(one), done] {
+                    one();
+                    done->store(true, std::memory_order_release);
+                }), done});
+                return;
+            }
+        }
+        cv_.notify_one();
+    }
+
+    void enterChannelWait() { waiting_on_channel_.fetch_add(1, std::memory_order_acq_rel); }
+    void leaveChannelWait() { waiting_on_channel_.fetch_sub(1, std::memory_order_acq_rel); }
+
+    void drainOverflow() {
+        std::vector<Overflow> join;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            join.swap(overflow_);
+        }
+        for (auto& o : join) {
+            if (o.thread.joinable()) o.thread.join();
+        }
+    }
+
+    ~CompilePool() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : threads_) {
+            if (t.joinable()) t.join();
+        }
+        drainOverflow();
+    }
+
+private:
+    struct Overflow {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+
+    void reapOverflowLocked() {
+        for (auto it = overflow_.begin(); it != overflow_.end();) {
+            if (it->done->load(std::memory_order_acquire)) {
+                if (it->thread.joinable()) it->thread.join();
+                it = overflow_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void workerLoop() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) return;
+                task = std::move(queue_.front());
+                queue_.pop_front();
+                ++active_;
+            }
+            task();
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                --active_;
+            }
+        }
+    }
+
+    const size_t max_workers_ = std::clamp<size_t>(std::thread::hardware_concurrency(), 2u, 6u);
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    std::vector<std::thread> threads_;
+    std::vector<Overflow> overflow_;
+    size_t active_ = 0;
+    std::atomic<int> waiting_on_channel_{0};
+    bool stop_ = false;
+};
+
+CompilePool& compilePool() {
+    static CompilePool pool;
+    return pool;
+}
+
+// `work` (which must not throw) on a pool worker answering to this thread.
 void startWorker(Waiter& w, std::function<void()> work) {
     w.ch = std::make_shared<Channel>();
     w.ch->wake = ownerWake();
     w.ch->askOwner = threadHasJsResolver();
     g_compiling.fetch_add(1, std::memory_order_relaxed);
-    w.thread = std::thread([ch = w.ch, work = std::move(work)] {
+    compilePool().submit([ch = w.ch, work = std::move(work)] {
         t_channel = ch.get();
         work();
         t_channel = nullptr;
@@ -268,7 +378,9 @@ std::optional<std::string> workerResolve(std::string_view name) {
     ch->requested = true;
     ch->replied = false;
     signal(*ch->wake);
+    compilePool().enterChannelWait();
     ch->wake->cv.wait(lock, [&] { return ch->replied || ch->closed; });
+    compilePool().leaveChannelWait();
     ch->requested = false;
     if (!ch->replied) return std::nullopt;
     ch->replied = false;
@@ -281,7 +393,8 @@ namespace {
 // that gave them is done without waiting for them; a first run waits
 // (ensureCpuBuilt). Joined by shutdownKernelAsync.
 struct Prebuild {
-    std::thread thread;
+    std::shared_ptr<std::mutex> mu;
+    std::shared_ptr<std::condition_variable> cv;
     std::shared_ptr<std::atomic<bool>> done;
 };
 std::mutex g_prebuildMu;
@@ -297,7 +410,10 @@ void joinPrebuilds(bool finishedOnly) {
         std::move(keep, g_prebuilds.end(), std::back_inserter(join));
         g_prebuilds.erase(keep, g_prebuilds.end());
     }
-    for (auto& p : join) p.thread.join();
+    for (auto& p : join) {
+        std::unique_lock<std::mutex> lk(*p.mu);
+        p.cv->wait(lk, [&] { return p.done->load(std::memory_order_acquire); });
+    }
 }
 
 using CpuBuilds = std::vector<std::shared_ptr<CompiledKernel::CpuBuild>>;
@@ -407,16 +523,17 @@ Value cpuBuildsPromise(CpuBuilds builds) {
 void startCpuBuilds(CpuBuilds builds) {
     joinPrebuilds(/*finishedOnly=*/true);
     if (builds.empty() || g_cancelPrebuilds.load(std::memory_order_acquire)) return;
-    const size_t nThreads = std::min<size_t>(builds.size(), 4);
+    const size_t nTasks = std::min<size_t>(builds.size(), 4);
     auto sharedBuilds = std::make_shared<CpuBuilds>(std::move(builds));
     auto nextIdx = std::make_shared<std::atomic<size_t>>(0);
     std::vector<Prebuild> spawned;
-    spawned.reserve(nThreads);
-    for (size_t i = 0; i < nThreads; ++i) {
+    spawned.reserve(nTasks);
+    for (size_t i = 0; i < nTasks; ++i) {
+        auto mu = std::make_shared<std::mutex>();
+        auto cv = std::make_shared<std::condition_variable>();
         auto done = std::make_shared<std::atomic<bool>>(false);
         g_cpuBuilding.fetch_add(1, std::memory_order_relaxed);
-        std::thread t([sharedBuilds, nextIdx, done] {
-            // Module requests from the tables alone: no owner answers this thread.
+        compilePool().submit([sharedBuilds, nextIdx, mu, cv, done] {
             Channel ch;
             t_channel = &ch;
             for (;;) {
@@ -429,9 +546,13 @@ void startCpuBuilds(CpuBuilds builds) {
             }
             t_channel = nullptr;
             g_cpuBuilding.fetch_sub(1, std::memory_order_relaxed);
-            done->store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(*mu);
+                done->store(true, std::memory_order_release);
+            }
+            cv->notify_all();
         });
-        spawned.push_back({std::move(t), std::move(done)});
+        spawned.push_back({std::move(mu), std::move(cv), std::move(done)});
     }
     std::lock_guard<std::mutex> lock(g_prebuildMu);
     for (auto& p : spawned) g_prebuilds.push_back(std::move(p));
@@ -470,7 +591,7 @@ void runCompileWork(const std::function<void()>& work) {
         if (w.done()) break;
         waitStep(seen);
     }
-    w.thread.join();
+    w.waitDone();
     if (w.threw) ev::throwValue(w.thrown.get());
     if (failure) {
         std::string what = "compile failed";
@@ -531,7 +652,7 @@ void settleAsyncCompiles(bool waitAll) {
             }
         }
         for (auto& j : finished) {
-            j->w.thread.join();
+            j->w.waitDone();
             if (!j->dropped) settleJob(*j);
         }
         if (!waitAll || t_jobs.empty()) break;
@@ -544,11 +665,10 @@ void shutdownKernelAsync() {
     std::vector<std::unique_ptr<AsyncJob>> jobs = std::move(t_jobs);
     t_jobs.clear();
     for (auto& j : jobs) dropJob(*j);
-    for (auto& j : jobs) {
-        if (j->w.thread.joinable()) j->w.thread.join();
-    }
+    for (auto& j : jobs) j->w.waitDone();
     t_cpuWaits.clear();
     joinPrebuilds(/*finishedOnly=*/false);
+    compilePool().drainOverflow();
     g_cancelPrebuilds.store(false, std::memory_order_release);
 }
 

@@ -29,9 +29,21 @@ extern ev::HostClass g_fnClass;
 // A compiled module as its handles share it: bro.kernel.reload() replaces
 // `result` and counts `generation` up, and every Kernel and KernelFn taken
 // from it follows at its next use.
+struct FastEvalPlan;
+void releaseLater(std::shared_ptr<const void> p);
+
 struct ModuleCell {
     std::shared_ptr<const CompileResult> result;
     uint64_t generation = 0;
+    uint64_t cache_generation = 0;
+    std::unordered_map<std::string, std::shared_ptr<GpuProgram>> programs;
+    std::unordered_map<std::string, std::shared_ptr<FastEvalPlan>> fast_plans;
+
+    ~ModuleCell() {
+        if (result && result.use_count() == 1) {
+            releaseLater(std::move(result));
+        }
+    }
 };
 
 struct ModuleHandle {
@@ -43,8 +55,6 @@ std::shared_ptr<ModuleCell> makeModuleCell(std::shared_ptr<const CompileResult> 
 // This thread's modules still held by a handle.
 std::vector<std::shared_ptr<ModuleCell>> liveModuleCells();
 
-struct FastEvalPlan;
-
 struct KernelHandle {
     std::shared_ptr<const CompileResult> module_result;
     std::shared_ptr<const CompiledKernel> kernel;
@@ -55,15 +65,15 @@ struct KernelHandle {
     std::shared_ptr<FastEvalPlan> fast_eval;
     std::shared_ptr<GpuBuffer> telemetry_buffer;
     std::shared_ptr<ev::Persistent> telemetry_typed_array;
+
+    ~KernelHandle() {
+        if (kernel && kernel.use_count() == 1) releaseLater(std::move(kernel));
+        if (module_result && module_result.use_count() == 1) releaseLater(std::move(module_result));
+    }
 };
 
 // The Kernel behind `self`, moved onto its module's current compile first.
 KernelHandle* kernelHandle(Value self);
-
-// Drops `p` on a thread of its own: a compile replaced by a reload, whose
-// teardown (millions of small blocks, made on the thread that compiled it)
-// takes seconds that a frame must not wait for.
-void releaseLater(std::shared_ptr<const void> p);
 
 struct BufferHandle {
     std::shared_ptr<GpuBuffer> buffer;
@@ -353,12 +363,14 @@ const std::atomic<uint64_t>& reloadEpochCounter();
 uint64_t currentReloadEpoch();
 void bumpReloadEpoch();
 bool tryFastEval(KernelHandle& h, std::span<const Value> args, Value& out);
+bool tryFastEvalKernel(const CompiledKernel& k, std::shared_ptr<FastEvalPlan>& planSlot,
+                       std::span<const Value> args, Value& out);
 std::shared_ptr<FastEvalPlan> buildFastEvalPlan(const CompiledKernel& k);
 bool fastPlanIsEligible(const FastEvalPlan& plan);
 size_t fastPlanParamCount(const FastEvalPlan& plan);
 bool packFastArgIntoSlots(const FastEvalPlan& plan, size_t argIdx, Value v, uint64_t* slots,
                           std::shared_ptr<GpuBuffer>* outWritableBuf, bool* outIsPinnedBuffer = nullptr);
-Value evalFastPlanSlots(const FastEvalPlan& plan, const CompiledKernel& k, const uint64_t* slots);
+Value evalFastPlanSlots(const FastEvalPlan& plan, const CompiledKernel& k, uint64_t* slots);
 bool isFastScalarParam(const FastEvalPlan& plan, size_t argIdx);
 Value js_kernelExportNative(Value self, std::span<const Value> args);
 bool exportKernelAsBronzeNative(const CompiledKernel& k, std::string_view jsPath, std::string* err);
@@ -388,6 +400,7 @@ Value makeFnValueFromResult(std::shared_ptr<ModuleCell> cell,
                             std::shared_ptr<const CompileResult> res,
                             const std::string& fn_name);
 Value js_kernelSetKnobs(Value self, std::span<const Value> args);
+Value js_moduleSetKnobs(Value self, std::span<const Value> args);
 Value js_moduleKnobGrad(Value self, std::span<const Value> args);
 Value js_moduleKnobGradGrid(Value self, std::span<const Value> args);
 void syncKernelTelemetry(KernelHandle& h, bool gpu);

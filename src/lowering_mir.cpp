@@ -9,7 +9,33 @@ static brass::BasicBlock* new_block(brass::Builder& b, std::string_view name) {
     if (prev) b.position_at_end(prev);
     return bb;
 }
+static bool stmt_is_heavy_for_vbranch(const Stmt* s) {
+    if (!s) return false;
+    switch (s->kind) {
+        case Stmt::Kind::ForRange:
+        case Stmt::Kind::ForC:
+        case Stmt::Kind::While:
+            return true;
+        case Stmt::Kind::If:
+            for (const auto& c : s->body) if (stmt_is_heavy_for_vbranch(c.get())) return true;
+            for (const auto& c : s->else_body) if (stmt_is_heavy_for_vbranch(c.get())) return true;
+            return false;
+        case Stmt::Kind::Block:
+            for (const auto& c : s->body) if (stmt_is_heavy_for_vbranch(c.get())) return true;
+            return false;
+        default:
+            return false;
+    }
+}
+static bool stmts_are_heavy_for_vbranch(const std::vector<StmtPtr>& stmts) {
+    if (stmts.size() >= 12) return true;
+    for (const auto& s : stmts) if (stmt_is_heavy_for_vbranch(s.get())) return true;
+    return false;
+}
 void MirBodyLowerer::lower_stmt_list(const std::vector<StmtPtr>& stmts) {
+    lower_stmt_span(std::span<const StmtPtr>(stmts));
+}
+void MirBodyLowerer::lower_stmt_span(std::span<const StmtPtr> stmts) {
     for (size_t i = 0; i < stmts.size(); ++i) {
         const Stmt* s = stmts[i].get();
         if (!s) continue;
@@ -18,7 +44,7 @@ void MirBodyLowerer::lower_stmt_list(const std::vector<StmtPtr>& stmts) {
             break;
         }
         // If `s` could have executed an early return inside a branch and there are more statements in this block,
-        // guard the rest of the statements with `if (!__has_returned) { ... }` so control flow stays 100% structured.
+        // guard the rest of the statements with `if (!__has_returned) { ... }` without cloning AST subtrees.
         if (i + 1 < stmts.size() && stmt_has_return(s) && has_returned_var_id >= 0) {
             brass::Value* has_ret = var_values[has_returned_var_id][0];
             brass::Value* not_ret = b.build_eq(has_ret, b.build_iconst_i32(0));
@@ -27,17 +53,14 @@ void MirBodyLowerer::lower_stmt_list(const std::vector<StmtPtr>& stmts) {
                 not_ret = b.build_and(not_ret, b.build_eq(var_values[lctx.broke_var_id][0], b.build_iconst_i32(0)));
                 not_ret = b.build_and(not_ret, b.build_eq(var_values[lctx.cont_var_id][0], b.build_iconst_i32(0)));
             }
-            std::vector<StmtPtr> remaining;
-            for (size_t j = i + 1; j < stmts.size(); ++j) {
-                remaining.push_back(clone_stmt(stmts[j].get()));
-            }
-            lower_branch(not_ret, [&] { lower_stmt_list(remaining); }, nullptr);
+            const auto rest = stmts.subspan(i + 1);
+            lower_branch(not_ret, [&] { lower_stmt_span(rest); }, nullptr, /*guard_heavy_arms=*/rest.size() >= 6);
             break;
         }
     }
 }
 void MirBodyLowerer::lower_branch(brass::Value* cond, const std::function<void()>& then_arm,
-                                  const std::function<void()>& else_arm) {
+                                  const std::function<void()>& else_arm, bool guard_heavy_arms) {
     if (const brass::Instruction* def = cond->is_instruction() ? cond->defining_instruction() : nullptr;
         def && def->opcode() == brass::Opcode::iconst_i32) {
         if (def->imm_i32() != 0) {
@@ -51,7 +74,76 @@ void MirBodyLowerer::lower_branch(brass::Value* cond, const std::function<void()
     auto live_ids = sorted_live_var_ids();
     if (Ops::is_varying(cond)) {
         brass::Value* outer = b.mask;
-        b.mask = outer ? b.build_and(outer, cond) : cond;
+        auto run_guarded_arm = [&](brass::Value* arm_mask, const std::function<void()>& arm) {
+            if (!guard_heavy_arms) {
+                b.mask = arm_mask;
+                arm();
+                return;
+            }
+            brass::BasicBlock* run_bb = new_block(b, "varm_run");
+            brass::BasicBlock* done_bb = new_block(b, "varm_done");
+            brass::BasicBlock* skip_from = b.current_block();
+            auto before_arm = var_values;
+            b.build_br_if(b.any(arm_mask), run_bb, done_bb);
+            b.position_at_end(run_bb);
+            b.mask = arm_mask;
+            arm();
+            brass::BasicBlock* run_end = b.current_block();
+            auto after_arm = var_values;
+            struct Join { int id; size_t k; brass::Value* phi; };
+            std::vector<Join> joins;
+            var_values = before_arm;
+            for (int id : live_ids) {
+                auto& vb = before_arm[id];
+                auto& va = after_arm[id];
+                for (size_t k = 0; k < vb.size() && k < va.size(); ++k) {
+                    if (va[k] != vb[k]) {
+                        brass::Value* phi = b.add_block_param(done_bb, Ops::merge_type(va[k], vb[k]));
+                        joins.push_back({id, k, phi});
+                        var_values[id][k] = phi;
+                    }
+                }
+            }
+            if (!joins.empty()) {
+                // Rewrite skip edge of br_if in skip_from to pass pre-arm values.
+                brass::Instruction* br = skip_from->terminator();
+                if (br && br->opcode() == brass::Opcode::br_if) {
+                    std::vector<brass::Value*> skip_args;
+                    b.position_at_end(skip_from);
+                    // Insert any widening before the terminator.
+                    for (const Join& j : joins) {
+                        brass::Value* sv = before_arm[j.id][j.k];
+                        if (sv->type() != j.phi->type()) {
+                            b.builder().position_before(br);
+                            sv = b.coerce(sv, j.phi->type());
+                        }
+                        skip_args.push_back(sv);
+                    }
+                    br->false_target().args = std::move(skip_args);
+                }
+            }
+            b.position_at_end(run_end);
+            std::vector<brass::Value*> run_args;
+            run_args.reserve(joins.size());
+            for (const Join& j : joins) {
+                brass::Value* merged = b.build_select(arm_mask, after_arm[j.id][j.k], before_arm[j.id][j.k]);
+                run_args.push_back(b.coerce(merged, j.phi->type()));
+            }
+            b.build_br(done_bb, run_args);
+            b.position_at_end(done_bb);
+        };
+        brass::Value* then_mask = outer ? b.build_and(outer, cond) : cond;
+        if (guard_heavy_arms) {
+            run_guarded_arm(then_mask, then_arm);
+            if (else_arm) {
+                brass::Value* inv = b.build_not(cond);
+                brass::Value* else_mask = outer ? b.build_and(outer, inv) : inv;
+                run_guarded_arm(else_mask, else_arm);
+            }
+            b.mask = outer;
+            return;
+        }
+        b.mask = then_mask;
         then_arm();
         auto vars_then = var_values;
         var_values = vars_before;
@@ -112,6 +204,24 @@ void MirBodyLowerer::lower_branch(brass::Value* cond, const std::function<void()
     b.build_br(merge_bb, args);
     b.position_at_end(merge_bb);
 }
+static void collect_mut_borrows(const Expr* e, std::set<std::string>& out) {
+    if (!e) return;
+    if (e->kind == Expr::Kind::Borrow && e->is_mut && e->lhs) {
+        const Expr* t = e->lhs.get();
+        while (t && (t->kind == Expr::Kind::Field || t->kind == Expr::Kind::Index) &&
+               !(t->kind == Expr::Kind::Index && t->lhs->resolved_type.is_store()) &&
+               !t->lhs->resolved_type.is_block()) {
+            t = t->lhs.get();
+        }
+        if (t && t->kind == Expr::Kind::Ident) out.insert(t->name);
+    }
+    collect_mut_borrows(e->lhs.get(), out);
+    collect_mut_borrows(e->rhs.get(), out);
+    collect_mut_borrows(e->cond.get(), out);
+    for (const auto& a : e->args) collect_mut_borrows(a.get(), out);
+    for (const auto& f : e->fields) collect_mut_borrows(f.value.get(), out);
+}
+
 // The names of the variables `s` assigns (a store's or a buffer's elements
 // are not variables).
 void collect_assigned_names(const Stmt* s, std::set<std::string>& out) {
@@ -125,6 +235,13 @@ void collect_assigned_names(const Stmt* s, std::set<std::string>& out) {
         }
         if (t && t->kind == Expr::Kind::Ident) out.insert(t->name);
     }
+    collect_mut_borrows(s->init_expr.get(), out);
+    collect_mut_borrows(s->assign_target.get(), out);
+    collect_mut_borrows(s->assign_value.get(), out);
+    collect_mut_borrows(s->cond.get(), out);
+    collect_mut_borrows(s->range_start.get(), out);
+    collect_mut_borrows(s->range_end.get(), out);
+    collect_mut_borrows(s->expr.get(), out);
     for (const auto& c : s->body) collect_assigned_names(c.get(), out);
     for (const auto& c : s->else_body) collect_assigned_names(c.get(), out);
     collect_assigned_names(s->for_init.get(), out);
@@ -299,7 +416,8 @@ void MirBodyLowerer::lower_stmt(const Stmt* s) {
             if (!s->else_body.empty()) {
                 else_arm = [&] { push_scope(); lower_stmt_list(s->else_body); pop_scope(); };
             }
-            lower_branch(cond, [&] { push_scope(); lower_stmt_list(s->body); pop_scope(); }, else_arm);
+            const bool heavy = stmts_are_heavy_for_vbranch(s->body) || stmts_are_heavy_for_vbranch(s->else_body);
+            lower_branch(cond, [&] { push_scope(); lower_stmt_list(s->body); pop_scope(); }, else_arm, heavy);
             break;
         }
         case Stmt::Kind::ForRange: {
@@ -360,276 +478,6 @@ void MirBodyLowerer::lower_stmt(const Stmt* s) {
     }
 }
 
-namespace {
-
-// What every cell of the CPU grid function shares: the extents, the return
-// store and the kernel's parameters, unpacked once in the entry block.
-struct GridFrame {
-    brass::Value* gw = nullptr;
-    brass::Value* gh = nullptr;
-    brass::Value* gd = nullptr;
-    brass::Value* lsz_x = nullptr;
-    brass::Value* lsz_y = nullptr;
-    brass::Value* lsz_z = nullptr;
-    brass::Value* nwg_x = nullptr;
-    brass::Value* nwg_y = nullptr;
-    brass::Value* nwg_z = nullptr;
-    brass::Value* has_out_i32 = nullptr;   // the shape's fourth word: nonzero when out_ret is a store
-    brass::Value* out_ret = nullptr;
-    brass::Value* scratch = nullptr;       // a vector build's masked-off stores
-    brass::Value* knobs_ptr = nullptr;     // packed runtime @knob bytes (if any)
-    brass::Value* telemetry_ptr = nullptr; // runtime telemetry float buffer (if any)
-    brass::Value* telemetry_cap = nullptr; // capacity in floats (i64)
-    brass::Value* check_ptr = nullptr;
-    brass::Value* check_active = nullptr;
-    brass::Value* probe_if_ptr = nullptr;
-    brass::Value* probe_if_active = nullptr;
-    std::vector<ValueList> params;
-    std::unordered_map<size_t, std::pair<brass::Value*, brass::Value*>> block_ptrs;
-};
-
-// One cell of the grid (lanes 0), or `lanes` cells from x on (x a uniform
-// i32, the cells x .. x + lanes - 1 of row gy, slice gz).
-void lower_grid_cells(brass::codegen::KernelBuilder& kb, const CheckedModule& mod, const CheckedFunction& fn,
-                      DiagnosticBag& diags, const GridFrame& f, uint32_t lanes, VectorPlan* plan, brass::Value* x,
-                      brass::Value* gy, brass::Value* gz, bool x_interior = false) {
-    brass::Builder& b = kb.builder();
-    MirBodyLowerer lowerer(mod, fn, diags, kb, /*is_gpu=*/false);
-    lowerer.check_labels = fn.check_labels;
-    lowerer.b.lanes = lanes;
-    lowerer.b.scratch = f.scratch;
-    lowerer.vplan = plan;
-    lowerer.x_interior = x_interior;
-    lowerer.collect_dyn_indexed_vars(fn.body);
-    lowerer.push_scope();
-    lowerer.gw = f.gw;
-    lowerer.gh = f.gh;
-    lowerer.gd = f.gd;
-    lowerer.gx = lanes ? lowerer.b.build_add(x, lowerer.b.iota_i32()) : x;
-    lowerer.gy = gy;
-    lowerer.gz = gz;
-    lowerer.lsz_x = f.lsz_x;
-    lowerer.lsz_y = f.lsz_y;
-    lowerer.lsz_z = f.lsz_z;
-    lowerer.nwg_x = f.nwg_x;
-    lowerer.nwg_y = f.nwg_y;
-    lowerer.nwg_z = f.nwg_z;
-    lowerer.cpu_knobs_ptr = f.knobs_ptr;
-    lowerer.cpu_telemetry_ptr = f.telemetry_ptr;
-    lowerer.cpu_telemetry_cap = f.telemetry_cap;
-    lowerer.copy_diagnostic_cpu_ptrs(f.check_ptr, f.check_active, f.probe_if_ptr, f.probe_if_active);
-    lowerer.wgid_x = lowerer.b.build_udiv(lowerer.gx, f.lsz_x);
-    lowerer.wgid_y = b.build_udiv(gy, f.lsz_y);
-    lowerer.wgid_z = b.build_udiv(gz, f.lsz_z);
-    lowerer.lid_x = lowerer.b.build_sub(lowerer.gx, lowerer.b.build_mul(lowerer.wgid_x, f.lsz_x));
-    lowerer.lid_y = b.build_sub(gy, b.build_mul(lowerer.wgid_y, f.lsz_y));
-    lowerer.lid_z = b.build_sub(gz, b.build_mul(lowerer.wgid_z, f.lsz_z));
-    lowerer.cpu_block_ptrs = f.block_ptrs;
-    lowerer.active_return_type = fn.return_type;
-    lowerer.has_returned_var_id = lowerer.alloc_var("__has_returned", {b.build_iconst_i32(0)});
-    if (!fn.return_type.is_void()) {
-        lowerer.ret_val_var_id = lowerer.alloc_var("__ret_val", lowerer.make_zero_leaves(fn.return_type));
-    }
-    for (size_t i = 0; i < fn.params.size(); ++i) {
-        ValueList pvals = f.params[i];
-        if (lanes) {
-            auto kinds = mod.types.flatten_scalars(fn.params[i].type);
-            for (size_t k = 0; k < pvals.size() && k < kinds.size(); ++k) {
-                if (kinds[k] == ScalarKind::Bool) {
-                    pvals[k] = lowerer.b.build_ne(pvals[k], b.build_iconst_i32(0));
-                }
-            }
-        }
-        if ((fn.params[i].type.is_array() || fn.params[i].type.is_struct()) &&
-            lowerer.dyn_indexed_vars.count(fn.params[i].name)) {
-            lowerer.alloc_local_place_var(fn.params[i].name, fn.params[i].type, pvals);
-        } else {
-            lowerer.alloc_var(fn.params[i].name, pvals);
-        }
-        const ParamRole role = fn.params[i].role;
-        if (role == ParamRole::Store || role == ParamRole::Stencil) {
-            lowerer.bind_store_param(i, f.params[i]);
-        } else if (role == ParamRole::Uniform || role == ParamRole::Buffer) {
-            lowerer.block_param[pvals[0]] = i;
-        }
-    }
-    lowerer.lower_stmt_list(fn.body);
-    if (lowerer.ret_val_var_id < 0) return;
-    const ValueList& ret = lowerer.var_values[lowerer.ret_val_var_id];
-    const uint32_t dim = std::max(1u, fn.grid_dim);
-    // Without a return store the cells write the caller's scratch: element 0,
-    // or elements 0 .. lanes - 1 in a vector build (an index of x's stride,
-    // so a row's cells stay one contiguous store).
-    Ops& ops = lowerer.b;
-    brass::Value* has_out = b.build_ne(f.has_out_i32, b.build_iconst_i32(0));
-    brass::Value* lin = lowerer.compute_linear_index(dim, lowerer.gx, gy, gz);
-    brass::Value* zero = b.build_iconst_i32(0);
-    brass::Value* first = lanes ? lowerer.compute_linear_index(dim, ops.iota_i32(), zero, zero)
-                                : b.build_iconst_i64(0);
-    lowerer.trap_non_finite_return(fn.return_type, ret);
-    lowerer.store_element_to_buffer(fn.return_type, {f.out_ret}, ops.build_select(has_out, lin, first), ret);
-}
-
-// The CPU grid function:
-//   void __cpu_grid(const uint64_t* args_pack, const int32_t* shape7, void* out_ret)
-// Nested loops over (gz, gy, gx) with 64-bit linear indexing, so a grid past
-// 2^31 cells never overflows and the inner loop has no divisions. With
-// `lanes`, each row runs `lanes` cells at a time up to the last whole group,
-// the rest one by one.
-brass::Function* build_cpu_grid(brass::Module& m, const CheckedModule& mod, const CheckedFunction& fn,
-                                const std::vector<KernelParamInfo>& block_bindings,
-                                DiagnosticBag& diags, uint32_t lanes, VectorPlan* plan) {
-    brass::Function* grid_fn = m.create_function(fn.name + "_cpu_grid", brass::Type::void_type(),
-                                                 {brass::Type::ptr(), brass::Type::ptr(), brass::Type::ptr()});
-    brass::codegen::KernelBuilder kb(m, grid_fn);
-    brass::Builder& b = kb.builder();
-    brass::BasicBlock* entry = b.append_block("entry");
-    b.position_at_end(entry);
-    brass::Value* args_pack = b.add_param(brass::Type::ptr());
-    brass::Value* shape_ptr = b.add_param(brass::Type::ptr());
-    GridFrame f;
-    f.out_ret = b.add_param(brass::Type::ptr());
-    f.gw = b.build_load(brass::Type::i32(), shape_ptr, 0);
-    f.gh = b.build_load(brass::Type::i32(), shape_ptr, 4);
-    f.gd = b.build_load(brass::Type::i32(), shape_ptr, 8);
-    f.has_out_i32 = b.build_load(brass::Type::i32(), shape_ptr, 12);
-    f.lsz_x = b.build_load(brass::Type::i32(), shape_ptr, 16);
-    f.lsz_y = b.build_load(brass::Type::i32(), shape_ptr, 20);
-    f.lsz_z = b.build_load(brass::Type::i32(), shape_ptr, 24);
-    auto ceil_div = [&](brass::Value* ext, brass::Value* lsz) {
-        return b.build_udiv(b.build_sub(b.build_add(ext, lsz), b.build_iconst_i32(1)), lsz);
-    };
-    f.nwg_x = ceil_div(f.gw, f.lsz_x);
-    f.nwg_y = ceil_div(f.gh, f.lsz_y);
-    f.nwg_z = ceil_div(f.gd, f.lsz_z);
-    if (lanes) f.scratch = b.build_alloca(256, 32);
-    f.params.reserve(fn.params.size());
-    int32_t slot = 0;
-    for (const auto& cp : fn.params) {
-        if (is_bound_param(cp.role)) {
-            brass::Value* placeholder =
-                b.build_iconst_i32(static_cast<int32_t>((cp.descriptor_set << 16) | cp.descriptor_binding));
-            f.params.push_back({placeholder});
-        } else if (cp.role == ParamRole::Store || cp.role == ParamRole::Stencil) {
-            f.params.push_back({b.build_load(brass::Type::ptr(), args_pack, slot * 8),
-                                b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8)});
-            slot += 2;
-        } else {
-            auto kinds = mod.types.flatten_scalars(cp.type);
-            ValueList leaves;
-            leaves.reserve(kinds.size());
-            for (ScalarKind sk : kinds) {
-                leaves.push_back(b.build_load(to_mir_scalar_type(sk), args_pack, slot * 8));
-                slot += 1;
-            }
-            f.params.push_back(std::move(leaves));
-        }
-    }
-    for (const auto& bb : block_bindings) {
-        brass::Value* ptr_v = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        brass::Value* bytes_v = b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8);
-        f.block_ptrs[bb.mir_param_index] = {ptr_v, bytes_v};
-        slot += 2;
-    }
-    if (!mod.runtime_knobs.empty()) {
-        f.knobs_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        slot += 1;
-    }
-    if (mod.telemetry_slots > 0 && fn.uses_telemetry) {
-        f.telemetry_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        f.telemetry_cap = b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8);
-        slot += 2;
-    }
-    if (mod.enable_probes && fn.has_conditional_probes()) {
-        f.probe_if_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        f.probe_if_active = b.build_ne(b.build_load(brass::Type::i64(), args_pack, slot * 8), b.build_iconst_i64(0));
-        slot += 1;
-    }
-    if (mod.enable_checks || mod.trap_non_finite) {
-        f.check_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        f.check_active = b.build_ne(b.build_load(brass::Type::i64(), args_pack, slot * 8), b.build_iconst_i64(0));
-        slot += 1;
-    }
-    brass::BasicBlock* z_head = new_block(b, "grid_z_head");
-    brass::BasicBlock* z_body = new_block(b, "grid_z_body");
-    brass::BasicBlock* y_head = new_block(b, "grid_y_head");
-    brass::BasicBlock* y_body = new_block(b, "grid_y_body");
-    brass::BasicBlock* y_latch = new_block(b, "grid_y_latch");
-    brass::BasicBlock* z_latch = new_block(b, "grid_z_latch");
-    brass::BasicBlock* loop_exit = new_block(b, "grid_exit");
-
-    b.build_br(z_head, {b.build_iconst_i32(0)});
-    brass::Value* gz = b.add_block_param(z_head, brass::Type::i32());
-    b.position_at_end(z_head);
-    b.build_br_if(b.build_slt(gz, f.gd), z_body, loop_exit);
-
-    b.position_at_end(z_body);
-    b.build_br(y_head, {b.build_iconst_i32(0)});
-    brass::Value* gy = b.add_block_param(y_head, brass::Type::i32());
-    b.position_at_end(y_head);
-    b.build_br_if(b.build_slt(gy, f.gh), y_body, z_latch);
-
-    b.position_at_end(y_body);
-    brass::Value* x_start = b.build_iconst_i32(0);
-    if (lanes) {
-        // x in [0, gw rounded down to a multiple of lanes), lanes at a time.
-        brass::Value* vec_end = b.build_and(f.gw, b.build_iconst_i32(-static_cast<int32_t>(lanes)));
-        brass::BasicBlock* v_head = new_block(b, "grid_xv_head");
-        brass::BasicBlock* v_body = new_block(b, "grid_xv_body");
-        brass::BasicBlock* v_exit = new_block(b, "grid_xv_exit");
-        b.build_br(v_head, {b.build_iconst_i32(0)});
-        brass::Value* xv = b.add_block_param(v_head, brass::Type::i32());
-        b.position_at_end(v_head);
-        b.build_br_if(b.build_slt(xv, vec_end), v_body, v_exit);
-        b.position_at_end(v_body);
-        brass::Value* x_next = b.build_add(xv, b.build_iconst_i32(static_cast<int32_t>(lanes)));
-        // (With no x halo every group is inside: x + 0 is in the row.)
-        const int32_t halo = fn.stencil_halo[0];
-        if (halo == 0) {
-            lower_grid_cells(kb, mod, fn, diags, f, lanes, plan, xv, gy, gz, /*x_interior=*/true);
-            b.build_br(v_head, {x_next});
-        } else {
-            // A group whose stencil reads all land inside the row runs a
-            // body without their x clamps: xv - halo >= 0 and
-            // xv + lanes - 1 + halo <= gw - 1. The rest (a halo's width at
-            // either end of a row) clamp.
-            brass::BasicBlock* v_inner = new_block(b, "grid_xv_inner");
-            brass::BasicBlock* v_edge = new_block(b, "grid_xv_edge");
-            brass::Value* hv = b.build_iconst_i32(halo);
-            brass::Value* inner = b.build_and(b.build_sge(xv, hv), b.build_sle(b.build_add(x_next, hv), f.gw));
-            b.build_br_if(inner, v_inner, v_edge);
-            b.position_at_end(v_inner);
-            lower_grid_cells(kb, mod, fn, diags, f, lanes, plan, xv, gy, gz, /*x_interior=*/true);
-            b.build_br(v_head, {x_next});
-            b.position_at_end(v_edge);
-            lower_grid_cells(kb, mod, fn, diags, f, lanes, plan, xv, gy, gz);
-            b.build_br(v_head, {x_next});
-        }
-        b.position_at_end(v_exit);
-        x_start = vec_end;
-    }
-    brass::BasicBlock* x_head = new_block(b, "grid_x_head");
-    brass::BasicBlock* x_body = new_block(b, "grid_x_body");
-    b.build_br(x_head, {x_start});
-    brass::Value* gx = b.add_block_param(x_head, brass::Type::i32());
-    b.position_at_end(x_head);
-    b.build_br_if(b.build_slt(gx, f.gw), x_body, y_latch);
-    b.position_at_end(x_body);
-    lower_grid_cells(kb, mod, fn, diags, f, 0, nullptr, gx, gy, gz);
-    b.build_br(x_head, {b.build_add(gx, b.build_iconst_i32(1))});
-
-    b.position_at_end(y_latch);
-    b.build_br(y_head, {b.build_add(gy, b.build_iconst_i32(1))});
-
-    b.position_at_end(z_latch);
-    b.build_br(z_head, {b.build_add(gz, b.build_iconst_i32(1))});
-
-    b.position_at_end(loop_exit);
-    b.build_ret_void();
-    return grid_fn;
-}
-
-} // namespace
 } // namespace detail
 using namespace detail;
 LoweredKernelMir lower_kernel_to_mir(
@@ -853,156 +701,5 @@ LoweredKernelMir lower_kernel_to_mir(
         out.check_labels = std::move(lowerer.check_labels);
     }
     return out;
-}
-
-bool has_cpu_lowering(const CheckedFunction& fn) {
-    return fn.stage == Stage::Compute && !fn.uses_textures;
-}
-
-void lower_kernel_cpu_to_mir(
-    const CheckedModule& mod,
-    const CheckedFunction& fn,
-    LoweredKernelMir& out,
-    DiagnosticBag& diags) {
-    // 2. Build CPU Point & Grid MIR Functions (`cpu_point_function`, `cpu_grid_function`)
-    if (!has_cpu_lowering(fn)) return;
-    out.cpu_module = std::make_unique<brass::Module>(fn.name + "_cpu");
-    out.cpu_point_function = out.cpu_module->create_function(
-        fn.name + "_cpu_point", brass::Type::void_type(),
-        {brass::Type::ptr(), brass::Type::ptr(), brass::Type::ptr()});
-    {
-        brass::codegen::KernelBuilder kb(*out.cpu_module, out.cpu_point_function);
-        brass::Builder& b = kb.builder();
-        brass::BasicBlock* entry = b.append_block("entry");
-        b.position_at_end(entry);
-        brass::Value* args_pack = b.add_param(brass::Type::ptr());
-        brass::Value* coords_shape = b.add_param(brass::Type::ptr());
-        brass::Value* out_ret = b.add_param(brass::Type::ptr());
-        MirBodyLowerer lowerer(mod, fn, diags, kb, /*is_gpu=*/false);
-        lowerer.check_labels = out.check_labels.empty() ? fn.check_labels : out.check_labels;
-        lowerer.collect_dyn_indexed_vars(fn.body);
-        lowerer.push_scope();
-        lowerer.active_return_type = fn.return_type;
-        lowerer.has_returned_var_id = lowerer.alloc_var("__has_returned", {b.build_iconst_i32(0)});
-        if (!fn.return_type.is_void()) {
-            lowerer.ret_val_var_id = lowerer.alloc_var("__ret_val", lowerer.make_zero_leaves(fn.return_type));
-        }
-        lowerer.gx = b.build_load(brass::Type::i32(), coords_shape, 0);
-        lowerer.gy = b.build_load(brass::Type::i32(), coords_shape, 4);
-        lowerer.gz = b.build_load(brass::Type::i32(), coords_shape, 8);
-        lowerer.gw = b.build_load(brass::Type::i32(), coords_shape, 12);
-        lowerer.gh = b.build_load(brass::Type::i32(), coords_shape, 16);
-        lowerer.gd = b.build_load(brass::Type::i32(), coords_shape, 20);
-        lowerer.lid_x = b.build_load(brass::Type::i32(), coords_shape, 24);
-        lowerer.lid_y = b.build_load(brass::Type::i32(), coords_shape, 28);
-        lowerer.lid_z = b.build_load(brass::Type::i32(), coords_shape, 32);
-        lowerer.wgid_x = b.build_load(brass::Type::i32(), coords_shape, 36);
-        lowerer.wgid_y = b.build_load(brass::Type::i32(), coords_shape, 40);
-        lowerer.wgid_z = b.build_load(brass::Type::i32(), coords_shape, 44);
-        lowerer.lsz_x = b.build_load(brass::Type::i32(), coords_shape, 48);
-        lowerer.lsz_y = b.build_load(brass::Type::i32(), coords_shape, 52);
-        lowerer.lsz_z = b.build_load(brass::Type::i32(), coords_shape, 56);
-        lowerer.nwg_x = b.build_load(brass::Type::i32(), coords_shape, 60);
-        lowerer.nwg_y = b.build_load(brass::Type::i32(), coords_shape, 64);
-        lowerer.nwg_z = b.build_load(brass::Type::i32(), coords_shape, 68);
-        lowerer.cpu_shared_base = b.build_load(brass::Type::ptr(), coords_shape, 72);
-        lowerer.cpu_barrier_fn = b.build_load(brass::Type::ptr(), coords_shape, 80);
-        lowerer.cpu_barrier_ctx = b.build_load(brass::Type::ptr(), coords_shape, 88);
-        if (mod.enable_probes && fn.has_unconditional_probes()) {
-            lowerer.cpu_probe_ptr = b.build_load(brass::Type::ptr(), coords_shape, 96);
-            lowerer.cpu_probe_active =
-                b.build_ne(b.build_load(brass::Type::i64(), coords_shape, 96), b.build_iconst_i64(0));
-        }
-        lowerer.init_shared_memory();
-        int32_t slot = 0;
-        for (size_t i = 0; i < fn.params.size(); ++i) {
-            const auto& cp = fn.params[i];
-            if (is_bound_param(cp.role)) {
-                brass::Value* placeholder =
-                    b.build_iconst_i32(static_cast<int32_t>((cp.descriptor_set << 16) | cp.descriptor_binding));
-                if (cp.role == ParamRole::Uniform || cp.role == ParamRole::Buffer) {
-                    lowerer.block_param[placeholder] = i;
-                }
-                lowerer.alloc_var(cp.name, {placeholder});
-            } else if (cp.role == ParamRole::Store || cp.role == ParamRole::Stencil) {
-                brass::Value* ptr_v = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-                brass::Value* count_v = b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8);
-                lowerer.alloc_var(cp.name, {ptr_v, count_v});
-                lowerer.bind_store_param(i, {ptr_v, count_v});
-                slot += 2;
-            } else {
-                auto kinds = mod.types.flatten_scalars(cp.type);
-                ValueList leaves;
-                leaves.reserve(kinds.size());
-                for (ScalarKind sk : kinds) {
-                    leaves.push_back(b.build_load(to_mir_scalar_type(sk), args_pack, slot * 8));
-                    slot += 1;
-                }
-                if ((cp.type.is_array() || cp.type.is_struct()) && lowerer.dyn_indexed_vars.count(cp.name)) {
-                    lowerer.alloc_local_place_var(cp.name, cp.type, leaves);
-                } else {
-                    lowerer.alloc_var(cp.name, std::move(leaves));
-                }
-            }
-        }
-        for (const auto& bb : out.block_bindings) {
-            brass::Value* ptr_v = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-            brass::Value* bytes_v = b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8);
-            lowerer.cpu_block_ptrs[bb.mir_param_index] = {ptr_v, bytes_v};
-            slot += 2;
-        }
-        if (!mod.runtime_knobs.empty()) {
-            lowerer.cpu_knobs_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-            slot += 1;
-        }
-        if (mod.telemetry_slots > 0 && fn.uses_telemetry) {
-            lowerer.cpu_telemetry_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-            lowerer.cpu_telemetry_cap = b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8);
-            slot += 2;
-        }
-        lowerer.bind_diagnostic_cpu_params(args_pack, slot);
-        lowerer.lower_stmt_list(fn.body);
-        out.cpu_shared_bytes = lowerer.total_cpu_shared_bytes;
-        if (lowerer.ret_val_var_id >= 0) {
-            lowerer.trap_non_finite_return(fn.return_type, lowerer.var_values[lowerer.ret_val_var_id]);
-            lowerer.store_element_to_buffer(fn.return_type, {out_ret}, b.build_iconst_i32(0),
-                                            lowerer.var_values[lowerer.ret_val_var_id]);
-        }
-        b.build_ret_void();
-    }
-    if (fn.uses_barriers_or_shared || (fn.grid_dim == 0 && fn.return_type.is_void()) || !fn.uses_grid_coords) return;
-    for (uint32_t lanes : {8u, 4u}) {
-        if (!brass::host_has_avx2()) break;
-        VectorPlan plan;
-        bool narrow = false;
-        bool scalar_only = false;
-        for (int attempt = 0; attempt < 64 && !out.cpu_grid_function; ++attempt) {
-            DiagnosticBag attempt_diags;
-            brass::Function* grid = nullptr;
-            try {
-                grid = build_cpu_grid(*out.cpu_module, mod, fn, out.block_bindings, attempt_diags, lanes, &plan);
-            } catch (const NeedNarrowLanes&) {
-                narrow = true;
-            } catch (const VectorUnsupported&) {
-                scalar_only = true;
-            }
-            if (grid && !plan.redo) {
-                out.cpu_grid_function = grid;
-                out.cpu_grid_lanes = lanes;
-                break;
-            }
-            if (!grid) {
-                out.cpu_module->remove_function(out.cpu_module->functions().back());
-            } else {
-                out.cpu_module->remove_function(grid);
-            }
-            plan.redo = false;
-            if (narrow || scalar_only) break;
-        }
-        if (out.cpu_grid_function || scalar_only) break;
-    }
-    if (!out.cpu_grid_function) {
-        out.cpu_grid_function = build_cpu_grid(*out.cpu_module, mod, fn, out.block_bindings, diags, 0, nullptr);
-    }
 }
 } // namespace brokernel

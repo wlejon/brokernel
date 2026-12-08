@@ -114,7 +114,19 @@ ValueList MirBodyLowerer::lower_texture_call(const Expr* e) {
 
 namespace {
 
-void scan_expr_dyn_arrays(const Expr* e, std::set<std::string>& out) {
+bool type_contains_array(const Type& t, const TypeRegistry& types) {
+    if (t.is_array()) return true;
+    if (t.is_struct()) {
+        if (const StructDef* sd = types.find_struct(t.struct_id)) {
+            for (const auto& f : sd->fields) {
+                if (type_contains_array(f.type, types)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+void scan_expr_dyn_arrays(const Expr* e, const TypeRegistry& types, std::set<std::string>& out) {
     if (!e) return;
     if (e->kind == Expr::Kind::Index && e->lhs && e->lhs->resolved_type.is_array() &&
         !e->args.empty() && e->args[0]->kind != Expr::Kind::IntLit) {
@@ -123,27 +135,33 @@ void scan_expr_dyn_arrays(const Expr* e, std::set<std::string>& out) {
             root = root->lhs.get();
         }
         if (root && root->kind == Expr::Kind::Ident) out.insert(root->name);
+    } else if (e->kind == Expr::Kind::Borrow && e->lhs && type_contains_array(e->lhs->resolved_type, types)) {
+        const Expr* root = e->lhs.get();
+        while (root && (root->kind == Expr::Kind::Field || root->kind == Expr::Kind::Index)) {
+            root = root->lhs.get();
+        }
+        if (root && root->kind == Expr::Kind::Ident) out.insert(root->name);
     }
-    scan_expr_dyn_arrays(e->lhs.get(), out);
-    scan_expr_dyn_arrays(e->rhs.get(), out);
-    scan_expr_dyn_arrays(e->cond.get(), out);
-    for (const auto& a : e->args) scan_expr_dyn_arrays(a.get(), out);
-    for (const auto& f : e->fields) scan_expr_dyn_arrays(f.value.get(), out);
+    scan_expr_dyn_arrays(e->lhs.get(), types, out);
+    scan_expr_dyn_arrays(e->rhs.get(), types, out);
+    scan_expr_dyn_arrays(e->cond.get(), types, out);
+    for (const auto& a : e->args) scan_expr_dyn_arrays(a.get(), types, out);
+    for (const auto& f : e->fields) scan_expr_dyn_arrays(f.value.get(), types, out);
 }
 
-void scan_stmt_dyn_arrays(const Stmt* s, std::set<std::string>& out) {
+void scan_stmt_dyn_arrays(const Stmt* s, const TypeRegistry& types, std::set<std::string>& out) {
     if (!s) return;
-    scan_expr_dyn_arrays(s->init_expr.get(), out);
-    scan_expr_dyn_arrays(s->assign_target.get(), out);
-    scan_expr_dyn_arrays(s->assign_value.get(), out);
-    scan_expr_dyn_arrays(s->cond.get(), out);
-    scan_expr_dyn_arrays(s->range_start.get(), out);
-    scan_expr_dyn_arrays(s->range_end.get(), out);
-    scan_expr_dyn_arrays(s->expr.get(), out);
-    for (const auto& c : s->body) scan_stmt_dyn_arrays(c.get(), out);
-    for (const auto& c : s->else_body) scan_stmt_dyn_arrays(c.get(), out);
-    scan_stmt_dyn_arrays(s->for_init.get(), out);
-    scan_stmt_dyn_arrays(s->for_step.get(), out);
+    scan_expr_dyn_arrays(s->init_expr.get(), types, out);
+    scan_expr_dyn_arrays(s->assign_target.get(), types, out);
+    scan_expr_dyn_arrays(s->assign_value.get(), types, out);
+    scan_expr_dyn_arrays(s->cond.get(), types, out);
+    scan_expr_dyn_arrays(s->range_start.get(), types, out);
+    scan_expr_dyn_arrays(s->range_end.get(), types, out);
+    scan_expr_dyn_arrays(s->expr.get(), types, out);
+    for (const auto& c : s->body) scan_stmt_dyn_arrays(c.get(), types, out);
+    for (const auto& c : s->else_body) scan_stmt_dyn_arrays(c.get(), types, out);
+    scan_stmt_dyn_arrays(s->for_init.get(), types, out);
+    scan_stmt_dyn_arrays(s->for_step.get(), types, out);
 }
 
 bool is_const_leaf(const brass::Value* v, uint64_t* bits_out = nullptr) {
@@ -173,7 +191,7 @@ bool is_const_leaf(const brass::Value* v, uint64_t* bits_out = nullptr) {
 
 void MirBodyLowerer::collect_dyn_indexed_vars(const std::vector<StmtPtr>& stmts) {
     if (b.vector_mode()) return;
-    for (const auto& s : stmts) scan_stmt_dyn_arrays(s.get(), dyn_indexed_vars);
+    for (const auto& s : stmts) scan_stmt_dyn_arrays(s.get(), mod.types, dyn_indexed_vars);
 }
 
 brass::Value* MirBodyLowerer::alloc_entry_slot(uint32_t bytes, uint32_t align) {

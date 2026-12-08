@@ -439,14 +439,27 @@ Value makeKernelValue(std::shared_ptr<ModuleCell> cell, const std::string& name,
     const std::shared_ptr<const CompileResult>& result = cell->result;
     const CompiledKernel* k = result->find_kernel(name);
     if (!k) return ev::throwError(std::string(what) + ": no kernel '" + name + "'");
+    if (cell->cache_generation != cell->generation) {
+        cell->programs.clear();
+        cell->fast_plans.clear();
+        cell->cache_generation = cell->generation;
+    }
     auto handle = std::make_unique<KernelHandle>();
     handle->module_result = result;
     handle->kernel = std::shared_ptr<const CompiledKernel>(result, k);
     handle->owner = cell;
     handle->generation = cell->generation;
-    if (k->grid_dim > 0 && !k->spirv.words.empty() && t_device && t_device->available()) {
-        std::string err;
-        handle->program = t_device->createProgram(*k, &err);
+    if (auto fpIt = cell->fast_plans.find(name); fpIt != cell->fast_plans.end()) {
+        handle->fast_eval = fpIt->second;
+    }
+    if (k->grid_dim > 0 && !k->cpu_only && !k->uses_f64 && !k->spirv.words.empty() && t_device && t_device->available()) {
+        if (auto pIt = cell->programs.find(name); pIt != cell->programs.end()) {
+            handle->program = pIt->second;
+        } else {
+            std::string err;
+            handle->program = t_device->createProgram(*k, &err);
+            if (handle->program) cell->programs[name] = handle->program;
+        }
     }
     return g_kernelClass.createInstance(std::move(handle));
 }
@@ -475,6 +488,7 @@ void decorateModule(ev::ObjectBuilder& b) {
         if (!r) return ev::throwTypeError("KernelModule.cpuReady: invalid receiver");
         return cpuReadyPromise(*r);
     });
+    b.def("setKnobs", 1, js_moduleSetKnobs);
     decorateModuleExtras(b);
 }
 
@@ -606,7 +620,7 @@ KernelHandle* kernelHandle(Value self) {
     releaseLater(std::exchange(h->kernel, std::shared_ptr<const CompiledKernel>(res, nk)));
     h->fast_eval.reset();
     h->program.reset();
-    if (nk->grid_dim > 0 && !nk->spirv.words.empty()) {
+    if (nk->grid_dim > 0 && !nk->cpu_only && !nk->uses_f64 && !nk->spirv.words.empty()) {
         if (GpuDevice* dev = currentDevice()) {
             std::string err;
             h->program = dev->createProgram(*nk, &err);

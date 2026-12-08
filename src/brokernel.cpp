@@ -109,23 +109,51 @@ CompileResult Compiler::compile_uncached(
     }
 
     std::vector<const CheckedFunction*> targets;
-    for (const auto& fn : checked->functions) {
-        if (!opts.entry_name.empty()) {
-            if (fn.name == opts.entry_name || fn.source_name == opts.entry_name) {
+    if (!opts.entry_names.empty()) {
+        for (const std::string& wanted : opts.entry_names) {
+            const CheckedFunction* found = nullptr;
+            for (const auto& fn : checked->functions) {
+                if (fn.module_name == checked->module_name &&
+                    (fn.name == wanted || fn.source_name == wanted)) {
+                    found = &fn;
+                    break;
+                }
+            }
+            if (!found) {
+                for (const auto& fn : checked->functions) {
+                    if (fn.name == wanted || fn.source_name == wanted) {
+                        found = &fn;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                res.diagnostics.error(ast->span, "entry function '" + wanted + "' not found in module");
+                res.ok = false;
+                return res;
+            }
+            if (std::find(targets.begin(), targets.end(), found) == targets.end()) {
+                targets.push_back(found);
+            }
+        }
+    } else {
+        for (const auto& fn : checked->functions) {
+            if (!opts.entry_name.empty()) {
+                if (fn.name == opts.entry_name || fn.source_name == opts.entry_name) {
+                    targets.push_back(&fn);
+                }
+                continue;
+            }
+            if (fn.module_name != checked->module_name) continue;
+            if (opts.compile_all_functions || !any_explicit_kernel || fn.is_entry_kernel) {
                 targets.push_back(&fn);
             }
-            continue;
         }
-        if (fn.module_name != checked->module_name) continue;
-        if (opts.compile_all_functions || !any_explicit_kernel || fn.is_entry_kernel) {
-            targets.push_back(&fn);
+        if (!opts.entry_name.empty() && targets.empty()) {
+            res.diagnostics.error(ast->span, "entry function '" + opts.entry_name + "' not found in module");
+            res.ok = false;
+            return res;
         }
-    }
-
-    if (!opts.entry_name.empty() && targets.empty()) {
-        res.diagnostics.error(ast->span, "entry function '" + opts.entry_name + "' not found in module");
-        res.ok = false;
-        return res;
     }
 
     for (const CheckedFunction* fn : targets) {
@@ -221,6 +249,8 @@ CompileResult Compiler::compile_uncached(
                 gpu_opts.enable_superopt = (opts.opt_level >= 3);
                 gpu_opts.enable_gpu_superopt = (opts.opt_level >= 3);
                 gpu_opts.enable_smt_guard_elim = (opts.opt_level >= 2);
+                gpu_opts.enable_fma = !opts.trap_non_finite;
+                gpu_opts.enable_load_coalesce = true;
                 const brass::verify::GpuKernelContract gpu_contract =
                     ck.build_gpu_contract(lowered.gpu_function);
                 gpu_opts.enable_proof_guided_opt = true;

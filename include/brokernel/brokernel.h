@@ -249,6 +249,7 @@ struct ParityReport {
 /// Options for compiling a .bk source or file.
 struct CompileOptions {
     std::string entry_name;              // Empty = compile all kernels (or all functions if compile_all_functions)
+    std::vector<std::string> entry_names;// Non-empty = compile only these entry functions in one pass
     bool compile_all_functions = false;  // When true, also compiles non-@kernel functions as callable entry points
     Stage default_stage = Stage::Compute;
     uint32_t local_size[3] = {64, 1, 1};
@@ -833,6 +834,8 @@ public:
         return probe_if_gpu(shape, std::span<const KernelArg>(args.begin(), args.size()), out, max_samples, err);
     }
 
+    std::function<bool(std::shared_ptr<brass::Module>&, std::string&)> rebuild_gpu_mir_;
+
 private:
     // The Vulkan pipeline, built on the first GPU dispatch and shared by copies.
     struct GpuCache {
@@ -847,6 +850,8 @@ private:
         bool msl_tried = false;
         MslArtifact msl_cached;
         std::string msl_error;
+        std::shared_ptr<brass::Module> gpu_mir_rebuilt;
+        std::string gpu_mir_rebuilt_entry;
     };
     std::shared_ptr<GpuCache> gpu_cache_ = std::make_shared<GpuCache>();
 };

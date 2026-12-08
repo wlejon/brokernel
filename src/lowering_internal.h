@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -364,13 +365,15 @@ struct MirBodyLowerer {
                                   brass::Value* pif_act);
     void lower_stmt(const Stmt* s);
     void lower_stmt_list(const std::vector<StmtPtr>& stmts);
+    void lower_stmt_span(std::span<const StmtPtr> stmts);
 
     // Two arms of a branch: `then_arm` where cond holds, `else_arm` (may be
     // empty) where it does not; the variables they change merged after.
-    // A varying cond runs both arms in line, each under its lanes, and
-    // merges by select; a uniform one branches and merges by block params.
+    // A varying cond runs both arms under their lane masks (optionally
+    // short-circuiting heavy arms via `vany(arm_mask)` when `guard_heavy_arms`
+    // is true) and merges via select/block params; a uniform one branches.
     void lower_branch(brass::Value* cond, const std::function<void()>& then_arm,
-                      const std::function<void()>& else_arm);
+                      const std::function<void()>& else_arm, bool guard_heavy_arms = false);
     // A loop: cond_fn at the head (before the break/return flags), body_fn,
     // then step_fn. `counter_var_id` is a for-range's own counter (stepped
     // for every lane, so it stays uniform), else -1. Only the variables
@@ -381,9 +384,18 @@ struct MirBodyLowerer {
                     const std::vector<const Stmt*>& writers,
                     const std::function<brass::Value*()>& cond_fn, const std::function<void()>& body_fn,
                     const std::function<void()>& step_fn);
+    struct RefBinding {
+        int caller_var_id = -1;
+        size_t leaf_offset = 0;
+        size_t leaf_count = 0;
+        bool is_mut = false;
+    };
+    bool resolve_var_leaf_slice(const Expr* e, int& out_var_id, size_t& out_offset, size_t& out_count) const;
+    ValueList lower_call_expr(const Expr* e);
     ValueList lower_inlined_call(const CheckedFunction& callee, const std::vector<ValueList>& arg_vals,
                                  const std::vector<std::optional<BlockPlace>>& arg_places = {},
-                                 const std::vector<std::optional<LocalPlace>>& arg_local_places = {});
+                                 const std::vector<std::optional<LocalPlace>>& arg_local_places = {},
+                                 const std::vector<std::optional<RefBinding>>& arg_refs = {});
 };
 
 } // namespace brokernel::detail

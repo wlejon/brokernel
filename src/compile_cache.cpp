@@ -41,7 +41,7 @@ constexpr std::string_view kReadsDomain = "brokernel.compile-reads/1";
 constexpr std::string_view kEntryDomain = "brokernel.compile/4";
 // The lists of module requests kept for one source (the oldest dropped).
 constexpr size_t kMaxReadLists = 8;
-constexpr std::string_view kCpuDomain = "brokernel.cpu/2";
+constexpr std::string_view kCpuDomain = "brokernel.cpu/3";
 constexpr std::string_view kCpuMetaDomain = "brokernel.cpu-meta/1";
 constexpr const char* kUndecodable = "the entry does not decode";
 
@@ -236,6 +236,14 @@ bool build_cpu_module(const brass::Module& src, const brass::codegen::KernelOpti
     return true;
 }
 
+brass::cache::NativeOptions cpu_native_options(const brass::codegen::KernelOptions& o) {
+    brass::cache::NativeOptions nopts;
+    nopts.enable_post_ra_schedule = o.enable_post_ra_schedule;
+    nopts.enable_software_pipelining = o.enable_software_pipelining;
+    nopts.enable_trace_layout = o.enable_trace_layout;
+    return nopts;
+}
+
 // The lowered build (b.module) compiled, stored and loaded as native code;
 // false (the build untouched, for the JIT) when it cannot be.
 bool store_cpu(ActiveCache& c, const CacheKey& key, CompiledKernel::CpuBuild& b) {
@@ -247,10 +255,12 @@ bool store_cpu(ActiveCache& c, const CacheKey& key, CompiledKernel::CpuBuild& b)
     if (b.grid) meta.grid = std::string(b.grid->name());
     meta.grid_lanes = b.grid_lanes ? b.grid_lanes : 1;
     meta.shared_bytes = b.shared_bytes;
+    const brass::cache::NativeOptions nopts = cpu_native_options(b.options);
     // A module calling a function it does not define fails to link (the
     // image cannot point into this process) and is compiled in memory.
     const auto m = c.natives.get_or_build(
-        key, [&](brass::Module& mod, std::string& error) { return build_cpu_module(*src, b.options, mod, error); });
+        key, [&](brass::Module& mod, std::string& error) { return build_cpu_module(*src, b.options, mod, error); },
+        nopts);
     if (!m || !bind_image(m, meta, b)) return false;
     c.store.put(cpu_meta_key(key), {BlobRef("meta", encode_meta(meta))});
     return true;
@@ -261,7 +271,7 @@ bool load_cpu(ActiveCache& c, const CacheKey& key, CompiledKernel::CpuBuild& b) 
     const std::optional<brass::cache::Artifact> art = c.store.get(cpu_meta_key(key));
     CpuMeta meta;
     if (!art || !decode_meta(art->bytes("meta"), meta)) return false;
-    const auto m = c.natives.find(key);
+    const auto m = c.natives.find(key, cpu_native_options(b.options));
     return m && bind_image(m, meta, b);
 }
 
@@ -427,6 +437,75 @@ std::function<void(CompiledKernel::CpuBuild&)> recompiling_lower(std::shared_ptr
     };
 }
 
+std::function<void(std::shared_ptr<const brass::Module>&, std::string&, std::string&)> recompiling_direct_mir(
+    std::shared_ptr<const CompileInputs> in, const CompiledKernel& k) {
+    return [in = std::move(in), name = k.name, stage = k.stage, grid_dim = k.grid_dim](
+               std::shared_ptr<const brass::Module>& out_mod, std::string& out_entry, std::string& out_err) {
+        CompileOptions o = in->options;
+        o.emit_spirv = false;
+        o.emit_spirv_disassembly = false;
+        o.emit_ptx = false;
+        o.emit_msl = false;
+        o.verify_spirv_equivalence = false;
+        o.compile_cpu = true;
+        o.entry_names.clear();
+        for (const bool alone : {true, false}) {
+            Compiler c;
+            c.set_use_compile_cache(false);
+            for (const auto& sp : in->search_paths) c.add_search_path(sp);
+            for (const auto& [mn, ms] : in->modules) c.register_module(mn, ms);
+            if (in->resolver) c.set_module_resolver(in->resolver);
+            o.entry_name = alone ? name : in->options.entry_name;
+            CompileResult r = c.compile_source(in->source, in->file_name, o);
+            if (!r.ok) {
+                out_err = r.diagnostics.format_all();
+                continue;
+            }
+            for (auto& rk : r.kernels) {
+                if (rk.name != name || rk.stage != stage || rk.grid_dim != grid_dim) continue;
+                if (rk.cpu_ && rk.cpu_->lower_direct_mir) {
+                    rk.cpu_->lower_direct_mir(out_mod, out_entry, out_err);
+                    return;
+                }
+            }
+        }
+        if (out_err.empty()) out_err = "the recompile has no direct CPU MIR for kernel '" + name + "'";
+    };
+}
+
+std::function<bool(std::shared_ptr<brass::Module>&, std::string&)> recompiling_gpu_mir(
+    std::shared_ptr<const CompileInputs> in, const CompiledKernel& k) {
+    return [in = std::move(in), name = k.name, stage = k.stage, grid_dim = k.grid_dim](
+               std::shared_ptr<brass::Module>& out_mod, std::string& out_entry) -> bool {
+        CompileOptions o = in->options;
+        o.compile_cpu = false;
+        o.emit_spirv = true;
+        o.emit_spirv_disassembly = false;
+        o.emit_ptx = false;
+        o.emit_msl = false;
+        o.verify_spirv_equivalence = false;
+        o.entry_names.clear();
+        for (const bool alone : {true, false}) {
+            Compiler c;
+            c.set_use_compile_cache(false);
+            for (const auto& sp : in->search_paths) c.add_search_path(sp);
+            for (const auto& [mn, ms] : in->modules) c.register_module(mn, ms);
+            if (in->resolver) c.set_module_resolver(in->resolver);
+            o.entry_name = alone ? name : in->options.entry_name;
+            CompileResult r = c.compile_source(in->source, in->file_name, o);
+            if (!r.ok) continue;
+            for (auto& rk : r.kernels) {
+                if (rk.name == name && rk.stage == stage && rk.grid_dim == grid_dim && rk.gpu_mir_module_) {
+                    out_mod = rk.gpu_mir_module_;
+                    out_entry = rk.gpu_mir_entry_;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+}
+
 } // namespace
 
 void set_compile_cache(CompileCacheConfig config) {
@@ -529,6 +608,14 @@ CompileResult Compiler::compile_source(std::string_view source, std::string file
             std::sort(hit.imports.begin(), hit.imports.end());
             hit.imports.erase(std::unique(hit.imports.begin(), hit.imports.end()), hit.imports.end());
             std::shared_ptr<const CompileInputs> inputs;
+            auto get_inputs = [&]() -> const std::shared_ptr<const CompileInputs>& {
+                if (!inputs) {
+                    inputs = std::make_shared<const CompileInputs>(CompileInputs{
+                        hit.source, hit.file_name, hit.options, hit.loaded_modules, hit.search_paths,
+                        hit.module_resolver});
+                }
+                return inputs;
+            };
             for (size_t i = 0; i < hit.kernels.size(); ++i) {
                 CompiledKernel& k = hit.kernels[i];
                 if (!opts.enable_probes && !k.probes.empty()) k.build_probed_variant = detail::probed_variant_builder(hit, k.name);
@@ -539,15 +626,18 @@ CompileResult Compiler::compile_source(std::string_view source, std::string file
                 if (!opts.emit_msl && k.msl.empty() && k.stage == Stage::Compute && !k.cpu_only && !k.uses_f64) {
                     k.build_msl_variant = detail::msl_variant_builder(hit, k.name);
                 }
+                if (!k.cpu_only && !k.uses_f64) {
+                    k.rebuild_gpu_mir_ = recompiling_gpu_mir(get_inputs(), k);
+                }
                 if (had_cpu[i]) {
-                    if (!inputs) {
-                        inputs = std::make_shared<const CompileInputs>(CompileInputs{
-                            hit.source, hit.file_name, hit.options, hit.loaded_modules, hit.search_paths,
-                            hit.module_resolver});
-                    }
                     k.cpu_ = detail::new_cpu_build(opts);
                     k.cpu_->lower = cached_lower(cache, cpu_key(key, records, i, k, k.cpu_->options),
-                                                 recompiling_lower(inputs, k));
+                                                 recompiling_lower(get_inputs(), k));
+                    if (!k.uses_barriers_or_shared && !k.uses_grid_coords &&
+                        !k.uses_telemetry && k.runtime_knobs.empty() &&
+                        !k.checks_compiled && !k.trap_non_finite_compiled && !k.probes_compiled) {
+                        k.cpu_->lower_direct_mir = recompiling_direct_mir(get_inputs(), k);
+                    }
                 }
             }
             hit.cache_status = CacheStatus::Hit;

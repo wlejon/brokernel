@@ -375,15 +375,15 @@ pub fn fbm_perlin<T, const D: i32>(
     var amp: T = 1.0;
     var freq_p: vec<T, D> = p;
     var s: i32 = seed;
-    var noise: T = perlin<T, D>(freq_p, s);
-    var sum: T = noise * amp;
-    for (var oct: i32 = 1; oct < octaves; oct += 1) {
+    var sum: T = 0.0;
+    let n: i32 = max(octaves, 1);
+    for (var oct: i32 = 0; oct < n; oct += 1) {
+        let noise: T = perlin<T, D>(freq_p, s);
+        sum += noise * amp;
         s += 1;
         amp *= fn_lerp<T>(1.0, (noise + 1.0) * 0.5, weighted_strength);
         amp *= gain;
         freq_p = freq_p * lacunarity;
-        noise = perlin<T, D>(freq_p, s);
-        sum += noise * amp;
     }
     return sum;
 }
@@ -399,15 +399,15 @@ pub fn fbm_simplex<T, const D: i32>(
     var amp: T = 1.0;
     var freq_p: vec<T, D> = p;
     var s: i32 = seed;
-    var noise: T = simplex<T, D>(freq_p, s);
-    var sum: T = noise * amp;
-    for (var oct: i32 = 1; oct < octaves; oct += 1) {
+    var sum: T = 0.0;
+    let n: i32 = max(octaves, 1);
+    for (var oct: i32 = 0; oct < n; oct += 1) {
+        let noise: T = simplex<T, D>(freq_p, s);
+        sum += noise * amp;
         s += 1;
         amp *= fn_lerp<T>(1.0, (noise + 1.0) * 0.5, weighted_strength);
         amp *= gain;
         freq_p = freq_p * lacunarity;
-        noise = simplex<T, D>(freq_p, s);
-        sum += noise * amp;
     }
     return sum;
 }
@@ -423,15 +423,15 @@ pub fn fbm_supersimplex<T, const D: i32>(
     var amp: T = 1.0;
     var freq_p: vec<T, D> = p;
     var s: i32 = seed;
-    var noise: T = supersimplex<T, D>(freq_p, s);
-    var sum: T = noise * amp;
-    for (var oct: i32 = 1; oct < octaves; oct += 1) {
+    var sum: T = 0.0;
+    let n: i32 = max(octaves, 1);
+    for (var oct: i32 = 0; oct < n; oct += 1) {
+        let noise: T = supersimplex<T, D>(freq_p, s);
+        sum += noise * amp;
         s += 1;
         amp *= fn_lerp<T>(1.0, (noise + 1.0) * 0.5, weighted_strength);
         amp *= gain;
         freq_p = freq_p * lacunarity;
-        noise = supersimplex<T, D>(freq_p, s);
-        sum += noise * amp;
     }
     return sum;
 }
@@ -447,15 +447,15 @@ pub fn fbm_value<T, const D: i32>(
     var amp: T = 1.0;
     var freq_p: vec<T, D> = p;
     var s: i32 = seed;
-    var noise: T = value<T, D>(freq_p, s);
-    var sum: T = noise * amp;
-    for (var oct: i32 = 1; oct < octaves; oct += 1) {
+    var sum: T = 0.0;
+    let n: i32 = max(octaves, 1);
+    for (var oct: i32 = 0; oct < n; oct += 1) {
+        let noise: T = value<T, D>(freq_p, s);
+        sum += noise * amp;
         s += 1;
         amp *= fn_lerp<T>(1.0, (noise + 1.0) * 0.5, weighted_strength);
         amp *= gain;
         freq_p = freq_p * lacunarity;
-        noise = value<T, D>(freq_p, s);
-        sum += noise * amp;
     }
     return sum;
 }
@@ -481,15 +481,15 @@ pub fn ridged_perlin<T, const D: i32>(
     var amp: T = 1.0;
     var freq_p: vec<T, D> = p;
     var s: i32 = seed;
-    var noise: T = abs(perlin<T, D>(freq_p, s));
-    var sum: T = (noise * -2.0 + 1.0) * amp;
-    for (var oct: i32 = 1; oct < octaves; oct += 1) {
+    var sum: T = 0.0;
+    let n: i32 = max(octaves, 1);
+    for (var oct: i32 = 0; oct < n; oct += 1) {
+        let noise: T = abs(perlin<T, D>(freq_p, s));
+        sum += (noise * -2.0 + 1.0) * amp;
         s += 1;
         amp *= fn_lerp<T>(1.0, 1.0 - noise, weighted_strength);
         amp *= gain;
         freq_p = freq_p * lacunarity;
-        noise = abs(perlin<T, D>(freq_p, s));
-        sum += (noise * -2.0 + 1.0) * amp;
     }
     return sum;
 }
@@ -505,15 +505,15 @@ pub fn ridged_simplex<T, const D: i32>(
     var amp: T = 1.0;
     var freq_p: vec<T, D> = p;
     var s: i32 = seed;
-    var noise: T = abs(simplex<T, D>(freq_p, s));
-    var sum: T = (noise * -2.0 + 1.0) * amp;
-    for (var oct: i32 = 1; oct < octaves; oct += 1) {
+    var sum: T = 0.0;
+    let n: i32 = max(octaves, 1);
+    for (var oct: i32 = 0; oct < n; oct += 1) {
+        let noise: T = abs(simplex<T, D>(freq_p, s));
+        sum += (noise * -2.0 + 1.0) * amp;
         s += 1;
         amp *= fn_lerp<T>(1.0, 1.0 - noise, weighted_strength);
         amp *= gain;
         freq_p = freq_p * lacunarity;
-        noise = abs(simplex<T, D>(freq_p, s));
-        sum += (noise * -2.0 + 1.0) * amp;
     }
     return sum;
 }
@@ -529,15 +529,15 @@ pub fn ridged_supersimplex<T, const D: i32>(
     var amp: T = 1.0;
     var freq_p: vec<T, D> = p;
     var s: i32 = seed;
-    var noise: T = abs(supersimplex<T, D>(freq_p, s));
-    var sum: T = (noise * -2.0 + 1.0) * amp;
-    for (var oct: i32 = 1; oct < octaves; oct += 1) {
+    var sum: T = 0.0;
+    let n: i32 = max(octaves, 1);
+    for (var oct: i32 = 0; oct < n; oct += 1) {
+        let noise: T = abs(supersimplex<T, D>(freq_p, s));
+        sum += (noise * -2.0 + 1.0) * amp;
         s += 1;
         amp *= fn_lerp<T>(1.0, 1.0 - noise, weighted_strength);
         amp *= gain;
         freq_p = freq_p * lacunarity;
-        noise = abs(supersimplex<T, D>(freq_p, s));
-        sum += (noise * -2.0 + 1.0) * amp;
     }
     return sum;
 }
@@ -553,15 +553,15 @@ pub fn ridged_value<T, const D: i32>(
     var amp: T = 1.0;
     var freq_p: vec<T, D> = p;
     var s: i32 = seed;
-    var noise: T = abs(value<T, D>(freq_p, s));
-    var sum: T = (noise * -2.0 + 1.0) * amp;
-    for (var oct: i32 = 1; oct < octaves; oct += 1) {
+    var sum: T = 0.0;
+    let n: i32 = max(octaves, 1);
+    for (var oct: i32 = 0; oct < n; oct += 1) {
+        let noise: T = abs(value<T, D>(freq_p, s));
+        sum += (noise * -2.0 + 1.0) * amp;
         s += 1;
         amp *= fn_lerp<T>(1.0, 1.0 - noise, weighted_strength);
         amp *= gain;
         freq_p = freq_p * lacunarity;
-        noise = abs(value<T, D>(freq_p, s));
-        sum += (noise * -2.0 + 1.0) * amp;
     }
     return sum;
 }
@@ -588,15 +588,15 @@ pub fn pingpong_perlin<T, const D: i32>(
     var amp: T = 1.0;
     var freq_p: vec<T, D> = p;
     var s: i32 = seed;
-    var noise: T = ping_pong_fn<T>(perlin<T, D>(freq_p, s), ping_pong_strength);
-    var sum: T = noise * amp;
-    for (var oct: i32 = 1; oct < octaves; oct += 1) {
+    var sum: T = 0.0;
+    let n: i32 = max(octaves, 1);
+    for (var oct: i32 = 0; oct < n; oct += 1) {
+        let noise: T = ping_pong_fn<T>(perlin<T, D>(freq_p, s), ping_pong_strength);
+        sum += noise * amp;
         s += 1;
         amp *= fn_lerp<T>(1.0, (noise + 1.0) * 0.5, weighted_strength);
         amp *= gain;
         freq_p = freq_p * lacunarity;
-        noise = ping_pong_fn<T>(perlin<T, D>(freq_p, s), ping_pong_strength);
-        sum += noise * amp;
     }
     return sum;
 }
@@ -613,15 +613,15 @@ pub fn pingpong_simplex<T, const D: i32>(
     var amp: T = 1.0;
     var freq_p: vec<T, D> = p;
     var s: i32 = seed;
-    var noise: T = ping_pong_fn<T>(simplex<T, D>(freq_p, s), ping_pong_strength);
-    var sum: T = noise * amp;
-    for (var oct: i32 = 1; oct < octaves; oct += 1) {
+    var sum: T = 0.0;
+    let n: i32 = max(octaves, 1);
+    for (var oct: i32 = 0; oct < n; oct += 1) {
+        let noise: T = ping_pong_fn<T>(simplex<T, D>(freq_p, s), ping_pong_strength);
+        sum += noise * amp;
         s += 1;
         amp *= fn_lerp<T>(1.0, (noise + 1.0) * 0.5, weighted_strength);
         amp *= gain;
         freq_p = freq_p * lacunarity;
-        noise = ping_pong_fn<T>(simplex<T, D>(freq_p, s), ping_pong_strength);
-        sum += noise * amp;
     }
     return sum;
 }

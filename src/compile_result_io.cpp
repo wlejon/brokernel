@@ -469,6 +469,12 @@ bool get_types(ByteReader& r, TypeRegistry& types) {
 
 void encode_options(const CompileOptions& o, ByteWriter& w) {
     w.str(o.entry_name);
+    if (!o.entry_names.empty()) {
+        w.u64(o.entry_names.size());
+        for (const std::string& en : o.entry_names) w.str(en);
+    } else {
+        w.u64(0);
+    }
     w.boolean(o.compile_all_functions);
     w.u8(static_cast<uint8_t>(o.default_stage));
     for (uint32_t l : o.local_size) w.u32(l);

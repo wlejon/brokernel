@@ -543,18 +543,17 @@ pub fn domain_warp_fractal_progressive<T, const D: i32>(
     var amp: T = warp_amp;
     var freq: T = warp_freq;
     var s: i32 = seed;
-    var w: vec<T, D> = domain_warp_gradient_delta<T, D>(wp * freq, s);
-    wp = wp + w * amp;
-    var strength: T = dot(w, w);
-    for (var i: i32 = 1; i < octaves; i += 1) {
-        strength = sqrt(strength);
-        s += 1;
-        freq *= lacunarity;
-        amp *= fn_lerp<T>(1.0, 1.0 - strength, weighted_strength);
-        amp *= gain;
-        w = domain_warp_gradient_delta<T, D>(wp * freq, s);
+    let n: i32 = max(octaves, 1);
+    for (var i: i32 = 0; i < n; i += 1) {
+        let w: vec<T, D> = domain_warp_gradient_delta<T, D>(wp * freq, s);
         wp = wp + w * amp;
-        strength = dot(w, w);
+        if i + 1 < n {
+            let strength: T = sqrt(dot(w, w));
+            s += 1;
+            freq *= lacunarity;
+            amp *= fn_lerp<T>(1.0, 1.0 - strength, weighted_strength);
+            amp *= gain;
+        }
     }
     return wp;
 }
@@ -573,18 +572,17 @@ pub fn domain_warp_fractal_independent<T, const D: i32>(
     var amp: T = warp_amp;
     var freq: T = warp_freq;
     var s: i32 = seed;
-    var w: vec<T, D> = domain_warp_gradient_delta<T, D>(p * freq, s);
-    wp = wp + w * amp;
-    var strength: T = dot(w, w);
-    for (var i: i32 = 1; i < octaves; i += 1) {
-        strength = sqrt(strength);
-        s += 1;
-        freq *= lacunarity;
-        amp *= fn_lerp<T>(1.0, 1.0 - strength, weighted_strength);
-        amp *= gain;
-        w = domain_warp_gradient_delta<T, D>(p * freq, s);
+    let n: i32 = max(octaves, 1);
+    for (var i: i32 = 0; i < n; i += 1) {
+        let w: vec<T, D> = domain_warp_gradient_delta<T, D>(p * freq, s);
         wp = wp + w * amp;
-        strength = dot(w, w);
+        if i + 1 < n {
+            let strength: T = sqrt(dot(w, w));
+            s += 1;
+            freq *= lacunarity;
+            amp *= fn_lerp<T>(1.0, 1.0 - strength, weighted_strength);
+            amp *= gain;
+        }
     }
     return wp;
 }

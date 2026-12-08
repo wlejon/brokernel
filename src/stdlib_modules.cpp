@@ -266,6 +266,148 @@ ModuleRegistry::ModuleRegistry() {
 
 namespace {
 
+constexpr const char* kStdQuatSource = R"BK(
+module quat;
+
+pub struct DualQuat {
+    r: vec4<f32>,
+    d: vec4<f32>,
+}
+
+pub fn q_id() -> vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+pub fn q_conj(q: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(-q.x, -q.y, -q.z, q.w);
+}
+
+pub fn q_mul(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    );
+}
+
+pub fn q_rot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let qv: vec3<f32> = q.xyz;
+    let t: vec3<f32> = 2.0 * cross(qv, v);
+    return v + q.w * t + cross(qv, t);
+}
+
+pub fn q_from_axis_angle(axis: vec3<f32>, angle: f32) -> vec4<f32> {
+    let half: f32 = angle * 0.5;
+    let s: f32 = sin(half);
+    let c: f32 = cos(half);
+    let n: vec3<f32> = normalize(axis);
+    return vec4<f32>(n.x * s, n.y * s, n.z * s, c);
+}
+
+pub fn q_slerp(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> {
+    var d: f32 = dot(a, b);
+    var b2: vec4<f32> = b;
+    if d < 0.0 {
+        d = -d;
+        b2 = -b;
+    }
+    if d > 0.9995 {
+        return normalize(mix(a, b2, t));
+    }
+    let theta: f32 = acos(clamp(d, -1.0, 1.0));
+    let s: f32 = sin(theta);
+    let wa: f32 = sin((1.0 - t) * theta) / s;
+    let wb: f32 = sin(t * theta) / s;
+    return normalize(a * wa + b2 * wb);
+}
+
+pub fn q_from_mat3_rows(r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>) -> vec4<f32> {
+    let tr: f32 = r0.x + r1.y + r2.z;
+    if tr > 0.0 {
+        let s: f32 = sqrt(tr + 1.0) * 2.0;
+        let inv: f32 = 1.0 / s;
+        return normalize(vec4<f32>((r2.y - r1.z) * inv, (r0.z - r2.x) * inv, (r1.x - r0.y) * inv, 0.25 * s));
+    } else if r0.x > r1.y && r0.x > r2.z {
+        let s: f32 = sqrt(1.0 + r0.x - r1.y - r2.z) * 2.0;
+        let inv: f32 = 1.0 / s;
+        return normalize(vec4<f32>(0.25 * s, (r0.y + r1.x) * inv, (r0.z + r2.x) * inv, (r2.y - r1.z) * inv));
+    } else if r1.y > r2.z {
+        let s: f32 = sqrt(1.0 + r1.y - r0.x - r2.z) * 2.0;
+        let inv: f32 = 1.0 / s;
+        return normalize(vec4<f32>((r0.y + r1.x) * inv, 0.25 * s, (r1.z + r2.y) * inv, (r0.z - r2.x) * inv));
+    } else {
+        let s: f32 = sqrt(1.0 + r2.z - r0.x - r1.y) * 2.0;
+        let inv: f32 = 1.0 / s;
+        return normalize(vec4<f32>((r0.z + r2.x) * inv, (r1.z + r2.y) * inv, 0.25 * s, (r1.x - r0.y) * inv));
+    }
+}
+
+pub fn dq_from_pose(q: vec4<f32>, t: vec3<f32>) -> DualQuat {
+    let d: vec4<f32> = 0.5 * q_mul(vec4<f32>(t.x, t.y, t.z, 0.0), q);
+    return DualQuat { r: q, d: d };
+}
+
+pub fn dq_transform(dq: DualQuat, p: vec3<f32>) -> vec3<f32> {
+    let rp: vec3<f32> = q_rot(dq.r, p);
+    let tv: vec4<f32> = 2.0 * q_mul(dq.d, q_conj(dq.r));
+    return rp + tv.xyz;
+}
+)BK";
+
+constexpr const char* kStdHashSource = R"BK(
+module hash;
+
+pub fn pcg(v: u32) -> u32 {
+    let state: u32 = v * 747796405u + 2891336453u;
+    let word: u32 = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+pub fn mix32(h: u32) -> u32 {
+    var x: u32 = h;
+    x = (x ^ (x >> 16u)) * 0x7feb352du;
+    x = (x ^ (x >> 15u)) * 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+
+pub fn hash11(n: u32) -> f32 {
+    return ((pcg(n) >> 8u) as f32) * (1.0 / 16777216.0);
+}
+
+pub fn hash21(p: vec2<i32>, seed: u32 = 0u) -> f32 {
+    let h: u32 = pcg((p.x as u32) ^ pcg((p.y as u32) ^ seed));
+    return ((h >> 8u) as f32) * (1.0 / 16777216.0);
+}
+
+pub fn hash31(p: vec3<i32>, seed: u32 = 0u) -> f32 {
+    let h: u32 = pcg((p.x as u32) ^ pcg((p.y as u32) ^ pcg((p.z as u32) ^ seed)));
+    return ((h >> 8u) as f32) * (1.0 / 16777216.0);
+}
+
+pub fn hash33(p: vec3<i32>, seed: u32 = 0u) -> vec3<f32> {
+    let h0: u32 = pcg((p.x as u32) ^ pcg((p.y as u32) ^ pcg((p.z as u32) ^ seed)));
+    let h1: u32 = pcg(h0 ^ 0x9e3779b9u);
+    let h2: u32 = pcg(h1 ^ 0x85ebca6bu);
+    let inv: f32 = 1.0 / 16777216.0;
+    return vec3<f32>(((h0 >> 8u) as f32) * inv, ((h1 >> 8u) as f32) * inv, ((h2 >> 8u) as f32) * inv);
+}
+
+pub fn hash34(p: vec3<i32>, seed: u32 = 0u) -> vec4<f32> {
+    let h0: u32 = pcg((p.x as u32) ^ pcg((p.y as u32) ^ pcg((p.z as u32) ^ seed)));
+    let h1: u32 = pcg(h0 ^ 0x9e3779b9u);
+    let h2: u32 = pcg(h1 ^ 0x85ebca6bu);
+    let h3: u32 = pcg(h2 ^ 0xc2b2ae35u);
+    let inv: f32 = 1.0 / 16777216.0;
+    return vec4<f32>(
+        ((h0 >> 8u) as f32) * inv,
+        ((h1 >> 8u) as f32) * inv,
+        ((h2 >> 8u) as f32) * inv,
+        ((h3 >> 8u) as f32) * inv
+    );
+}
+)BK";
+
 const std::string& std_noise_source() {
     static const std::string* src = [] {
         auto* s = new std::string();
@@ -295,6 +437,12 @@ void ModuleRegistry::register_builtin_modules() {
 
     register_module("color", kStdColorSource, "<builtin:color.bk>");
     aliases_["std::color"] = "color";
+
+    register_module("quat", kStdQuatSource, "<builtin:quat.bk>");
+    aliases_["std::quat"] = "quat";
+
+    register_module("hash", kStdHashSource, "<builtin:hash.bk>");
+    aliases_["std::hash"] = "hash";
 
     register_domain_builtin_modules();
 }

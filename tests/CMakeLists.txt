@@ -41,6 +41,7 @@ brokernel_add_test(test_kernel_prove)
 brokernel_add_test(test_telemetry)
 brokernel_add_test(test_diagnostics)
 brokernel_add_test(test_stdlib_domains)
+brokernel_add_test(test_lang_upgrades)
 
 add_library(brokernel_c_headers_check STATIC test_c_headers.c)
 target_link_libraries(brokernel_c_headers_check PRIVATE brokernel)

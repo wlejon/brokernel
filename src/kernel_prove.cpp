@@ -95,7 +95,22 @@ brass::verify::MirInputDomain to_mir(const KernelProveDomain& d) { return {d.lo,
 KernelProveReport CompiledKernel::prove(const KernelProveOptions& opts) const {
     const auto t0 = std::chrono::steady_clock::now();
     KernelProveReport rep;
-    const brass::Function* fn = gpu_mir_module_ ? gpu_mir_module_->get_function(gpu_mir_entry_) : nullptr;
+    std::shared_ptr<brass::Module> mir_mod = gpu_mir_module_;
+    std::string mir_entry = gpu_mir_entry_;
+    if (!mir_mod && rebuild_gpu_mir_ && gpu_cache_) {
+        std::lock_guard<std::mutex> lock(gpu_cache_->mu);
+        if (!gpu_cache_->gpu_mir_rebuilt) {
+            std::shared_ptr<brass::Module> built;
+            std::string entry;
+            if (rebuild_gpu_mir_(built, entry) && built) {
+                gpu_cache_->gpu_mir_rebuilt = std::move(built);
+                gpu_cache_->gpu_mir_rebuilt_entry = std::move(entry);
+            }
+        }
+        mir_mod = gpu_cache_->gpu_mir_rebuilt;
+        mir_entry = gpu_cache_->gpu_mir_rebuilt_entry;
+    }
+    const brass::Function* fn = mir_mod ? mir_mod->get_function(mir_entry) : nullptr;
     if (!fn) {
         rep.diagnostic = cpu_only ? "kernel '" + name + "' is @cpu: there is no GPU build to prove"
                        : uses_f64 ? "kernel '" + name + "' uses f64: there is no GPU build to prove"
@@ -276,7 +291,7 @@ KernelProveReport CompiledKernel::prove(const KernelProveOptions& opts) const {
     rep.unknown = r.unknown;
     rep.unmodelled_calls = r.unmodelled_calls;
 
-    const brass::DebugContext& dbg = gpu_mir_module_->debug_context();
+    const brass::DebugContext& dbg = mir_mod->debug_context();
     auto file_of = [&](uint32_t id) -> std::string {
         return dbg.get_file(id); // 1-based; 0 (no file) is ""
     };

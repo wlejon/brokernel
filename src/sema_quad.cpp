@@ -37,6 +37,7 @@ ExprPtr clone_expr(const Expr* e) {
     c->knob_key = e->knob_key;
     c->unary_op = e->unary_op;
     c->binary_op = e->binary_op;
+    c->is_mut = e->is_mut;
     c->lhs = clone_expr(e->lhs.get());
     c->rhs = clone_expr(e->rhs.get());
     c->cond = clone_expr(e->cond.get());

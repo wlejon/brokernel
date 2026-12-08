@@ -64,6 +64,8 @@ struct CheckedParam {
     Type type;
     ParamRole role = ParamRole::Scalar;
     AccessMode access = AccessMode::Read;
+    bool is_ref = false;
+    bool is_mut_ref = false;
     uint32_t descriptor_set = 0;
     uint32_t descriptor_binding = 0;
     uint32_t image_format = 0;         // An image: its SPIR-V ImageFormat, from @format or its texel

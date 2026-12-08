@@ -18,6 +18,7 @@ struct FastParam {
     bool is_store = false;
     bool writable = false;
     ScalarKind scalar = ScalarKind::Void;
+    uint32_t lanes = 1;
     uint32_t element_bytes = 0;
     uint32_t slot_offset = 0;
 };
@@ -28,8 +29,10 @@ struct FastEvalPlan {
     void (*fn_ptr)(const uint64_t*, const void*, void*) = nullptr;
     size_t passed_count = 0;
     size_t total_slots = 0;
+    bool has_runtime_knobs = false;
     FastParam params[16]{};
     ScalarKind ret_kind = ScalarKind::Void;
+    bool ret_is_scalar = false;
     bool has_return = false;
 };
 
@@ -187,11 +190,6 @@ bool bronzeNativeStoreArrayOf(const TypeRegistry& types,
 std::mutex g_exportedMu;
 std::vector<brass::codegen::KernelFunction> g_exportedTrampolines;
 
-void initFastPlan(KernelHandle& h) {
-    if (h.fast_eval && h.fast_eval->checked) return;
-    h.fast_eval = h.kernel ? buildFastEvalPlan(*h.kernel) : std::make_shared<FastEvalPlan>();
-}
-
 } // namespace
 
 const std::atomic<uint64_t>& reloadEpochCounter() { return g_reloadEpoch; }
@@ -202,13 +200,16 @@ std::shared_ptr<FastEvalPlan> buildFastEvalPlan(const CompiledKernel& k) {
     auto plan = std::make_shared<FastEvalPlan>();
     plan->checked = true;
     if (k.uses_grid_coords || k.uses_barriers_or_shared || !k.block_bindings.empty() ||
-        !k.runtime_knobs.empty() || (k.uses_telemetry && k.telemetry_slots > 0) ||
+        (k.uses_telemetry && k.telemetry_slots > 0) || k.probes_compiled ||
+        k.checks_compiled || k.trap_non_finite_compiled ||
         k.cpu_shared_bytes() > 0 || !k.cpu_point_fn().is_valid()) {
         return plan;
     }
-    if (k.has_return_value() && !k.return_type.is_scalar()) {
+    if (k.has_return_value() && k.return_byte_size > 256) {
         return plan;
     }
+    const bool has_knobs = !k.runtime_knobs.empty();
+    const size_t max_arg_slots = has_knobs ? 31u : 32u;
     size_t pc = 0;
     size_t sc = 0;
     for (const auto& p : k.params) {
@@ -218,7 +219,13 @@ std::shared_ptr<FastEvalPlan> buildFastEvalPlan(const CompiledKernel& k) {
         fp.slot_offset = static_cast<uint32_t>(sc);
         if (p.role == ParamRole::Scalar && p.type.is_scalar()) {
             fp.scalar = p.type.scalar;
+            fp.lanes = 1;
             sc += (fp.scalar == ScalarKind::DF32) ? 2 : 1;
+        } else if (p.role == ParamRole::Vector && p.type.is_vector() &&
+                   p.type.dimension >= 2 && p.type.dimension <= 4) {
+            fp.scalar = p.type.scalar;
+            fp.lanes = p.type.dimension;
+            sc += fp.lanes * ((fp.scalar == ScalarKind::DF32) ? 2u : 1u);
         } else if (p.role == ParamRole::Store && p.type.dimension <= 1 && p.element_bytes > 0) {
             fp.is_store = true;
             fp.writable = (p.access != AccessMode::Read);
@@ -227,12 +234,14 @@ std::shared_ptr<FastEvalPlan> buildFastEvalPlan(const CompiledKernel& k) {
         } else {
             return plan;
         }
-        if (sc > 16) return plan;
+        if (sc > max_arg_slots) return plan;
         plan->params[pc++] = fp;
     }
     plan->passed_count = pc;
     plan->total_slots = sc;
+    plan->has_runtime_knobs = has_knobs;
     plan->has_return = k.has_return_value();
+    plan->ret_is_scalar = k.has_return_value() && k.return_type.is_scalar();
     plan->ret_kind = k.return_type.scalar;
     plan->fn_ptr = k.cpu_point_fn().as<void (*)(const uint64_t*, const void*, void*)>();
     plan->eligible = (plan->fn_ptr != nullptr);
@@ -242,7 +251,7 @@ std::shared_ptr<FastEvalPlan> buildFastEvalPlan(const CompiledKernel& k) {
 bool fastPlanIsEligible(const FastEvalPlan& plan) { return plan.eligible; }
 size_t fastPlanParamCount(const FastEvalPlan& plan) { return plan.passed_count; }
 bool isFastScalarParam(const FastEvalPlan& plan, size_t argIdx) {
-    return argIdx < plan.passed_count && !plan.params[argIdx].is_store;
+    return argIdx < plan.passed_count && !plan.params[argIdx].is_store && plan.params[argIdx].lanes == 1;
 }
 
 bool packFastArgIntoSlots(const FastEvalPlan& plan, size_t argIdx, Value v, uint64_t* slots,
@@ -251,7 +260,42 @@ bool packFastArgIntoSlots(const FastEvalPlan& plan, size_t argIdx, Value v, uint
     if (argIdx >= plan.passed_count) return false;
     const FastParam& fp = plan.params[argIdx];
     if (!fp.is_store) {
-        return packFastScalarSlots(fp.scalar, v, slots + fp.slot_offset);
+        if (fp.lanes <= 1) {
+            return packFastScalarSlots(fp.scalar, v, slots + fp.slot_offset);
+        }
+        const uint32_t stride = (fp.scalar == ScalarKind::DF32) ? 2u : 1u;
+        if (ev::isTypedArray(v)) {
+            const auto info = ev::typedArrayInfo(v);
+            if (!info.data) return false;
+            if (fp.scalar == ScalarKind::F32 && info.elementKind == ev::elements::Float32 && info.byteLength == fp.lanes * 4u) {
+                const auto* src = reinterpret_cast<const float*>(info.data);
+                for (uint32_t l = 0; l < fp.lanes; ++l) {
+                    uint32_t u = 0;
+                    std::memcpy(&u, &src[l], 4);
+                    slots[fp.slot_offset + l] = u;
+                }
+                return true;
+            }
+            if (fp.scalar == ScalarKind::F64 && info.elementKind == ev::elements::Float64 && info.byteLength == fp.lanes * 8u) {
+                const auto* src = reinterpret_cast<const double*>(info.data);
+                for (uint32_t l = 0; l < fp.lanes; ++l) {
+                    std::memcpy(&slots[fp.slot_offset + l], &src[l], 8);
+                }
+                return true;
+            }
+            return false;
+        }
+        if (ev::isObject(v)) {
+            const uint32_t n = static_cast<uint32_t>(ev::toDouble(ev::getProperty(v, "length")));
+            if (n != fp.lanes) return false;
+            for (uint32_t l = 0; l < fp.lanes; ++l) {
+                if (!packFastScalarSlots(fp.scalar, ev::getElement(v, l), slots + fp.slot_offset + l * stride)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
     }
     if (auto* bh = static_cast<BufferHandle*>(g_bufferClass.unwrap(v))) {
         if (!bh->buffer || bh->buffer->residency() == BufferResidency::Gpu) return false;
@@ -276,7 +320,10 @@ bool packFastArgIntoSlots(const FastEvalPlan& plan, size_t argIdx, Value v, uint
     return false;
 }
 
-Value evalFastPlanSlots(const FastEvalPlan& plan, const CompiledKernel& k, const uint64_t* slots) {
+Value evalFastPlanSlots(const FastEvalPlan& plan, const CompiledKernel& k, uint64_t* slots) {
+    if (plan.has_runtime_knobs) {
+        slots[plan.total_slots] = reinterpret_cast<uint64_t>(k.runtime_knob_data());
+    }
     const int32_t lx = static_cast<int32_t>(std::max(1u, k.local_size[0]));
     const int32_t ly = static_cast<int32_t>(std::max(1u, k.local_size[1]));
     const int32_t lz = static_cast<int32_t>(std::max(1u, k.local_size[2]));
@@ -285,29 +332,45 @@ Value evalFastPlanSlots(const FastEvalPlan& plan, const CompiledKernel& k, const
         lx, ly, lz, 1, 1, 1,
         nullptr, &fastLoneBarrier, nullptr, nullptr,
     };
-    uint64_t ret = 0;
-    plan.fn_ptr(slots, &ctx, &ret);
-    return plan.has_return ? decodeFastScalar(plan.ret_kind, ret) : ev::undefined();
+    if (!plan.has_return) {
+        uint64_t ret = 0;
+        plan.fn_ptr(slots, &ctx, &ret);
+        return ev::undefined();
+    }
+    if (plan.ret_is_scalar) {
+        uint64_t ret = 0;
+        plan.fn_ptr(slots, &ctx, &ret);
+        return decodeFastScalar(plan.ret_kind, ret);
+    }
+    alignas(16) uint8_t retBuf[256] = {};
+    plan.fn_ptr(slots, &ctx, retBuf);
+    return decodeLeaves(k, retBuf);
 }
 
-bool tryFastEval(KernelHandle& h, std::span<const Value> args, Value& out) {
-    if (!h.kernel || !isPointEvalKernel(*h.kernel) || !h.kernel->cpu_built()) return false;
-    initFastPlan(h);
-    const FastEvalPlan* plan = h.fast_eval.get();
+bool tryFastEvalKernel(const CompiledKernel& k, std::shared_ptr<FastEvalPlan>& planSlot,
+                       std::span<const Value> args, Value& out) {
+    if (!isPointEvalKernel(k) || !k.cpu_built()) return false;
+    if (!planSlot || !planSlot->checked) planSlot = buildFastEvalPlan(k);
+    const FastEvalPlan* plan = planSlot.get();
     if (!plan || !plan->eligible) return false;
     if (args.size() != plan->passed_count) return false;
 
-    uint64_t slots[16]{};
+    uint64_t slots[32]{};
     std::shared_ptr<GpuBuffer> dirtyBufs[16];
     for (size_t i = 0; i < plan->passed_count; ++i) {
         if (!packFastArgIntoSlots(*plan, i, args[i], slots, &dirtyBufs[i])) return false;
     }
 
-    out = evalFastPlanSlots(*plan, *h.kernel, slots);
+    out = evalFastPlanSlots(*plan, k, slots);
     for (size_t i = 0; i < plan->passed_count; ++i) {
         if (dirtyBufs[i]) dirtyBufs[i]->markHostWritten();
     }
     return true;
+}
+
+bool tryFastEval(KernelHandle& h, std::span<const Value> args, Value& out) {
+    if (!h.kernel) return false;
+    return tryFastEvalKernel(*h.kernel, h.fast_eval, args, out);
 }
 
 bool exportKernelAsBronzeNative(const CompiledKernel& k, std::string_view jsPath, std::string* err) {

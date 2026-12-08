@@ -31,7 +31,7 @@ struct BoundClosure {
     std::shared_ptr<FastEvalPlan> fast_plan;
     bool fast_checked = false;
     bool fast_eligible = false;
-    uint64_t pinned_slots[16]{};
+    uint64_t pinned_slots[32]{};
     bool has_cached_slot[16]{};
     std::shared_ptr<GpuBuffer> pinned_writable_bufs[16];
 };
@@ -84,7 +84,7 @@ bool evalFastBound(BoundClosure& closure, const CompiledKernel* k, std::span<con
     const size_t trailing = nparams > closure.slots.size() ? nparams - closure.slots.size() : 0;
     if (callArgs.size() != closure.placeholder_count + trailing) return false;
 
-    uint64_t slots[16]{};
+    uint64_t slots[32]{};
     std::shared_ptr<GpuBuffer> dirtyBufs[16];
     std::memcpy(slots, closure.pinned_slots, sizeof(slots));
 

@@ -360,6 +360,7 @@ struct FnHandle {
     std::shared_ptr<ModuleCell> owner;   // the module it came from
     uint64_t generation = 0;             // the owner's, as last followed
     std::unordered_map<std::string, ConstValue> knobs;   // its own (KernelFn.knobs)
+    std::shared_ptr<FastEvalPlan> fast_eval;
 };
 
 bool buildPointKernelForFn(FnHandle& h, std::string* err);
@@ -384,6 +385,7 @@ FnHandle* fnHandle(Value self) {
     releaseLater(std::exchange(h->module_result, std::move(next.module_result)));
     releaseLater(std::exchange(h->point_result, std::move(next.point_result)));
     h->point_kernel = next.point_kernel;
+    h->fast_eval.reset();
     for (auto& [_, bv] : h->batch_variants) releaseLater(std::move(bv.result));
     h->batch_variants.clear();
     return h;
@@ -514,6 +516,8 @@ Value js_fnEval(Value self, std::span<const Value> args) {
     if (!h || !h->point_kernel) return ev::throwTypeError("KernelFn.eval: invalid receiver");
     const CompiledKernel& k = *h->point_kernel;
     ensureCpuBuilt(k);
+    Value fastOut;
+    if (tryFastEvalKernel(k, h->fast_eval, args, fastOut)) return fastOut;
     if (!k.cpu_point_fn().is_valid()) {
         return ev::throwTypeError("KernelFn.eval: '" + h->fn_name + "' has no CPU build");
     }

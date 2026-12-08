@@ -205,6 +205,7 @@ struct Expr {
         Index,       // receiver[i] or stencil[dx, dy]
         StructLit,   // StructName<Args> { field: val, ... }
         StringLit,   // "label"
+        Borrow,      // &expr or &mut expr
     };
 
     Kind kind = Kind::IntLit;
@@ -228,6 +229,7 @@ struct Expr {
     // Operators
     UnaryOp unary_op = UnaryOp::Neg;
     BinaryOp binary_op = BinaryOp::Add;
+    bool is_mut = false; // For Borrow (`&mut expr`)
 
     // Sub-expressions
     ExprPtr lhs;
@@ -344,6 +346,8 @@ struct ParamDecl {
     std::vector<Attribute> attributes;
     std::string name;
     TypeExprPtr type;
+    bool is_ref = false;
+    bool is_mut_ref = false;
     ExprPtr default_value;
 
     const Attribute* find_attribute(std::string_view attr_name) const noexcept {
