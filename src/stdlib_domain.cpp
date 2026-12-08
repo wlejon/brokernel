@@ -306,6 +306,122 @@ pub fn bce(p: f32, y: f32) -> f32 {
 }
 )BK";
 
+// Physical audio excitation reporting for GPU simulations (`import std::audio;`).
+// Appends listener-culled discrete excitations to `EX` (EX_STRIDE floats each)
+// and folds small, far, or overflowed excitations into 128 fixed-point spatial
+// cluster buckets inside `EXC` so acoustic energy is always conserved.
+constexpr const char* kStdAudioSource = R"BK(
+module audio;
+
+pub const IMPACT: i32 = 0;
+pub const SLIDE: i32 = 1;
+pub const ROLL: i32 = 2;
+pub const FRACTURE: i32 = 3;
+pub const BLAST: i32 = 4;
+
+pub const EX_STRIDE: i32 = 8;
+pub const EXC_HEADER: i32 = 16;
+pub const CLUSTER_BUCKETS: i32 = 128;
+pub const CLUSTER_STRIDE: i32 = 8;
+
+pub fn listener_pos(EXC: rw_store<i32, 1>) -> vec3<f32> {
+    return vec3<f32>(
+        bitcast<f32>(EXC[2]),
+        bitcast<f32>(EXC[3]),
+        bitcast<f32>(EXC[4])
+    );
+}
+
+pub fn audibility(EXC: rw_store<i32, 1>, magnitude: f32, point: vec3<f32>, size: f32) -> f32 {
+    let l: vec3<f32> = listener_pos(EXC);
+    let dx: f32 = point.x - l.x;
+    let dy: f32 = point.y - l.y;
+    let dz: f32 = point.z - l.z;
+    let dist: f32 = sqrt(dx * dx + dy * dy + dz * dz);
+    let ref_d: f32 = max(1.0, size * 2.5);
+    return magnitude * ref_d / max(ref_d, dist);
+}
+
+pub fn cluster_bucket_index(point: vec3<f32>, cell_size: f32, mat: i32) -> i32 {
+    let cs: f32 = max(cell_size, 1.0);
+    let cx: i32 = i32(floor(point.x / cs));
+    let cy: i32 = i32(floor(point.y / cs));
+    let cz: i32 = i32(floor(point.z / cs));
+    let h: i32 = cx * 73856093 ^ cy * 19349663 ^ cz * 83492791 ^ mat * 265443576;
+    return h & 127;
+}
+
+pub fn fold_cluster(EXC: rw_store<i32, 1>, mat: i32, magnitude: f32, point: vec3<f32>, size: f32) {
+    let mag: f32 = clamp(magnitude, 0.0, 50.0);
+    if mag <= 0.0 {
+        return;
+    }
+    let cs: f32 = bitcast<f32>(EXC[5]);
+    let b: i32 = cluster_bucket_index(point, cs, mat);
+    let base: i32 = EXC_HEADER + b * CLUSTER_STRIDE;
+    let l: vec3<f32> = listener_pos(EXC);
+    let w: f32 = clamp(mag, 0.01, 10.0);
+    let w_q: i32 = max(1, i32(w * 100.0 + 0.5));
+    let e_q: i32 = max(1, i32(mag * 1000.0 + 0.5));
+    let dx_q: i32 = i32(clamp((point.x - l.x) * w, -25000.0, 25000.0) * 8.0);
+    let dy_q: i32 = i32(clamp((point.y - l.y) * w, -25000.0, 25000.0) * 8.0);
+    let dz_q: i32 = i32(clamp((point.z - l.z) * w, -25000.0, 25000.0) * 8.0);
+    let sz_q: i32 = max(1, i32(clamp(max(size, 0.05) * w, 0.0, 5000.0) * 100.0 + 0.5));
+    EXC.atomic_add(base + 0, 1);
+    EXC.atomic_add(base + 1, e_q);
+    EXC.atomic_add(base + 2, dx_q);
+    EXC.atomic_add(base + 3, dy_q);
+    EXC.atomic_add(base + 4, dz_q);
+    EXC.atomic_add(base + 5, sz_q);
+    EXC[base + 6] = mat;
+    EXC.atomic_add(base + 7, w_q);
+    EXC.atomic_add(9, 1);
+}
+
+pub fn excite(
+    EX: rw_store<f32, 1>,
+    EXC: rw_store<i32, 1>,
+    body: i32,
+    sim_time: f32,
+    kind: i32,
+    magnitude: f32,
+    point: vec3<f32>,
+    size: f32 = 1.0,
+    mat: i32 = 0
+) {
+    if magnitude <= 0.0 {
+        return;
+    }
+    EXC.atomic_add(8, 1);
+    let aud: f32 = audibility(EXC, magnitude, point, size);
+    let min_aud: f32 = bitcast<f32>(EXC[6]);
+    if aud < min_aud {
+        return;
+    }
+    let small_thresh: f32 = bitcast<f32>(EXC[7]);
+    if kind != BLAST && aud < small_thresh {
+        fold_cluster(EXC, mat, magnitude, point, size);
+        return;
+    }
+    let cap: i32 = EXC[1];
+    let slot: i32 = EXC.atomic_add(0, 1);
+    if slot >= cap {
+        fold_cluster(EXC, mat, magnitude, point, size);
+        return;
+    }
+    let o: i32 = slot * EX_STRIDE;
+    let packed: i32 = (mat << 8) | (kind & 255);
+    EX[o + 0] = point.x;
+    EX[o + 1] = point.y;
+    EX[o + 2] = point.z;
+    EX[o + 3] = size;
+    EX[o + 4] = magnitude;
+    EX[o + 5] = sim_time;
+    EX[o + 6] = bitcast<f32>(body);
+    EX[o + 7] = bitcast<f32>(packed);
+}
+)BK";
+
 } // namespace
 
 void ModuleRegistry::register_domain_builtin_modules() {
@@ -320,6 +436,9 @@ void ModuleRegistry::register_domain_builtin_modules() {
 
     register_module("fuzzy", kStdFuzzySource, "<builtin:fuzzy.bk>");
     aliases_["std::fuzzy"] = "fuzzy";
+
+    register_module("audio", kStdAudioSource, "<builtin:audio.bk>");
+    aliases_["std::audio"] = "audio";
 }
 
 } // namespace brokernel

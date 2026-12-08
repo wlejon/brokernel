@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #define CHECK(cond)                                                                                \
@@ -141,11 +142,75 @@ fn k_step(px: f32, py: f32) -> f32 {
     CHECK(approx(ks->eval_f32({brokernel::KernelArg(1.5f), brokernel::KernelArg(0.0f)}), 0.0f, 1e-4f));
 }
 
+void test_audio_module() {
+    const char* src = R"bk(
+import std::audio;
+
+@kernel @grid(1)
+fn k_emit(g: grid<1>, EX: rw_store<f32, 1>, EXC: rw_store<i32, 1>, n: i32) {
+    let i: i32 = g.x();
+    if i >= n {
+        return;
+    }
+    let dist: f32 = (i < 4) ? 2.0 : 80.0;
+    let mag: f32 = (i < 4) ? 1.2 : 0.08;
+    let sz: f32 = (i < 4) ? 1.5 : 0.4;
+    let p: vec3<f32> = vec3<f32>(dist, 1.0, 0.0);
+    audio::excite(EX, EXC, 100 + i, 1.25, audio::IMPACT, mag, p, sz, 2);
+}
+)bk";
+
+    brokernel::Compiler comp;
+    auto res = comp.compile_source(src, "audio_test.bk");
+    if (!res.ok) std::fprintf(stderr, "%s\n", res.error_message().c_str());
+    CHECK(res.ok);
+
+    const auto* ke = res.find_kernel("k_emit");
+    CHECK(ke != nullptr && !ke->spirv.words.empty());
+
+    auto fbits = [](float f) -> int32_t {
+        int32_t i = 0;
+        std::memcpy(&i, &f, sizeof(i));
+        return i;
+    };
+
+    const int32_t kCap = 3; // Force 1 of the 4 loud items to overflow into clusters too.
+    std::vector<float> ex(static_cast<size_t>(kCap * 8), 0.0f);
+    std::vector<int32_t> exc(16 + 128 * 8, 0);
+    exc[1] = kCap;
+    exc[2] = fbits(0.0f);
+    exc[3] = fbits(0.0f);
+    exc[4] = fbits(0.0f);
+    exc[5] = fbits(12.0f);   // cell size
+    exc[6] = fbits(0.0001f); // min audible
+    exc[7] = fbits(0.05f);   // small threshold (far items fold to cluster)
+
+    CHECK(ke->dispatch_cpu(
+        brokernel::GridShape(16),
+        {brokernel::KernelArg::store(ex), brokernel::KernelArg::store(exc), brokernel::KernelArg(16)},
+        nullptr, nullptr));
+
+    CHECK(exc[8] == 16); // totalSubmitted
+    CHECK(exc[0] >= kCap); // discrete slot counter hit/exceeded cap
+    CHECK(exc[9] == 13); // 12 far small + 1 loud overflow folded into clusters
+
+    int32_t clusterCount = 0;
+    int32_t clusterEnergy = 0;
+    for (int b = 0; b < 128; ++b) {
+        const int base = 16 + b * 8;
+        clusterCount += exc[base + 0];
+        clusterEnergy += exc[base + 1];
+    }
+    CHECK(clusterCount == 13);
+    CHECK(clusterEnergy > 1000); // > 1.0 total energy conserved in clusters
+}
+
 } // namespace
 
 int main() {
     test_dsp_module();
     test_image_module();
     test_sim_module();
+    test_audio_module();
     return 0;
 }
