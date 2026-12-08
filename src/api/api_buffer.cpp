@@ -57,6 +57,7 @@ public:
         data_.reset();
         bytes_ = 0;
     }
+    bool isDestroyed() const override { return !data_; }
 
     const std::shared_ptr<std::vector<uint8_t>>& backing() const { return data_; }
 
@@ -149,6 +150,7 @@ public:
         host_.reset();
         bytes_ = 0;
     }
+    bool isDestroyed() const override { return !gpu_ || !host_; }
 
     const std::shared_ptr<std::vector<uint8_t>>& backing() const { return host_; }
 

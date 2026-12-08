@@ -37,7 +37,24 @@ struct BoundClosure {
     uint64_t pinned_slots[32]{};
     bool has_cached_slot[16]{};
     std::shared_ptr<GpuBuffer> pinned_writable_bufs[16];
+
+    // Cached SIMD point-batch state for boundFn.evalBatch(coords, out?).
+    bool batch_checked = false;
+    uint32_t batch_arity = 0;
+    uint32_t batch_lanes = 1;
+    size_t batch_coord_passed[3]{0, 0, 0};
+    CompiledKernel::PointBatchFn batch_fn = nullptr;
 };
+
+uint32_t kernelParamIndexForPassed(const CompiledKernel& k, size_t passedIdx) {
+    size_t seen = 0;
+    for (size_t i = 0; i < k.params.size(); ++i) {
+        if (!isPassed(k.params[i])) continue;
+        if (seen == passedIdx) return static_cast<uint32_t>(i);
+        ++seen;
+    }
+    return UINT32_MAX;
+}
 
 std::mutex g_fieldExportMu;
 std::vector<brass::codegen::KernelFunction> g_fieldExportTrampolines;
@@ -77,6 +94,10 @@ void refreshFastBoundPlan(BoundClosure& closure, const CompiledKernel* k) {
     closure.fast_checked = true;
     closure.fast_eligible = false;
     closure.fast_plan.reset();
+    closure.batch_checked = false;
+    closure.batch_arity = 0;
+    closure.batch_lanes = 1;
+    closure.batch_fn = nullptr;
     for (size_t i = 0; i < 16; ++i) {
         closure.has_cached_slot[i] = false;
         closure.pinned_writable_bufs[i].reset();
@@ -202,6 +223,158 @@ Value invokeBound(BoundClosure& closure, std::span<const Value> callArgs) {
     return evalResolvedKernel(*kh, merged, "Kernel.bind");
 }
 
+void ensureBoundBatchPlan(BoundClosure& closure, const CompiledKernel* k) {
+    if (!closure.fast_eligible || !closure.fast_plan || closure.fast_kernel != k) {
+        refreshFastBoundPlan(closure, k);
+    }
+    if (closure.batch_checked) return;
+    closure.batch_checked = true;
+    if (!closure.fast_eligible || !closure.fast_plan || !fastPlanHasScalarReturn(*closure.fast_plan)) return;
+
+    const FastEvalPlan& plan = *closure.fast_plan;
+    const size_t nparams = fastPlanParamCount(plan);
+    uint32_t arity = 0;
+    uint32_t kernelCoords[3]{0, 0, 0};
+    for (size_t i = 0; i < nparams; ++i) {
+        const bool isPinned = (i < closure.slots.size()) && closure.slots[i].pinned;
+        if (isPinned) continue;
+        if (!fastParamScalarCoord(plan, i) || arity >= 3) return;
+        const uint32_t ki = kernelParamIndexForPassed(*k, i);
+        if (ki == UINT32_MAX) return;
+        closure.batch_coord_passed[arity] = i;
+        kernelCoords[arity] = ki;
+        ++arity;
+    }
+    if (arity != 2 && arity != 3) return;
+    closure.batch_arity = arity;
+    k->ensure_cpu_point_batch(arity, kernelCoords, closure.batch_fn, closure.batch_lanes, nullptr);
+}
+
+Value evalBoundBatch(BoundClosure& closure, std::span<const Value> args) {
+    if (args.empty() || !ev::isTypedArray(args[0])) {
+        return ev::throwTypeError("boundKernel.evalBatch: expected Float64Array or Float32Array coords");
+    }
+    const CompiledKernel* k = nullptr;
+    if (closure.is_fn) {
+        auto sp = unwrapFnPointKernelShared(closure.target.get());
+        if (!sp) return ev::throwTypeError("boundKernel.evalBatch: target KernelFn is invalid");
+        if (!sp->uses_grid_coords && !sp->cpu_built()) ensureCpuBuilt(*sp);
+        k = sp.get();
+        ensureBoundBatchPlan(closure, k);
+    } else {
+        KernelHandle* kh = kernelHandle(closure.target.get());
+        if (!kh || !kh->kernel) return ev::throwTypeError("boundKernel.evalBatch: target Kernel is invalid");
+        k = kh->kernel.get();
+        if (!isPointEvalKernel(*k)) {
+            return ev::throwTypeError("boundKernel.evalBatch: target kernel must be a point kernel");
+        }
+        if (!k->cpu_built()) ensureCpuBuilt(*k);
+        ensureBoundBatchPlan(closure, k);
+    }
+
+    if (!closure.fast_eligible || !closure.fast_plan || (closure.batch_arity != 2 && closure.batch_arity != 3)) {
+        return ev::throwTypeError("boundKernel.evalBatch: bound kernel must have 2 or 3 unbound scalar coordinates and return a scalar");
+    }
+
+    const auto inInfo = ev::typedArrayInfo(args[0]);
+    const bool inF64 = (inInfo.elementKind == ev::elements::Float64);
+    const bool inF32 = (inInfo.elementKind == ev::elements::Float32);
+    if (!inF64 && !inF32) {
+        return ev::throwTypeError("boundKernel.evalBatch: coords must be Float64Array or Float32Array");
+    }
+    const size_t inElemBytes = inF64 ? 8u : 4u;
+    const size_t inElems = inInfo.byteLength / inElemBytes;
+    const uint32_t arity = closure.batch_arity;
+    if (inElems % arity != 0) {
+        return ev::throwRangeError("boundKernel.evalBatch: coords length must be a multiple of " + std::to_string(arity));
+    }
+    const size_t count = inElems / arity;
+
+    ev::Persistent outVal;
+    if (args.size() > 1 && !ev::isUndefined(args[1])) {
+        if (!ev::isTypedArray(args[1])) {
+            return ev::throwTypeError("boundKernel.evalBatch: out must be Float64Array or Float32Array");
+        }
+        outVal.set(args[1]);
+    } else {
+        outVal.set(ev::createTypedArray(ev::elements::Float64, static_cast<uint32_t>(count)));
+    }
+    const auto outInfo = ev::typedArrayInfo(outVal.get());
+    const bool outF64 = (outInfo.elementKind == ev::elements::Float64);
+    const bool outF32 = (outInfo.elementKind == ev::elements::Float32);
+    if (!outF64 && !outF32) {
+        return ev::throwTypeError("boundKernel.evalBatch: out must be Float64Array or Float32Array");
+    }
+    const size_t outCap = outInfo.byteLength / (outF64 ? 8u : 4u);
+    if (outCap < count) {
+        return ev::throwRangeError("boundKernel.evalBatch: out typed array too small");
+    }
+    if (count == 0) return outVal.get();
+
+    const FastEvalPlan& plan = *closure.fast_plan;
+    const size_t nparams = fastPlanParamCount(plan);
+    uint64_t slots[32]{};
+    std::shared_ptr<GpuBuffer> dirtyBufs[16];
+    std::memcpy(slots, closure.pinned_slots, sizeof(slots));
+    for (size_t i = 0; i < closure.slots.size(); ++i) {
+        if (!closure.slots[i].pinned) continue;
+        if (!closure.has_cached_slot[i]) {
+            if (!packFastArgIntoSlots(plan, i, closure.slots[i].value.get(), slots, &dirtyBufs[i])) {
+                return ev::throwTypeError("boundKernel.evalBatch: failed to pack bound argument");
+            }
+        } else if (closure.pinned_writable_bufs[i]) {
+            dirtyBufs[i] = closure.pinned_writable_bufs[i];
+        }
+    }
+    if (!k->runtime_knobs.empty()) {
+        slots[fastPlanTotalSlots(plan)] = reinterpret_cast<uint64_t>(k->runtime_knob_data());
+    }
+
+    // Re-query typed array pointers after potential allocation of outVal.
+    const auto inNow = ev::typedArrayInfo(args[0]);
+    const auto outNow = ev::typedArrayInfo(outVal.get());
+
+    std::vector<double> tmpIn;
+    const double* coordsPtr = nullptr;
+    if (inF64) {
+        coordsPtr = reinterpret_cast<const double*>(inNow.data);
+    } else {
+        tmpIn.resize(inElems);
+        const auto* src = reinterpret_cast<const float*>(inNow.data);
+        for (size_t i = 0; i < inElems; ++i) tmpIn[i] = static_cast<double>(src[i]);
+        coordsPtr = tmpIn.data();
+    }
+
+    std::vector<double> tmpOut;
+    double* dstPtr = nullptr;
+    if (outF64) {
+        dstPtr = reinterpret_cast<double*>(outNow.data);
+    } else {
+        tmpOut.resize(count);
+        dstPtr = tmpOut.data();
+    }
+
+    if (closure.batch_fn) {
+        closure.batch_fn(slots, coordsPtr, static_cast<int32_t>(count), dstPtr);
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            for (uint32_t c = 0; c < arity; ++c) {
+                packFastCoordDouble(plan, closure.batch_coord_passed[c], coordsPtr[i * arity + c], slots);
+            }
+            dstPtr[i] = evalFastPlanToDouble(plan, *k, slots);
+        }
+    }
+
+    if (outF32) {
+        auto* dst32 = reinterpret_cast<float*>(outNow.data);
+        for (size_t i = 0; i < count; ++i) dst32[i] = static_cast<float>(dstPtr[i]);
+    }
+    for (size_t i = 0; i < nparams; ++i) {
+        if (dirtyBufs[i]) dirtyBufs[i]->markHostWritten();
+    }
+    return outVal.get();
+}
+
 Value makeBoundFunction(bool isFn, Value target, std::span<const Value> boundArgs) {
     if (isFn) {
         if (!unwrapFnPointKernelShared(target)) {
@@ -229,14 +402,21 @@ Value makeBoundFunction(bool isFn, Value target, std::span<const Value> boundArg
 
     uint32_t arity = static_cast<uint32_t>(closure->placeholder_count);
     const uint64_t boundId = registerBoundClosure(closure);
-    Value fnVal = ev::makeFunction(
+    ev::Persistent fnVal(ev::makeFunction(
         [closure](Value, std::span<const Value> callArgs) -> Value {
             return invokeBound(*closure, callArgs);
         },
         arity,
-        isFn ? "boundKernelFn" : "boundKernel");
-    ev::setProperty(fnVal, "__bkBoundId", ev::fromDouble(static_cast<double>(boundId)));
-    return fnVal;
+        isFn ? "boundKernelFn" : "boundKernel"));
+    ev::Persistent evalBatchFn(ev::makeFunction(
+        [closure](Value, std::span<const Value> callArgs) -> Value {
+            return evalBoundBatch(*closure, callArgs);
+        },
+        2,
+        "evalBatch"));
+    fnVal.set(ev::setProperty(fnVal.get(), "__bkBoundId", ev::fromDouble(static_cast<double>(boundId))));
+    fnVal.set(ev::setProperty(fnVal.get(), "evalBatch", evalBatchFn.get()));
+    return fnVal.get();
 }
 
 Value js_structViewExportFieldNative(Value self, std::span<const Value> args) {
@@ -389,8 +569,11 @@ public:
     uint64_t base_slots[32]{};
     std::vector<std::vector<uint8_t>> owned_stores;
     std::vector<std::shared_ptr<GpuBuffer>> pinned_buffers;
+    CompiledKernel::PointBatchFn batch_fn = nullptr;
+    uint32_t batch_lanes = 1;
 
     uint32_t arity() const noexcept override { return coord_arity; }
+    uint32_t simdLanes() const noexcept override { return batch_lanes; }
 
     double eval2(double x, double z) const noexcept override {
         uint64_t slots[32];
@@ -411,6 +594,10 @@ public:
 
     void evalBatch2(const double* xz, size_t count, double* out) const noexcept override {
         if (!xz || !out || count == 0) return;
+        if (batch_fn) {
+            batch_fn(base_slots, xz, static_cast<int32_t>(count), out);
+            return;
+        }
         uint64_t slots[32];
         std::memcpy(slots, base_slots, sizeof(slots));
         for (size_t i = 0; i < count; ++i) {
@@ -422,6 +609,10 @@ public:
 
     void evalBatch3(const double* xyz, size_t count, double* out) const noexcept override {
         if (!xyz || !out || count == 0) return;
+        if (batch_fn) {
+            batch_fn(base_slots, xyz, static_cast<int32_t>(count), out);
+            return;
+        }
         uint64_t slots[32];
         std::memcpy(slots, base_slots, sizeof(slots));
         for (size_t i = 0; i < count; ++i) {
@@ -579,6 +770,19 @@ std::shared_ptr<CpuPointSampler> pointSamplerOf(Value kernelOrBound,
     if (sampler->coord_arity != 2 && sampler->coord_arity != 3) {
         return fail("pointSamplerOf: expected 2 or 3 unbound coordinate parameters, got " +
                     std::to_string(sampler->coord_arity));
+    }
+    if (!k->runtime_knobs.empty()) {
+        sampler->base_slots[fastPlanTotalSlots(*sampler->plan)] =
+            reinterpret_cast<uint64_t>(k->runtime_knob_data());
+    }
+    uint32_t kernelCoords[3]{0, 0, 0};
+    bool mappedCoords = true;
+    for (uint32_t c = 0; c < sampler->coord_arity; ++c) {
+        kernelCoords[c] = kernelParamIndexForPassed(*k, sampler->coord_indices[c]);
+        if (kernelCoords[c] == UINT32_MAX) mappedCoords = false;
+    }
+    if (mappedCoords) {
+        k->ensure_cpu_point_batch(sampler->coord_arity, kernelCoords, sampler->batch_fn, sampler->batch_lanes, nullptr);
     }
     return sampler;
 }

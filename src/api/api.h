@@ -121,6 +121,8 @@ public:
     }
     /// Release the buffer's GPU memory once in-flight work finishes.
     virtual void destroy() {}
+    /// True once destroy() has been called and the backing memory released.
+    virtual bool isDestroyed() const { return false; }
 };
 
 /// Driver-level executable statistics for a compiled pipeline stage.
@@ -140,6 +142,31 @@ class GpuProgram {
 public:
     virtual ~GpuProgram() = default;
     virtual std::vector<ExecutableStats> executableStats() { return {}; }
+};
+
+/// One step recorded into a bro.kernel.record() GPU command graph.
+struct GpuGraphStep {
+    enum class Kind : uint8_t { Dispatch, DispatchCounted, Write };
+    Kind kind = Kind::Dispatch;
+    std::shared_ptr<GpuProgram> program;
+    std::shared_ptr<const CompiledKernel> kernel;
+    std::shared_ptr<GpuLaunch> launch;
+    std::shared_ptr<GpuBuffer> targetBuffer;
+    size_t byteOffset = 0;
+    std::vector<uint8_t> writeBytes;
+};
+
+/// Optional device-compiled GPU graph (pre-packed push constants and barriers).
+class GpuCompiledGraph {
+public:
+    virtual ~GpuCompiledGraph() = default;
+    /// Patch a scalar argument inside step `stepIndex` at `launchArgIndex`.
+    /// `argKind` matches brass::gpu::VulkanArg::Kind numeric order:
+    /// 0=I32, 1=U32, 2=I64, 3=U64, 4=F32, 5=F64.
+    virtual void patchScalar(uint32_t stepIndex, uint32_t launchArgIndex, uint8_t argKind, uint64_t rawBits) {
+        (void)stepIndex; (void)launchArgIndex; (void)argKind; (void)rawBits;
+    }
+    virtual bool execute(bool flushBatch, std::string* err) = 0;
 };
 
 /// The host's GPU device: what bro.kernel's GPU half runs on. Its work runs
@@ -183,6 +210,12 @@ public:
         return createBuffer(bytes, err);
     }
     virtual void releaseScratchBuffer(std::shared_ptr<GpuBuffer> buf) { (void)buf; }
+    /// Optional compiled GPU graph replay (null => default step-by-step replay).
+    virtual std::shared_ptr<GpuCompiledGraph> compileGraph(std::span<const GpuGraphStep> steps,
+                                                           std::string* err = nullptr) {
+        (void)steps; (void)err;
+        return nullptr;
+    }
 };
 
 /// The device the current thread's realms dispatch on (null: none). Set it
@@ -209,6 +242,17 @@ std::shared_ptr<GpuBuffer> bufferOf(bronze::Value v);
 /// it owns, say), in the current realm; undefined for null.
 bronze::Value bufferValue(std::shared_ptr<GpuBuffer> buffer);
 
+/// True when `v` is a `KernelGraph` created by `bro.kernel.record(...)`.
+bool isKernelGraph(bronze::Value v);
+
+/// Replays a `KernelGraph` (optionally patching scalar parameters from `params`).
+/// When `flushBatch` is false, dispatches into an already-open host stream (e.g.
+/// `bro.kernel.background`).
+bool runKernelGraph(bronze::Value graph,
+                    std::optional<bronze::Value> params,
+                    bool flushBatch,
+                    std::string* err);
+
 /// Thread-safe, zero-JS-VM native evaluator for a @cpu point kernel or
 /// `kernel.bind(...)` / `fn.bind(...)` closure taking 2 `(x, z)` or 3 `(x, y, z)`
 /// unbound scalar coordinates and returning a scalar number.
@@ -217,6 +261,8 @@ public:
     virtual ~CpuPointSampler() = default;
     /// Number of unbound coordinate slots (2 or 3).
     virtual uint32_t arity() const noexcept = 0;
+    /// SIMD lane width used by evalBatch2/evalBatch3 (8 or 4 on AVX2/NEON, 1 if scalar).
+    virtual uint32_t simdLanes() const noexcept { return 1; }
     virtual double eval2(double x, double z) const noexcept = 0;
     virtual double eval3(double x, double y, double z) const noexcept = 0;
     virtual void evalBatch2(const double* xz, size_t count, double* out) const noexcept = 0;

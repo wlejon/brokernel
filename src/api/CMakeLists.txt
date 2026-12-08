@@ -6,6 +6,7 @@ add_library(brokernel_api STATIC
     api_fast.cpp
     api_bind.cpp
     api_batch.cpp
+    api_graph.cpp
     api_fn.cpp
     api_knobs.cpp
     api_modules.cpp

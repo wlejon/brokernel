@@ -40,6 +40,11 @@ std::function<MslArtifact(std::string* err)> msl_variant_builder(const CompileRe
 
 // A CPU build with the code generator's options for `opts`, nothing lowered.
 std::shared_ptr<CompiledKernel::CpuBuild> new_cpu_build(const CompileOptions& opts);
+void install_point_batch_builder(CompiledKernel::CpuBuild& cpu,
+                                 std::shared_ptr<const CheckedModule> checked,
+                                 const CheckedFunction* fn,
+                                 std::vector<KernelParamInfo> block_bindings,
+                                 std::vector<std::string> check_labels);
 
 // Appends GPU runtime `@knob` leaf arguments to `vk_args` (runtime_knobs.cpp).
 void append_gpu_runtime_knob_args(const CompiledKernel& k, std::vector<brass::gpu::VulkanArg>& vk_args);

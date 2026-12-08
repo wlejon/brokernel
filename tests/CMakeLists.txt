@@ -72,9 +72,14 @@ add_test(NAME test_c_api COMMAND test_c_api)
 if(TARGET brokernel_api)
     brokernel_add_test(test_kernel_api)
     target_link_libraries(test_kernel_api PRIVATE brokernel_api)
+    brokernel_add_test(test_kernel_graph_simd)
+    target_link_libraries(test_kernel_graph_simd PRIVATE brokernel_api)
     if(WIN32)
         add_custom_command(TARGET test_kernel_api POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:test_kernel_api> $<TARGET_FILE_DIR:test_kernel_api>
+            COMMAND_EXPAND_LISTS)
+        add_custom_command(TARGET test_kernel_graph_simd POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:test_kernel_graph_simd> $<TARGET_FILE_DIR:test_kernel_graph_simd>
             COMMAND_EXPAND_LISTS)
     endif()
 endif()

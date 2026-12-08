@@ -77,6 +77,7 @@ set(BROKERNEL_SOURCES
     src/sema_quad.cpp
     src/lowering_mir.cpp
     src/lowering_cpu.cpp
+    src/lowering_point_batch.cpp
     src/lowering_expr.cpp
     src/lowering_calls.cpp
     src/lowering_math.cpp

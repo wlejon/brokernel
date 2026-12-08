@@ -416,6 +416,9 @@ CompileResult Compiler::compile_uncached(
                         lower_kernel_direct_cpu_mir(*checked, *fn, out_mod, out_entry, &out_err);
                     };
                 }
+                if (!fn->uses_barriers_or_shared && !fn->uses_grid_coords && !fn->return_type.is_void()) {
+                    detail::install_point_batch_builder(*cpu, checked, fn, lowered.block_bindings, ck.check_labels);
+                }
                 ck.cpu_ = std::move(cpu);
             }
             ck.code_hash = detail::code_hash(ck);

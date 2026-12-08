@@ -92,7 +92,7 @@ Value js_run(Value self, std::span<const Value> args) {
 // returns a value returns a new KernelBuffer of one value per cell.
 // (`counts`: the buffer a counted dispatch reads its thread-group counts
 // from, at `offset`; null for a dispatch over the whole grid.)
-Value dispatchKernel(Value self, std::span<const Value> args, GpuBuffer* counts, size_t offset, const std::string& what) {
+Value dispatchKernel(Value self, std::span<const Value> args, std::shared_ptr<GpuBuffer> counts, size_t offset, const std::string& what) {
     KernelHandle* h = kernelHandle(self);
     if (!h) return ev::throwTypeError(what + ": invalid receiver");
     const CompiledKernel& k = *h->kernel;
@@ -108,6 +108,18 @@ Value dispatchKernel(Value self, std::span<const Value> args, GpuBuffer* counts,
     if (!h->program) {
         h->program = t_device->createProgram(k, &err);
         if (!h->program) return ev::throwError(what + ": " + err);
+    }
+    if (isRecordingGraph()) {
+        if (k.has_return_value()) {
+            return ev::throwTypeError(what + ": value-returning kernels cannot be recorded in bro.kernel.record; write into a store parameter");
+        }
+        auto launch = std::make_shared<GpuLaunch>();
+        if (!k.gpu_launch(shape, pack.gpuArgs(), 0, *launch, &err)) {
+            return ev::throwError(what + ": " + err);
+        }
+        recordGraphDispatch(*h, std::move(launch), std::move(counts), offset,
+                            pack.buffers(), pack.writeBuffers(), pack.graphScalars());
+        return ev::undefined();
     }
     std::shared_ptr<GpuBuffer> returns;
     if (const size_t bytes = k.gpu_return_bytes(shape)) {
@@ -161,19 +173,26 @@ Value js_dispatchCounted(Value self, std::span<const Value> args) {
     if (offset % 4 != 0 || offset + 12 > bh->buffer->bytes()) {
         return ev::throwRangeError(what + ": three u32 at a multiple of 4 inside counts");
     }
-    return dispatchKernel(self, args.subspan(2), bh->buffer.get(), offset, what);
+    return dispatchKernel(self, args.subspan(2), bh->buffer, offset, what);
 }
 
 // buffer.write(source, byteOffset = 0): `source`'s bytes (a typed array),
 // copied now, written after every dispatch so far.
 Value js_bufferWrite(Value self, std::span<const Value> args) {
-    GpuBuffer* b = unwrapBuffer(self, "KernelBuffer.write");
+    auto* bh = static_cast<BufferHandle*>(g_bufferClass.unwrap(self));
+    if (!bh) return ev::throwTypeError("KernelBuffer.write: invalid receiver");
+    if (!bh->buffer) return ev::throwError("KernelBuffer.write: the KernelBuffer has been destroyed");
+    GpuBuffer* b = bh->buffer.get();
     if (args.empty() || !ev::isTypedArray(args[0])) return ev::throwTypeError("KernelBuffer.write: the source is a typed array");
     const size_t offset = offsetArg(args, 1, "KernelBuffer.write");
     const auto info = ev::typedArrayInfo(args[0]);
     if (offset > b->bytes() || info.byteLength > b->bytes() - offset) {
         return ev::throwRangeError("KernelBuffer.write: " + std::to_string(info.byteLength) + " byte(s) at " +
                                    std::to_string(offset) + " do not fit its " + std::to_string(b->bytes()));
+    }
+    if (isRecordingGraph()) {
+        recordGraphWrite(bh->buffer, offset, info.data, info.byteLength);
+        return ev::undefined();
     }
     std::string err;
     if (!b->write(offset, info.data, info.byteLength, &err)) return ev::throwError("KernelBuffer.write: " + err);
@@ -183,6 +202,9 @@ Value js_bufferWrite(Value self, std::span<const Value> args) {
 // buffer.read(target, byteOffset = 0): fills `target` (a typed array) with
 // the bytes at byteOffset, after every dispatch so far; returns it.
 Value js_bufferRead(Value self, std::span<const Value> args) {
+    if (isRecordingGraph()) {
+        return ev::throwTypeError("KernelBuffer.read: cannot read back buffers while recording a KernelGraph");
+    }
     GpuBuffer* b = unwrapBuffer(self, "KernelBuffer.read");
     if (args.empty() || !ev::isTypedArray(args[0])) return ev::throwTypeError("KernelBuffer.read: the target is a typed array");
     const size_t offset = offsetArg(args, 1, "KernelBuffer.read");
@@ -199,6 +221,9 @@ Value js_bufferRead(Value self, std::span<const Value> args) {
 // buffer.readLater(byteOffset = 0, byteLength = rest): a KernelReadback of
 // those bytes after every dispatch so far, made without waiting for the GPU.
 Value js_bufferReadLater(Value self, std::span<const Value> args) {
+    if (isRecordingGraph()) {
+        return ev::throwTypeError("KernelBuffer.readLater: cannot read back buffers while recording a KernelGraph");
+    }
     GpuBuffer* b = unwrapBuffer(self, "KernelBuffer.readLater");
     const size_t offset = offsetArg(args, 0, "KernelBuffer.readLater");
     if (offset > b->bytes()) {
@@ -839,6 +864,7 @@ void installKernel() {
     g_readbackClass.install("KernelReadback", 0, nullptr, decorateReadback, /*global=*/false);
     g_fnClass.install("KernelFn", 0, nullptr, decorateFnClass, /*global=*/false);
     installBufferClasses();
+    installGraphClasses();
     ev::Persistent kernelObj(ensureBroKernel());
     ev::ObjectBuilder b(kernelObj.get());
     b.set("available", true);
@@ -852,6 +878,7 @@ void installKernel() {
     decorateAsync(b);
     installAsyncRealmHook();
     b.def("createBuffer", 1, js_createBuffer);
+    decorateBroKernelGraph(b);
     decorateBroKernelExtras(b);
 }
 

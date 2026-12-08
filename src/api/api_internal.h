@@ -26,6 +26,17 @@ extern ev::HostClass g_kernelClass;
 extern ev::HostClass g_bufferClass;
 extern ev::HostClass g_fnClass;
 
+bool isRecordingGraph();
+bool tryUnwrapGraphScalar(Value v, uint32_t& outScalarId, double& outInitialValue);
+void installGraphClasses();
+void decorateBroKernelGraph(ev::ObjectBuilder& b);
+
+struct RecordedScalarRef {
+    uint32_t scalarId = 0;
+    size_t passedIndex = 0;
+    ScalarKind scalarKind = ScalarKind::F32;
+};
+
 // A compiled module as its handles share it: bro.kernel.reload() replaces
 // `result` and counts `generation` up, and every Kernel and KernelFn taken
 // from it follows at its next use.
@@ -178,10 +189,17 @@ public:
                     stores_.push_back(i);
                 }
             } else if (p.role == ParamRole::Scalar) {
-                if (!ev::isNumber(v) && !ev::isBigInt(v) && !ev::isBool(v)) {
-                    ev::throwTypeError(what + ": '" + p.name + "' takes a number");
+                uint32_t scalarId = 0;
+                double initVal = 0.0;
+                if (gpu && isRecordingGraph() && tryUnwrapGraphScalar(v, scalarId, initVal)) {
+                    args_[i] = scalarArg(p.type.scalar, ev::fromDouble(initVal));
+                    graph_scalars_.push_back(RecordedScalarRef{scalarId, i, p.type.scalar});
+                } else {
+                    if (!ev::isNumber(v) && !ev::isBigInt(v) && !ev::isBool(v)) {
+                        ev::throwTypeError(what + ": '" + p.name + "' takes a number");
+                    }
+                    args_[i] = scalarArg(p.type.scalar, v);
                 }
-                args_[i] = scalarArg(p.type.scalar, v);
             } else if (ev::isTypedArray(v)) {
                 const auto info = ev::typedArrayInfo(v);
                 bytes_[i].assign(info.data, info.data + info.byteLength);
@@ -242,6 +260,9 @@ public:
     }
 
     std::span<const KernelArg> gpuArgs() const { return args_; }
+    const std::vector<std::shared_ptr<GpuBuffer>>& buffers() const { return buffers_; }
+    const std::vector<std::shared_ptr<GpuBuffer>>& writeBuffers() const { return write_buffers_; }
+    const std::vector<RecordedScalarRef>& graphScalars() const { return graph_scalars_; }
     void finishCpu() const {
         for (const auto& b : write_buffers_) b->markHostWritten();
     }
@@ -253,9 +274,19 @@ private:
     std::vector<KernelArg> args_;
     std::vector<std::shared_ptr<GpuBuffer>> buffers_;
     std::vector<std::shared_ptr<GpuBuffer>> write_buffers_;
+    std::vector<RecordedScalarRef> graph_scalars_;
     std::vector<size_t> stores_;
     std::vector<std::vector<uint8_t>> bytes_;
 };
+
+void recordGraphDispatch(const KernelHandle& h,
+                         std::shared_ptr<GpuLaunch> launch,
+                         std::shared_ptr<GpuBuffer> counts,
+                         size_t countsOffset,
+                         const std::vector<std::shared_ptr<GpuBuffer>>& buffers,
+                         const std::vector<std::shared_ptr<GpuBuffer>>& writeBuffers,
+                         const std::vector<RecordedScalarRef>& scalarRefs);
+void recordGraphWrite(std::shared_ptr<GpuBuffer> dst, size_t byteOffset, const uint8_t* data, size_t n);
 
 struct HeldArgs {
     explicit HeldArgs(std::span<const Value> js) {

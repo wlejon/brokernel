@@ -562,6 +562,9 @@ public:
     bool ensure_direct_cpu_mir(std::shared_ptr<const brass::Module>& out_mod,
                                std::string& out_entry,
                                std::string* err = nullptr) const;
+    using PointBatchFn = void (*)(const uint64_t* args_pack, const double* coords, int32_t count, double* out_f64);
+    bool ensure_cpu_point_batch(uint32_t arity, const uint32_t coord_param_indices[3],
+                                PointBatchFn& out_fn, uint32_t& out_lanes, std::string* err = nullptr) const;
     // Whether the CPU functions are made already (no CPU build: true).
     bool cpu_built() const noexcept { return !cpu_ || cpu_->ready.load(std::memory_order_acquire); }
     // Cells the grid function computes per step along x: 8 or 4 (AVX2
@@ -591,6 +594,7 @@ public:
         std::shared_ptr<const brass::Module> direct_mir_module;
         std::string direct_mir_entry;
         std::string direct_mir_error;
+        std::shared_ptr<void> point_batch_cache;
     };
     std::shared_ptr<CpuBuild> cpu_;
 
