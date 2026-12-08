@@ -6,9 +6,12 @@
 #include <brass/mir/module.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace brokernel::api {
@@ -38,6 +41,35 @@ struct BoundClosure {
 
 std::mutex g_fieldExportMu;
 std::vector<brass::codegen::KernelFunction> g_fieldExportTrampolines;
+
+std::mutex g_boundRegistryMu;
+std::unordered_map<uint64_t, std::weak_ptr<BoundClosure>> g_boundRegistry;
+std::atomic<uint64_t> g_nextBoundId{1};
+
+uint64_t registerBoundClosure(const std::shared_ptr<BoundClosure>& closure) {
+    const uint64_t id = g_nextBoundId.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_boundRegistryMu);
+    if ((id & 255u) == 0u) {
+        for (auto it = g_boundRegistry.begin(); it != g_boundRegistry.end();) {
+            if (it->second.expired()) it = g_boundRegistry.erase(it);
+            else ++it;
+        }
+    }
+    g_boundRegistry.emplace(id, closure);
+    return id;
+}
+
+std::shared_ptr<BoundClosure> lookupBoundClosure(Value v) {
+    if (!ev::isObject(v) && !ev::isFunction(v)) return nullptr;
+    Value idV = ev::getProperty(v, "__bkBoundId");
+    if (!ev::isNumber(idV)) return nullptr;
+    const double d = ev::toDouble(idV);
+    if (!(d >= 1.0)) return nullptr;
+    const uint64_t id = static_cast<uint64_t>(d);
+    std::lock_guard<std::mutex> lk(g_boundRegistryMu);
+    auto it = g_boundRegistry.find(id);
+    return it != g_boundRegistry.end() ? it->second.lock() : nullptr;
+}
 
 void refreshFastBoundPlan(BoundClosure& closure, const CompiledKernel* k) {
     if (closure.fast_kernel == k && closure.fast_checked) return;
@@ -196,12 +228,15 @@ Value makeBoundFunction(bool isFn, Value target, std::span<const Value> boundArg
     }
 
     uint32_t arity = static_cast<uint32_t>(closure->placeholder_count);
-    return ev::makeFunction(
+    const uint64_t boundId = registerBoundClosure(closure);
+    Value fnVal = ev::makeFunction(
         [closure](Value, std::span<const Value> callArgs) -> Value {
             return invokeBound(*closure, callArgs);
         },
         arity,
         isFn ? "boundKernelFn" : "boundKernel");
+    ev::setProperty(fnVal, "__bkBoundId", ev::fromDouble(static_cast<double>(boundId)));
+    return fnVal;
 }
 
 Value js_structViewExportFieldNative(Value self, std::span<const Value> args) {
@@ -344,7 +379,209 @@ Value js_structViewExportFieldNative(Value self, std::span<const Value> args) {
     return ev::undefined();
 }
 
+class CpuPointSamplerImpl final : public CpuPointSampler {
+public:
+    std::shared_ptr<const CompileResult> module_result;
+    std::shared_ptr<const CompiledKernel> kernel;
+    std::shared_ptr<FastEvalPlan> plan;
+    uint32_t coord_arity = 0;
+    size_t coord_indices[3]{0, 0, 0};
+    uint64_t base_slots[32]{};
+    std::vector<std::vector<uint8_t>> owned_stores;
+    std::vector<std::shared_ptr<GpuBuffer>> pinned_buffers;
+
+    uint32_t arity() const noexcept override { return coord_arity; }
+
+    double eval2(double x, double z) const noexcept override {
+        uint64_t slots[32];
+        std::memcpy(slots, base_slots, sizeof(slots));
+        packFastCoordDouble(*plan, coord_indices[0], x, slots);
+        packFastCoordDouble(*plan, coord_indices[1], z, slots);
+        return evalFastPlanToDouble(*plan, *kernel, slots);
+    }
+
+    double eval3(double x, double y, double z) const noexcept override {
+        uint64_t slots[32];
+        std::memcpy(slots, base_slots, sizeof(slots));
+        packFastCoordDouble(*plan, coord_indices[0], x, slots);
+        packFastCoordDouble(*plan, coord_indices[1], y, slots);
+        packFastCoordDouble(*plan, coord_indices[2], z, slots);
+        return evalFastPlanToDouble(*plan, *kernel, slots);
+    }
+
+    void evalBatch2(const double* xz, size_t count, double* out) const noexcept override {
+        if (!xz || !out || count == 0) return;
+        uint64_t slots[32];
+        std::memcpy(slots, base_slots, sizeof(slots));
+        for (size_t i = 0; i < count; ++i) {
+            packFastCoordDouble(*plan, coord_indices[0], xz[2 * i], slots);
+            packFastCoordDouble(*plan, coord_indices[1], xz[2 * i + 1], slots);
+            out[i] = evalFastPlanToDouble(*plan, *kernel, slots);
+        }
+    }
+
+    void evalBatch3(const double* xyz, size_t count, double* out) const noexcept override {
+        if (!xyz || !out || count == 0) return;
+        uint64_t slots[32];
+        std::memcpy(slots, base_slots, sizeof(slots));
+        for (size_t i = 0; i < count; ++i) {
+            packFastCoordDouble(*plan, coord_indices[0], xyz[3 * i], slots);
+            packFastCoordDouble(*plan, coord_indices[1], xyz[3 * i + 1], slots);
+            packFastCoordDouble(*plan, coord_indices[2], xyz[3 * i + 2], slots);
+            out[i] = evalFastPlanToDouble(*plan, *kernel, slots);
+        }
+    }
+};
+
 } // namespace
+
+std::shared_ptr<CpuPointSampler> pointSamplerOf(Value kernelOrBound,
+                                                std::span<const Value> boundArgs,
+                                                std::string* err) {
+    auto fail = [&](std::string msg) -> std::shared_ptr<CpuPointSampler> {
+        if (err) *err = std::move(msg);
+        return nullptr;
+    };
+
+    std::shared_ptr<const CompileResult> modRes;
+    std::shared_ptr<const CompiledKernel> k;
+    std::vector<bool> pinned;
+    std::vector<Value> pinnedVals;
+
+    if (auto closure = lookupBoundClosure(kernelOrBound)) {
+        if (!boundArgs.empty()) {
+            return fail("pointSamplerOf: do not pass extra boundArgs with an already-bound kernel");
+        }
+        if (closure->is_fn) {
+            k = unwrapFnPointKernelShared(closure->target.get());
+        } else if (KernelHandle* kh = kernelHandle(closure->target.get())) {
+            k = kh->kernel;
+            modRes = kh->module_result;
+        }
+        if (!k) return fail("pointSamplerOf: bound target is not a valid Kernel or KernelFn");
+        pinned.resize(closure->slots.size(), false);
+        pinnedVals.resize(closure->slots.size(), ev::undefined());
+        for (size_t i = 0; i < closure->slots.size(); ++i) {
+            if (closure->slots[i].pinned) {
+                pinned[i] = true;
+                pinnedVals[i] = closure->slots[i].value.get();
+            }
+        }
+    } else {
+        if (KernelHandle* kh = kernelHandle(kernelOrBound)) {
+            k = kh->kernel;
+            modRes = kh->module_result;
+        } else {
+            k = unwrapFnPointKernelShared(kernelOrBound);
+        }
+        if (!k) return fail("pointSamplerOf: expected a Kernel, KernelFn, or bound kernel");
+        pinned.resize(boundArgs.size(), false);
+        pinnedVals.resize(boundArgs.size(), ev::undefined());
+        for (size_t i = 0; i < boundArgs.size(); ++i) {
+            if (!ev::isUndefined(boundArgs[i])) {
+                pinned[i] = true;
+                pinnedVals[i] = boundArgs[i];
+            }
+        }
+    }
+
+    if (k->uses_grid_coords) {
+        return fail("pointSamplerOf: grid kernels are not supported (expected a point kernel)");
+    }
+    if (!k->cpu_built()) ensureCpuBuilt(*k);
+    auto plan = buildFastEvalPlan(*k);
+    if (!plan || !fastPlanIsEligible(*plan)) {
+        return fail("pointSamplerOf: kernel '" + k->name + "' is not eligible for fast CPU point evaluation");
+    }
+    if (!fastPlanHasScalarReturn(*plan)) {
+        return fail("pointSamplerOf: kernel '" + k->name + "' must return a scalar number");
+    }
+
+    const size_t nparams = fastPlanParamCount(*plan);
+    if (pinned.size() > nparams) {
+        return fail("pointSamplerOf: too many bound arguments for kernel '" + k->name + "'");
+    }
+
+    auto sampler = std::make_shared<CpuPointSamplerImpl>();
+    sampler->module_result = std::move(modRes);
+    sampler->kernel = k;
+    sampler->plan = std::move(plan);
+
+    // Reserve up front so owned_stores vectors never reallocate and invalidate pointers.
+    size_t storeCount = 0;
+    for (size_t i = 0; i < nparams; ++i) {
+        uint32_t eb = 0, so = 0;
+        bool wr = false;
+        if (fastParamStoreInfo(*sampler->plan, i, eb, so, wr)) ++storeCount;
+    }
+    sampler->owned_stores.reserve(storeCount);
+
+    for (size_t i = 0; i < nparams; ++i) {
+        const bool isPinned = (i < pinned.size()) && pinned[i];
+        if (!isPinned) {
+            if (!fastParamScalarCoord(*sampler->plan, i)) {
+                return fail("pointSamplerOf: unbound coordinate parameter #" + std::to_string(i) +
+                            " must be f32, f64, or df32");
+            }
+            if (sampler->coord_arity >= 3) {
+                return fail("pointSamplerOf: kernel '" + k->name + "' has more than 3 unbound coordinates");
+            }
+            sampler->coord_indices[sampler->coord_arity++] = i;
+            continue;
+        }
+
+        uint32_t elemBytes = 0, slotOffset = 0;
+        bool writable = false;
+        if (fastParamStoreInfo(*sampler->plan, i, elemBytes, slotOffset, writable)) {
+            if (writable) {
+                return fail("pointSamplerOf: writable store parameter #" + std::to_string(i) +
+                            " is not allowed in a read-only field sampler");
+            }
+            const Value v = pinnedVals[i];
+            if (auto* bh = static_cast<BufferHandle*>(g_bufferClass.unwrap(v))) {
+                if (!bh->buffer || bh->buffer->residency() == BufferResidency::Gpu) {
+                    return fail("pointSamplerOf: bound KernelBuffer must have 'host' or 'shared' residency");
+                }
+                std::string berr;
+                if (!bh->buffer->prepareForCpu(&berr)) {
+                    return fail("pointSamplerOf: " + berr);
+                }
+                const uint64_t count = elemBytes ? static_cast<uint64_t>(bh->buffer->bytes() / elemBytes) : 0;
+                const void* ptr = count ? bh->buffer->hostDataForCpu() : fastEmptyStorePtr();
+                sampler->base_slots[slotOffset] = reinterpret_cast<uint64_t>(ptr);
+                sampler->base_slots[slotOffset + 1] = count;
+                sampler->pinned_buffers.push_back(bh->buffer);
+            } else if (ev::isTypedArray(v)) {
+                const auto info = ev::typedArrayInfo(v);
+                if (!info.data && info.byteLength > 0) {
+                    return fail("pointSamplerOf: invalid TypedArray for store parameter #" + std::to_string(i));
+                }
+                const uint64_t count = elemBytes ? static_cast<uint64_t>(info.byteLength / elemBytes) : 0;
+                if (count > 0) {
+                    sampler->owned_stores.emplace_back(info.data, info.data + info.byteLength);
+                    sampler->base_slots[slotOffset] =
+                        reinterpret_cast<uint64_t>(sampler->owned_stores.back().data());
+                } else {
+                    sampler->base_slots[slotOffset] = reinterpret_cast<uint64_t>(fastEmptyStorePtr());
+                }
+                sampler->base_slots[slotOffset + 1] = count;
+            } else {
+                return fail("pointSamplerOf: store parameter #" + std::to_string(i) +
+                            " requires a TypedArray or host/shared KernelBuffer");
+            }
+        } else {
+            if (!packFastArgIntoSlots(*sampler->plan, i, pinnedVals[i], sampler->base_slots, nullptr)) {
+                return fail("pointSamplerOf: failed to pack bound argument #" + std::to_string(i));
+            }
+        }
+    }
+
+    if (sampler->coord_arity != 2 && sampler->coord_arity != 3) {
+        return fail("pointSamplerOf: expected 2 or 3 unbound coordinate parameters, got " +
+                    std::to_string(sampler->coord_arity));
+    }
+    return sampler;
+}
 
 void decorateBind(ev::ObjectBuilder& b, bool isFn) {
     b.def("bind", 0, [isFn](Value self, std::span<const Value> args) -> Value {

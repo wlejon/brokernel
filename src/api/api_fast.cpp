@@ -254,6 +254,119 @@ bool isFastScalarParam(const FastEvalPlan& plan, size_t argIdx) {
     return argIdx < plan.passed_count && !plan.params[argIdx].is_store && plan.params[argIdx].lanes == 1;
 }
 
+bool fastParamScalarCoord(const FastEvalPlan& plan, size_t argIdx) {
+    if (argIdx >= plan.passed_count) return false;
+    const FastParam& fp = plan.params[argIdx];
+    if (fp.is_store || fp.lanes != 1) return false;
+    return fp.scalar == ScalarKind::F32 || fp.scalar == ScalarKind::F64 || fp.scalar == ScalarKind::DF32;
+}
+
+bool fastPlanHasScalarReturn(const FastEvalPlan& plan) {
+    return plan.has_return && plan.ret_is_scalar;
+}
+
+size_t fastPlanTotalSlots(const FastEvalPlan& plan) {
+    return plan.total_slots;
+}
+
+bool fastParamStoreInfo(const FastEvalPlan& plan, size_t argIdx, uint32_t& outElemBytes,
+                        uint32_t& outSlotOffset, bool& outWritable) {
+    if (argIdx >= plan.passed_count) return false;
+    const FastParam& fp = plan.params[argIdx];
+    if (!fp.is_store) return false;
+    outElemBytes = fp.element_bytes;
+    outSlotOffset = fp.slot_offset;
+    outWritable = fp.writable;
+    return true;
+}
+
+const void* fastEmptyStorePtr() noexcept {
+    return s_emptyStore;
+}
+
+void packFastCoordDouble(const FastEvalPlan& plan, size_t argIdx, double coord, uint64_t* slots) noexcept {
+    const FastParam& fp = plan.params[argIdx];
+    uint64_t* dst = slots + fp.slot_offset;
+    switch (fp.scalar) {
+        case ScalarKind::F32: {
+            float f = static_cast<float>(coord);
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            dst[0] = u;
+            return;
+        }
+        case ScalarKind::F64: {
+            std::memcpy(&dst[0], &coord, 8);
+            return;
+        }
+        case ScalarKind::DF32: {
+            float hi = static_cast<float>(coord);
+            float lo = static_cast<float>(coord - static_cast<double>(hi));
+            uint32_t uhi = 0, ulo = 0;
+            std::memcpy(&uhi, &hi, 4);
+            std::memcpy(&ulo, &lo, 4);
+            dst[0] = uhi;
+            dst[1] = ulo;
+            return;
+        }
+        default:
+            dst[0] = 0;
+            return;
+    }
+}
+
+double evalFastPlanToDouble(const FastEvalPlan& plan, const CompiledKernel& k, uint64_t* slots) noexcept {
+    if (plan.has_runtime_knobs) {
+        slots[plan.total_slots] = reinterpret_cast<uint64_t>(k.runtime_knob_data());
+    }
+    const int32_t lx = static_cast<int32_t>(std::max(1u, k.local_size[0]));
+    const int32_t ly = static_cast<int32_t>(std::max(1u, k.local_size[1]));
+    const int32_t lz = static_cast<int32_t>(std::max(1u, k.local_size[2]));
+    FastCpuContext ctx{
+        0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+        lx, ly, lz, 1, 1, 1,
+        nullptr, &fastLoneBarrier, nullptr, nullptr,
+    };
+    uint64_t raw = 0;
+    plan.fn_ptr(slots, &ctx, &raw);
+    switch (plan.ret_kind) {
+        case ScalarKind::F32: {
+            float f = 0.0f;
+            uint32_t u = static_cast<uint32_t>(raw);
+            std::memcpy(&f, &u, 4);
+            return static_cast<double>(f);
+        }
+        case ScalarKind::F64: {
+            double d = 0.0;
+            std::memcpy(&d, &raw, 8);
+            return d;
+        }
+        case ScalarKind::DF32: {
+            float hi = 0.0f, lo = 0.0f;
+            uint32_t uhi = static_cast<uint32_t>(raw & 0xFFFFFFFFu);
+            uint32_t ulo = static_cast<uint32_t>(raw >> 32);
+            std::memcpy(&hi, &uhi, 4);
+            std::memcpy(&lo, &ulo, 4);
+            return static_cast<double>(hi) + static_cast<double>(lo);
+        }
+        case ScalarKind::U32:
+            return static_cast<double>(static_cast<uint32_t>(raw));
+        case ScalarKind::I64: {
+            int64_t x = 0;
+            std::memcpy(&x, &raw, 8);
+            return static_cast<double>(x);
+        }
+        case ScalarKind::U64:
+            return static_cast<double>(raw);
+        case ScalarKind::Bool:
+            return (raw != 0) ? 1.0 : 0.0;
+        default: {
+            int32_t x = static_cast<int32_t>(static_cast<uint32_t>(raw));
+            return static_cast<double>(x);
+        }
+    }
+}
+
 bool packFastArgIntoSlots(const FastEvalPlan& plan, size_t argIdx, Value v, uint64_t* slots,
                           std::shared_ptr<GpuBuffer>* outWritableBuf, bool* outIsPinnedBuffer) {
     if (outIsPinnedBuffer) *outIsPinnedBuffer = false;

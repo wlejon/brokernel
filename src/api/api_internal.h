@@ -372,6 +372,14 @@ bool packFastArgIntoSlots(const FastEvalPlan& plan, size_t argIdx, Value v, uint
                           std::shared_ptr<GpuBuffer>* outWritableBuf, bool* outIsPinnedBuffer = nullptr);
 Value evalFastPlanSlots(const FastEvalPlan& plan, const CompiledKernel& k, uint64_t* slots);
 bool isFastScalarParam(const FastEvalPlan& plan, size_t argIdx);
+bool fastParamScalarCoord(const FastEvalPlan& plan, size_t argIdx);
+bool fastPlanHasScalarReturn(const FastEvalPlan& plan);
+size_t fastPlanTotalSlots(const FastEvalPlan& plan);
+bool fastParamStoreInfo(const FastEvalPlan& plan, size_t argIdx, uint32_t& outElemBytes,
+                        uint32_t& outSlotOffset, bool& outWritable);
+void packFastCoordDouble(const FastEvalPlan& plan, size_t argIdx, double coord, uint64_t* slots) noexcept;
+double evalFastPlanToDouble(const FastEvalPlan& plan, const CompiledKernel& k, uint64_t* slots) noexcept;
+const void* fastEmptyStorePtr() noexcept;
 Value js_kernelExportNative(Value self, std::span<const Value> args);
 bool exportKernelAsBronzeNative(const CompiledKernel& k, std::string_view jsPath, std::string* err);
 

@@ -874,6 +874,63 @@ void test_module_set_knobs_and_fast_eval() {
     std::cout << "  mod.setKnobs & tryFastEval (runtimeKnobs, vec3, struct, KernelFn): ok\n";
 }
 
+void test_point_sampler() {
+    const char* js = R"JS(
+        const m = bro.kernel.compile(`
+            @kernel @cpu fn k_plane(x: f32, z: f32) -> f32 {
+                return x * 0.5 + z * z * 0.25 + 3.0;
+            }
+            @kernel @cpu fn k_sphere(dx: f64, dy: f64, dz: f64, radius: f64, bias: read_store<f32, 1>) -> f64 {
+                return (dx * 10.0 + dy * 20.0 + dz * 30.0) + (bias[0] as f64) + radius * 0.001;
+            }
+        `);
+        const kp = m.kernel('k_plane');
+        const ks = m.kernel('k_sphere');
+        const bias = new Float32Array([7.5]);
+        const boundSphere = ks.bind(undefined, undefined, undefined, 600000.0, bias);
+        [kp, boundSphere];
+    )JS";
+    auto res = bronze::eval::evalScript(js, bronze::eval::EvalOptions{.filename = "test_point_sampler.js"});
+    CHECK(!res.thrown);
+    ev::Persistent pair(res.value);
+    ev::Value kpVal = ev::getElement(pair.get(), 0);
+    ev::Value bsVal = ev::getElement(pair.get(), 1);
+
+    std::string err;
+    auto sp2 = pointSamplerOf(kpVal, {}, &err);
+    CHECK(sp2 != nullptr);
+    CHECK(sp2->arity() == 2);
+    CHECK(std::abs(sp2->eval2(4.0, 2.0) - 6.0) < 1e-5);
+    double xz[4] = {2.0, 4.0, -6.0, 2.0};
+    double out2[2] = {};
+    sp2->evalBatch2(xz, 2, out2);
+    CHECK(std::abs(out2[0] - 8.0) < 1e-5);
+    CHECK(std::abs(out2[1] - 1.0) < 1e-5);
+
+    auto sp3 = pointSamplerOf(bsVal, {}, &err);
+    CHECK(sp3 != nullptr);
+    CHECK(sp3->arity() == 3);
+    const double expected3 = 0.5 * 10.0 + 0.25 * 20.0 + 0.1 * 30.0 + 7.5 + 600.0;
+    CHECK(std::abs(sp3->eval3(0.5, 0.25, 0.1) - expected3) < 1e-6);
+
+    // Verify thread-safe concurrent evaluation with zero JS VM contact.
+    std::atomic<int> bad{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&sp3, &bad, t]() {
+            for (int i = 0; i < 128; ++i) {
+                const double a = 0.01 * (t * 13 + i);
+                const double got = sp3->eval3(a, -a, 0.5);
+                const double want = a * 10.0 - a * 20.0 + 15.0 + 7.5 + 600.0;
+                if (std::abs(got - want) > 1e-6) bad.fetch_add(1);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(bad.load() == 0);
+    std::cout << "  CpuPointSampler (2D, 3D bound + store snapshot, batch, threaded): ok\n";
+}
+
 } // namespace
 
 int main() {
@@ -886,6 +943,7 @@ int main() {
     test_diag_constants_and_enums();
     test_cross_lang_features();
     test_module_set_knobs_and_fast_eval();
+    test_point_sampler();
     setThreadWaitPump(nullptr, 0);
     std::cout << "test_kernel_api: all passed\n";
     return 0;

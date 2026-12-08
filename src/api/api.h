@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -207,6 +208,28 @@ std::shared_ptr<GpuBuffer> bufferOf(bronze::Value v);
 /// A `KernelBuffer` object over a buffer the host made (a view into memory
 /// it owns, say), in the current realm; undefined for null.
 bronze::Value bufferValue(std::shared_ptr<GpuBuffer> buffer);
+
+/// Thread-safe, zero-JS-VM native evaluator for a @cpu point kernel or
+/// `kernel.bind(...)` / `fn.bind(...)` closure taking 2 `(x, z)` or 3 `(x, y, z)`
+/// unbound scalar coordinates and returning a scalar number.
+class CpuPointSampler {
+public:
+    virtual ~CpuPointSampler() = default;
+    /// Number of unbound coordinate slots (2 or 3).
+    virtual uint32_t arity() const noexcept = 0;
+    virtual double eval2(double x, double z) const noexcept = 0;
+    virtual double eval3(double x, double y, double z) const noexcept = 0;
+    virtual void evalBatch2(const double* xz, size_t count, double* out) const noexcept = 0;
+    virtual void evalBatch3(const double* xyz, size_t count, double* out) const noexcept = 0;
+};
+
+/// Builds a thread-safe C++ CpuPointSampler from a `Kernel`, `KernelFn`, or
+/// bound function returned by `.bind(...)`. Bound TypedArray stores are
+/// snapshotted into owned C++ buffers; Host/Shared KernelBuffers are prepared
+/// for CPU and retained. Returns nullptr (with `*err` set) if invalid.
+std::shared_ptr<CpuPointSampler> pointSamplerOf(bronze::Value kernelOrBound,
+                                                std::span<const bronze::Value> boundArgs = {},
+                                                std::string* err = nullptr);
 
 /// Resolves a module by name using the current thread/realm's registered
 /// modules (`bro.kernel.registerModule`) or JS resolver (`bro.kernel.resolve`).
