@@ -357,6 +357,77 @@ fn k_guarded(g: grid<1>, out: write_store<i32, 1>) {
     std::cout << "  varm guarded scalar->varying in loop: ok\n";
 }
 
+void test_runtime_knob_no_const_fold_in_let_if_select() {
+    // Regression: in runtime_knobs mode, Sema must not constant-fold expressions
+    // referencing a @knob against its default literal inside `let`, `if`,
+    // ternary `?:`, or `select(...)`.
+    const char* src = R"(
+@knob pub const STEP: f32 = 0.0;
+const THIN: f32 = 0.25;
+
+fn eval_body(x: f32) -> f32 {
+    let bed = STEP * THIN;
+    var acc: f32 = x / bed;
+    if (STEP > 10.0) {
+        acc += 100.0;
+    }
+    acc += (STEP > 50.0) ? 1000.0 : 10.0;
+    acc += select(STEP > 50.0, 10000.0, 1.0);
+    return acc;
+}
+
+@kernel @cpu
+fn k_pt(x: f32) -> f32 {
+    return eval_body(x);
+}
+
+@kernel @cpu @grid(1)
+fn k_grid(g: grid<1>, out: write_store<f32, 1>) {
+    out[g.x()] = eval_body(f32(g.x() + 1) * 10.0);
+}
+)";
+    Compiler c;
+    CompileOptions opts;
+    opts.emit_spirv = false;
+    opts.compile_cpu = true;
+    opts.runtime_knobs = true;
+    CompileResult r = c.compile_source(src, "rt_knob_no_fold.bk", opts);
+    CHECK(r.ok);
+    const CompiledKernel* k_pt = r.find_kernel("k_pt");
+    const CompiledKernel* k_grid = r.find_kernel("k_grid");
+    CHECK(k_pt != nullptr && k_grid != nullptr);
+
+    std::string err;
+    // STEP = 20.0 -> bed = 5.0, if(20>10) true (+100), ternary false (+10), select false (+1)
+    // eval_body(x) = x / 5.0 + 111.0
+    CHECK(k_pt->set_knobs({{"STEP", ConstValue::from_f32(20.0f)}}));
+    CHECK(k_grid->set_knobs({{"STEP", ConstValue::from_f32(20.0f)}}));
+    float pt_out = 0.0f;
+    CHECK(k_pt->eval_cpu({KernelArg(25.0f)}, &pt_out, &err));
+    CHECK(std::fabs(pt_out - 116.0f) < 1e-4f);
+
+    std::vector<float> grid_out(16, 0.0f);
+    CHECK(k_grid->dispatch_cpu(GridShape(16), {KernelArg::store(grid_out)}, nullptr, &err));
+    for (size_t i = 0; i < grid_out.size(); ++i) {
+        const float expected = (static_cast<float>(i + 1) * 10.0f) / 5.0f + 111.0f;
+        CHECK(std::fabs(grid_out[i] - expected) < 1e-4f);
+    }
+
+    // STEP = 100.0 -> bed = 25.0, if true (+100), ternary true (+1000), select true (+10000)
+    // eval_body(x) = x / 25.0 + 11100.0
+    CHECK(k_pt->set_knobs({{"STEP", ConstValue::from_f32(100.0f)}}));
+    CHECK(k_grid->set_knobs({{"STEP", ConstValue::from_f32(100.0f)}}));
+    CHECK(k_pt->eval_cpu({KernelArg(50.0f)}, &pt_out, &err));
+    CHECK(std::fabs(pt_out - 11102.0f) < 1e-3f);
+
+    CHECK(k_grid->dispatch_cpu(GridShape(16), {KernelArg::store(grid_out)}, nullptr, &err));
+    for (size_t i = 0; i < grid_out.size(); ++i) {
+        const float expected = (static_cast<float>(i + 1) * 10.0f) / 25.0f + 11100.0f;
+        CHECK(std::fabs(grid_out[i] - expected) < 1e-3f);
+    }
+    std::cout << "  runtime knob no const-fold in let/if/select: ok\n";
+}
+
 } // namespace
 
 int main() {
@@ -367,6 +438,7 @@ int main() {
     test_entry_names_and_parallel_dispatch();
     test_warm_cache_prove_and_direct_mir();
     test_varm_guarded_scalar_to_varying_in_loop();
+    test_runtime_knob_no_const_fold_in_let_if_select();
     std::cout << "test_lang_upgrades: all passed\n";
     return 0;
 }

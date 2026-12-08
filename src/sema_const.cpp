@@ -242,7 +242,7 @@ std::optional<ConstValue> SemaContext::eval_const_expr(
     const std::string& current_mod,
     const GenericEnv& genv,
     const std::vector<std::unordered_map<std::string, LocalVar>>& scopes) {
-    if (!e) return std::nullopt;
+    if (!e || e->is_runtime_knob) return std::nullopt;
     switch (e->kind) {
         case Expr::Kind::IntLit: {
             ConstValue cv;
@@ -269,10 +269,33 @@ std::optional<ConstValue> SemaContext::eval_const_expr(
             cv.int_val = e->bool_val ? 1 : 0;
             return cv;
         }
-        case Expr::Kind::Ident:
+        case Expr::Kind::Ident: {
+            if (runtime_knobs && !knob_index_by_key.empty()) {
+                bool shadowed = false;
+                for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+                    if (it->count(e->name)) {
+                        shadowed = true;
+                        break;
+                    }
+                }
+                if (!shadowed && !genv.const_params.count(e->name)) {
+                    if (auto kkey = find_knob_key(current_mod, {}, e->name);
+                        kkey && knob_index_by_key.count(*kkey)) {
+                        return std::nullopt;
+                    }
+                }
+            }
             return find_const(current_mod, {}, e->name, genv, scopes);
-        case Expr::Kind::Path:
+        }
+        case Expr::Kind::Path: {
+            if (runtime_knobs && !knob_index_by_key.empty()) {
+                if (auto kkey = find_knob_key(current_mod, e->path, e->name);
+                    kkey && knob_index_by_key.count(*kkey)) {
+                    return std::nullopt;
+                }
+            }
             return find_const(current_mod, e->path, e->name, genv, scopes);
+        }
         case Expr::Kind::Unary: {
             auto sub = eval_const_expr(e->lhs.get(), current_mod, genv, scopes);
             if (!sub) return std::nullopt;
