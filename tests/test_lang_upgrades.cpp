@@ -312,6 +312,51 @@ void test_warm_cache_prove_and_direct_mir() {
     std::cout << "  warm disk-cache prove() & direct CPU MIR: ok\n";
 }
 
+void test_varm_guarded_scalar_to_varying_in_loop() {
+    // Regression: a heavy varying `if` arm (containing a loop -> varm_run/varm_done)
+    // inside an outer loop that assigns uniform scalar constants to outer `var`s
+    // must type varm_done's phi as vector (matching build_select(arm_mask, ...))
+    // so both varm_done/loop_exit branches and outer loop vplan widening verify.
+    const char* src = R"(
+@kernel @cpu @grid(1)
+fn k_guarded(g: grid<1>, out: write_store<i32, 1>) {
+    let idx = g.x();
+    var flag: i32 = 0;
+    var acc: i32 = 0;
+    for (var outer: i32 = 0; outer < 2; outer += 1) {
+        if ((idx + outer) % 2 == 0) {
+            var s: i32 = 0;
+            for (var k: i32 = 0; k < 4; k += 1) {
+                s += k;
+            }
+            flag = 1;
+            acc += s + 10;
+        }
+    }
+    out[idx] = flag * 100 + acc;
+}
+)";
+    Compiler c;
+    CompileOptions opts;
+    opts.emit_spirv = false;
+    opts.compile_cpu = true;
+    CompileResult r = c.compile_source(src, "guarded.bk", opts);
+    CHECK(r.ok && r.kernels.size() == 1);
+    const CompiledKernel* k = r.find_kernel("k_guarded");
+    CHECK(k != nullptr && k->cpu_grid_fn().is_valid());
+
+    std::vector<int32_t> out(16, -1);
+    std::string err;
+    const bool ok = k->dispatch_cpu(GridShape(16), {KernelArg::store(out)}, nullptr, &err);
+    CHECK(ok);
+    // Every lane hits the `if` on exactly one of outer=0 or outer=1:
+    // s = 0+1+2+3 = 6, acc = 16, flag = 1 -> 116.
+    for (size_t i = 0; i < out.size(); ++i) {
+        CHECK(out[i] == 116);
+    }
+    std::cout << "  varm guarded scalar->varying in loop: ok\n";
+}
+
 } // namespace
 
 int main() {
@@ -321,6 +366,7 @@ int main() {
     test_std_quat_and_hash();
     test_entry_names_and_parallel_dispatch();
     test_warm_cache_prove_and_direct_mir();
+    test_varm_guarded_scalar_to_varying_in_loop();
     std::cout << "test_lang_upgrades: all passed\n";
     return 0;
 }

@@ -90,16 +90,18 @@ void MirBodyLowerer::lower_branch(brass::Value* cond, const std::function<void()
             arm();
             brass::BasicBlock* run_end = b.current_block();
             auto after_arm = var_values;
-            struct Join { int id; size_t k; brass::Value* phi; };
+            struct Join { int id; size_t k; brass::Value* phi; brass::Value* merged; };
             std::vector<Join> joins;
+            b.position_at_end(run_end);
             var_values = before_arm;
             for (int id : live_ids) {
                 auto& vb = before_arm[id];
                 auto& va = after_arm[id];
                 for (size_t k = 0; k < vb.size() && k < va.size(); ++k) {
                     if (va[k] != vb[k]) {
-                        brass::Value* phi = b.add_block_param(done_bb, Ops::merge_type(va[k], vb[k]));
-                        joins.push_back({id, k, phi});
+                        brass::Value* merged = b.build_select(arm_mask, va[k], vb[k]);
+                        brass::Value* phi = b.add_block_param(done_bb, merged->type());
+                        joins.push_back({id, k, phi, merged});
                         var_values[id][k] = phi;
                     }
                 }
@@ -126,8 +128,7 @@ void MirBodyLowerer::lower_branch(brass::Value* cond, const std::function<void()
             std::vector<brass::Value*> run_args;
             run_args.reserve(joins.size());
             for (const Join& j : joins) {
-                brass::Value* merged = b.build_select(arm_mask, after_arm[j.id][j.k], before_arm[j.id][j.k]);
-                run_args.push_back(b.coerce(merged, j.phi->type()));
+                run_args.push_back(j.merged);
             }
             b.build_br(done_bb, run_args);
             b.position_at_end(done_bb);
