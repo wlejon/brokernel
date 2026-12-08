@@ -230,7 +230,7 @@ void test_std_quat_and_hash() {
 void test_entry_names_and_parallel_dispatch() {
     const char* src = R"BK(
         @kernel @grid(2) fn k_a(bias: f32) -> f32 { return (grid_x() as f32) * 0.5 + (grid_y() as f32) * 3.0 + bias; }
-        @kernel @grid(2) fn k_b(bias: f32) -> f32 { return bias * 2.0; }
+        @kernel @grid(2) fn k_b(bias: f32) -> f32 { return missing_uncompiled_hook(bias); }
         @kernel @grid(2) fn k_c(bias: f32) -> f32 { return bias * 3.0; }
     )BK";
     Compiler c;

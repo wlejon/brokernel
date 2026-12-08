@@ -831,7 +831,8 @@ std::unique_ptr<CheckedModule> check_module(
     std::string_view entry_name,
     const std::unordered_map<std::string, ConstValue>* knob_overrides,
     bool runtime_knobs,
-    uint32_t telemetry_slots) {
+    uint32_t telemetry_slots,
+    std::span<const std::string> entry_names) {
     detail::SemaContext ctx(registry, diags, root_dir, runtime_knobs);
     ctx.out->telemetry_slots = telemetry_slots;
     std::string root_name = !root_ast.module_name.empty() ? root_ast.module_name : "root";
@@ -932,16 +933,19 @@ std::unique_ptr<CheckedModule> check_module(
 
     ctx.resolve_globals();
 
-    // Type-check all non-generic functions in the root module (or just entry_name when specified),
-    // plus any re-exported non-generic functions when entry_name is requested.
+    const bool has_filter = !entry_name.empty() || !entry_names.empty();
+    auto wants_entry = [&](std::string_view n) {
+        return (!entry_name.empty() && n == entry_name) ||
+               std::find(entry_names.begin(), entry_names.end(), n) != entry_names.end();
+    };
     std::set<std::string> seen_fns;
     for (const auto& fn : root_ast.functions) {
         if (fn.is_pub && !fn.is_entry_kernel() && fn.generic_params.empty()) {
             ctx.out->exported_functions.push_back(fn.name);
         }
-        if (!entry_name.empty() && fn.name != entry_name) continue;
+        if (has_filter && !wants_entry(fn.name)) continue;
         if (!fn.generic_params.empty()) {
-            if (fn.is_entry_kernel() || !entry_name.empty()) {
+            if (fn.is_entry_kernel() || has_filter) {
                 diags.error(fn.span, "entry kernel '" + fn.name + "' cannot have generic parameters");
             }
             continue;
@@ -949,7 +953,6 @@ std::unique_ptr<CheckedModule> check_module(
         seen_fns.insert(fn.name);
         ctx.instantiate_function(fn, root_name, empty_env, fn.span, fn.is_entry_kernel());
     }
-    // Check re-exported functions from root module's `pub import`s
     {
         std::set<std::string> visited_fn_mods;
         std::function<void(const std::string&)> collect_reexported_fns = [&](const std::string& mname) {
@@ -963,7 +966,7 @@ std::unique_ptr<CheckedModule> check_module(
                     if (fn.is_pub && !fn.is_entry_kernel() && fn.generic_params.empty()) {
                         ctx.out->exported_functions.push_back(fn.name);
                     }
-                    if (!entry_name.empty() && fn.name == entry_name && fn.generic_params.empty()) {
+                    if (has_filter && wants_entry(fn.name) && fn.generic_params.empty()) {
                         ctx.instantiate_function(fn, mname, empty_env, fn.span, fn.is_entry_kernel());
                     }
                 }
@@ -976,7 +979,7 @@ std::unique_ptr<CheckedModule> check_module(
                         if (!fn->is_entry_kernel() && fn->generic_params.empty()) {
                             ctx.out->exported_functions.push_back(local_sym);
                         }
-                        if (!entry_name.empty() && local_sym == entry_name && fn->generic_params.empty()) {
+                        if (has_filter && wants_entry(local_sym) && fn->generic_params.empty()) {
                             ctx.instantiate_function(*fn, rmod, empty_env, fn->span, fn->is_entry_kernel());
                         }
                     }

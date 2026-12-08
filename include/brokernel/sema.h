@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -249,6 +250,7 @@ std::unique_ptr<CheckedModule> check_module(
     std::string_view entry_name = {},
     const std::unordered_map<std::string, ConstValue>* knob_overrides = nullptr,
     bool runtime_knobs = false,
-    uint32_t telemetry_slots = 0);
+    uint32_t telemetry_slots = 0,
+    std::span<const std::string> entry_names = {});
 
 } // namespace brokernel

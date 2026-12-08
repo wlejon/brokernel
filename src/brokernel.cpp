@@ -69,7 +69,7 @@ CompileResult Compiler::compile_uncached(
     const auto t_sema0 = clock::now();
     std::shared_ptr<CheckedModule> checked = check_module(*ast, modules_, res.diagnostics, root_dir, opts.entry_name,
                                                           opts.knob_overrides.empty() ? nullptr : &opts.knob_overrides,
-                                                          opts.runtime_knobs, opts.telemetry_slots);
+                                                          opts.runtime_knobs, opts.telemetry_slots, opts.entry_names);
     res.timings.sema_ms = ms_since(t_sema0, clock::now());
     res.loaded_modules = modules_.custom_modules();
     res.imports = modules_.imported_modules();
