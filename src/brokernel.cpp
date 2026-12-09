@@ -378,46 +378,17 @@ CompileResult Compiler::compile_uncached(
 
             if (opts.compile_cpu && has_cpu_lowering(*fn)) {
                 auto cpu = detail::new_cpu_build(opts);
-                // The CPU functions from the checked module, into the build.
-                auto lower = [checked, fn, bindings = lowered.block_bindings,
-                              labels = ck.check_labels](CompiledKernel::CpuBuild& b,
-                                                        DiagnosticBag& diags) {
-                    LoweredKernelMir cpu_mir;
-                    cpu_mir.block_bindings = bindings;
-                    cpu_mir.check_labels = labels;
-                    lower_kernel_cpu_to_mir(*checked, *fn, cpu_mir, diags);
-                    b.module = std::move(cpu_mir.cpu_module);
-                    b.point = cpu_mir.cpu_point_function;
-                    b.grid = cpu_mir.cpu_grid_function;
-                    b.grid_lanes = cpu_mir.cpu_grid_lanes ? cpu_mir.cpu_grid_lanes : 1;
-                    b.shared_bytes = cpu_mir.cpu_shared_bytes;
-                };
-                if (gpu_build) {
-                    // Lowered the first time the kernel runs on the CPU.
-                    cpu->lower = [lower](CompiledKernel::CpuBuild& b) {
-                        DiagnosticBag diags;
-                        lower(b, diags);
-                        if (diags.has_errors()) b.error = diags.format_all();
-                    };
-                } else {
+                auto source = std::make_shared<const detail::CpuSource>(
+                    detail::CpuSource{checked, fn, lowered.block_bindings, ck.check_labels});
+                detail::install_cpu_build(ck, *cpu, [source](std::string&) { return source; });
+                if (!gpu_build) {
                     // The CPU is its only build: lowered now, its errors the compile's.
-                    lower(*cpu, res.diagnostics);
+                    detail::lower_cpu_build(*cpu, *source, res.diagnostics);
+                    cpu->lower = nullptr;
                     if (res.diagnostics.has_errors()) {
                         res.ok = false;
                         return res;
                     }
-                }
-                if (!fn->uses_barriers_or_shared && !fn->uses_grid_coords &&
-                    !fn->uses_telemetry && ck.runtime_knobs.empty() &&
-                    !ck.checks_compiled && !ck.trap_non_finite_compiled && !ck.probes_compiled) {
-                    cpu->lower_direct_mir = [checked, fn](std::shared_ptr<const brass::Module>& out_mod,
-                                                          std::string& out_entry,
-                                                          std::string& out_err) {
-                        lower_kernel_direct_cpu_mir(*checked, *fn, out_mod, out_entry, &out_err);
-                    };
-                }
-                if (!fn->uses_barriers_or_shared && !fn->uses_grid_coords && !fn->return_type.is_void()) {
-                    detail::install_point_batch_builder(*cpu, checked, fn, lowered.block_bindings, ck.check_labels);
                 }
                 ck.cpu_ = std::move(cpu);
             }

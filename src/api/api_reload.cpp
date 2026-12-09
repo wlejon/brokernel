@@ -105,6 +105,9 @@ Value js_reload(Value, std::span<const Value> args) {
         for (const auto& k : next[i].result->kernels) {
             const CompiledKernel* was = old.find_kernel(k.name);
             if (!was || !sameCode(*was, k)) changed.push_back(k.name);
+            // The values set on the kernel's runtime @knobs stay (a knob of
+            // the same name and type): a reload changes code, not settings.
+            if (was) k.adopt_knob_values(*was);
         }
         releaseLater(std::exchange(next[i].cell->result, next[i].result));
         ++next[i].cell->generation;

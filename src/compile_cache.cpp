@@ -388,21 +388,21 @@ struct CompileInputs {
     ModuleRegistry::ModuleResolver resolver;
 };
 
-// The CPU build of a kernel lowered by compiling the source again for it
-// alone, with no GPU build (which lowers the CPU functions at once): the
-// cached result has no checked module to lower them from. Only when the
-// cache does not hold the build's code (cached_lower).
-std::function<void(CompiledKernel::CpuBuild&)> recompiling_lower(std::shared_ptr<const CompileInputs> in,
-                                                                 const CompiledKernel& k) {
-    return [in = std::move(in), name = k.name, stage = k.stage, grid_dim = k.grid_dim](CompiledKernel::CpuBuild& b) {
-        const CompileOptions& opts = in->options;
-        CompileOptions o = opts;
+// A cache hit's CPU source: the cached result has no checked module, so this
+// compiles the source again (no GPU build) for the kernel's, the first time
+// a piece of its CPU build needs it (its lowering when the cache does not
+// hold the build's code, its direct MIR, its point-batch evaluators).
+detail::CpuSourceFn recompiling_source(std::shared_ptr<const CompileInputs> in, const CompiledKernel& k) {
+    return [in = std::move(in), name = k.name, stage = k.stage, grid_dim = k.grid_dim](std::string& out_err)
+               -> std::shared_ptr<const detail::CpuSource> {
+        CompileOptions o = in->options;
         o.emit_spirv = false;
         o.emit_spirv_disassembly = false;
         o.emit_ptx = false;
+        o.emit_msl = false;
         o.verify_spirv_equivalence = false;
         o.compile_cpu = true;
-        std::string err;
+        o.entry_names.clear();
         // For the kernel alone first; if that does not give it (an entry
         // name also matches a function of an imported module), every kernel.
         for (const bool alone : {true, false}) {
@@ -411,100 +411,18 @@ std::function<void(CompiledKernel::CpuBuild&)> recompiling_lower(std::shared_ptr
             for (const auto& sp : in->search_paths) c.add_search_path(sp);
             for (const auto& [mn, ms] : in->modules) c.register_module(mn, ms);
             if (in->resolver) c.set_module_resolver(in->resolver);
-            o.entry_name = alone ? name : opts.entry_name;
+            o.entry_name = alone ? name : in->options.entry_name;
             CompileResult r = c.compile_source(in->source, in->file_name, o);
             if (!r.ok) {
-                err = r.diagnostics.format_all();
+                out_err = r.diagnostics.format_all();
                 continue;
             }
             for (auto& rk : r.kernels) {
                 if (rk.name != name || rk.stage != stage || rk.grid_dim != grid_dim || !rk.cpu_) continue;
-                CompiledKernel::CpuBuild& from = *rk.cpu_;
-                if (!from.error.empty()) {
-                    b.error = from.error;
-                    return;
-                }
-                b.module = std::move(from.module);
-                b.point = from.point;
-                b.grid = from.grid;
-                b.grid_lanes = from.grid_lanes;
-                b.shared_bytes = from.shared_bytes;
-                return;
+                if (auto source = detail::cpu_source_of(*rk.cpu_)) return source(out_err);
             }
-            err = "the recompile has no CPU build of kernel '" + name + "'";
+            out_err = "the recompile has no CPU build of kernel '" + name + "'";
         }
-        b.error = err;
-    };
-}
-
-std::function<void(std::shared_ptr<const brass::Module>&, std::string&, std::string&)> recompiling_direct_mir(
-    std::shared_ptr<const CompileInputs> in, const CompiledKernel& k) {
-    return [in = std::move(in), name = k.name, stage = k.stage, grid_dim = k.grid_dim](
-               std::shared_ptr<const brass::Module>& out_mod, std::string& out_entry, std::string& out_err) {
-        CompileOptions o = in->options;
-        o.emit_spirv = false;
-        o.emit_spirv_disassembly = false;
-        o.emit_ptx = false;
-        o.emit_msl = false;
-        o.verify_spirv_equivalence = false;
-        o.compile_cpu = true;
-        o.entry_names.clear();
-        for (const bool alone : {true, false}) {
-            Compiler c;
-            c.set_use_compile_cache(false);
-            for (const auto& sp : in->search_paths) c.add_search_path(sp);
-            for (const auto& [mn, ms] : in->modules) c.register_module(mn, ms);
-            if (in->resolver) c.set_module_resolver(in->resolver);
-            o.entry_name = alone ? name : in->options.entry_name;
-            CompileResult r = c.compile_source(in->source, in->file_name, o);
-            if (!r.ok) {
-                out_err = r.diagnostics.format_all();
-                continue;
-            }
-            for (auto& rk : r.kernels) {
-                if (rk.name != name || rk.stage != stage || rk.grid_dim != grid_dim) continue;
-                if (rk.cpu_ && rk.cpu_->lower_direct_mir) {
-                    rk.cpu_->lower_direct_mir(out_mod, out_entry, out_err);
-                    return;
-                }
-            }
-        }
-        if (out_err.empty()) out_err = "the recompile has no direct CPU MIR for kernel '" + name + "'";
-    };
-}
-
-// The point-batch builder's checked module, from compiling the source again
-// (the cached result keeps none): the recompiled kernel's point_batch_cache.
-std::function<std::shared_ptr<void>(std::string&)> recompiling_point_batch(std::shared_ptr<const CompileInputs> in,
-                                                                           const CompiledKernel& k) {
-    return [in = std::move(in), name = k.name, stage = k.stage, grid_dim = k.grid_dim](std::string& out_err)
-               -> std::shared_ptr<void> {
-        CompileOptions o = in->options;
-        o.emit_spirv = false;
-        o.emit_spirv_disassembly = false;
-        o.emit_ptx = false;
-        o.emit_msl = false;
-        o.verify_spirv_equivalence = false;
-        o.compile_cpu = true;
-        o.entry_names.clear();
-        for (const bool alone : {true, false}) {
-            Compiler c;
-            c.set_use_compile_cache(false);
-            for (const auto& sp : in->search_paths) c.add_search_path(sp);
-            for (const auto& [mn, ms] : in->modules) c.register_module(mn, ms);
-            if (in->resolver) c.set_module_resolver(in->resolver);
-            o.entry_name = alone ? name : in->options.entry_name;
-            CompileResult r = c.compile_source(in->source, in->file_name, o);
-            if (!r.ok) {
-                out_err = r.diagnostics.format_all();
-                continue;
-            }
-            for (auto& rk : r.kernels) {
-                if (rk.name != name || rk.stage != stage || rk.grid_dim != grid_dim) continue;
-                if (rk.cpu_ && rk.cpu_->point_batch_cache) return rk.cpu_->point_batch_cache;
-            }
-        }
-        if (out_err.empty()) out_err = "kernel '" + name + "' is not eligible for SIMD point batching";
         return nullptr;
     };
 }
@@ -667,16 +585,9 @@ CompileResult Compiler::compile_source(std::string_view source, std::string file
                 }
                 if (had_cpu[i]) {
                     k.cpu_ = detail::new_cpu_build(opts);
+                    detail::install_cpu_build(k, *k.cpu_, recompiling_source(get_inputs(), k));
                     k.cpu_->lower = cached_lower(cache, cpu_key(key, records, i, k, k.cpu_->options),
-                                                 recompiling_lower(get_inputs(), k));
-                    if (!k.uses_barriers_or_shared && !k.uses_grid_coords &&
-                        !k.uses_telemetry && k.runtime_knobs.empty() &&
-                        !k.checks_compiled && !k.trap_non_finite_compiled && !k.probes_compiled) {
-                        k.cpu_->lower_direct_mir = recompiling_direct_mir(get_inputs(), k);
-                    }
-                    if (!k.uses_barriers_or_shared && !k.uses_grid_coords) {
-                        detail::install_recompiling_point_batch_builder(*k.cpu_, recompiling_point_batch(get_inputs(), k));
-                    }
+                                                 std::move(k.cpu_->lower));
                 }
             }
             hit.cache_status = CacheStatus::Hit;

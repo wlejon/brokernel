@@ -40,16 +40,29 @@ std::function<MslArtifact(std::string* err)> msl_variant_builder(const CompileRe
 
 // A CPU build with the code generator's options for `opts`, nothing lowered.
 std::shared_ptr<CompiledKernel::CpuBuild> new_cpu_build(const CompileOptions& opts);
-void install_point_batch_builder(CompiledKernel::CpuBuild& cpu,
-                                 std::shared_ptr<const CheckedModule> checked,
-                                 const CheckedFunction* fn,
-                                 std::vector<KernelParamInfo> block_bindings,
-                                 std::vector<std::string> check_labels);
-// A point-batch builder whose checked module `recompile` makes on first use
-// (a code-cache hit's): it returns the recompiled kernel's point_batch_cache,
-// or null with the reason.
-void install_recompiling_point_batch_builder(CompiledKernel::CpuBuild& cpu,
-                                             std::function<std::shared_ptr<void>(std::string&)> recompile);
+
+// What a kernel's CPU pieces lower from: its checked module and function and
+// the bindings and labels its GPU lowering gave it.
+struct CpuSource {
+    std::shared_ptr<const CheckedModule> checked;
+    const CheckedFunction* fn = nullptr;
+    std::vector<KernelParamInfo> block_bindings;
+    std::vector<std::string> check_labels;
+};
+// Makes the CpuSource, or null with the reason (a cache hit's compiles the
+// source again).
+using CpuSourceFn = std::function<std::shared_ptr<const CpuSource>(std::string& err)>;
+
+// Every piece of `k`'s CPU build made on first use (its lowering, its direct
+// MIR, its point-batch evaluators), each from `source`, which runs once for
+// all of them. A compile and a compile-cache hit both build through here, so
+// both have the same pieces.
+void install_cpu_build(const CompiledKernel& k, CompiledKernel::CpuBuild& cpu, CpuSourceFn source);
+// Lowers `cpu`'s CPU functions from `source` now, errors into `diags`.
+void lower_cpu_build(CompiledKernel::CpuBuild& cpu, const CpuSource& source, DiagnosticBag& diags);
+// The source install_cpu_build gave `cpu` (null once the build has run).
+CpuSourceFn cpu_source_of(const CompiledKernel::CpuBuild& cpu);
+void install_point_batch_builder(CompiledKernel::CpuBuild& cpu, CpuSourceFn source);
 
 // Appends GPU runtime `@knob` leaf arguments to `vk_args` (runtime_knobs.cpp).
 void append_gpu_runtime_knob_args(const CompiledKernel& k, std::vector<brass::gpu::VulkanArg>& vk_args);

@@ -322,6 +322,7 @@ const CompiledKernel::CpuBuild* cpu_build(const std::shared_ptr<CompiledKernel::
                 cpu->lower(*cpu);
                 cpu->lower = nullptr;   // and the checked module it held
             }
+            cpu->source.reset();
             if (cpu->point && cpu->error.empty()) {
                 brass::codegen::KernelJit jit_point(cpu->options);
                 cpu->point_fn = jit_point.compile(*cpu->point);

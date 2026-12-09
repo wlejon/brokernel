@@ -590,7 +590,8 @@ public:
     size_t coord_indices[3]{0, 0, 0};
     uint64_t base_slots[32]{};
     std::vector<std::vector<uint8_t>> owned_stores;
-    std::vector<std::shared_ptr<void>> retained_memory;
+    std::vector<uint8_t> knobs;   // the runtime @knobs' values, when made
+    uint64_t knob_generation = 0; // and their generation then
     CompiledKernel::PointBatchFn batch_fn = nullptr;
     uint32_t batch_lanes = 1;
     std::shared_ptr<ModuleCell> owner;   // the module the kernel came from
@@ -598,7 +599,10 @@ public:
 
     uint32_t arity() const noexcept override { return coord_arity; }
     uint32_t simdLanes() const noexcept override { return batch_lanes; }
-    bool stale() const noexcept override { return owner && owner->generation != generation; }
+    bool stale() const noexcept override {
+        if (owner && owner->generation != generation) return true;
+        return !knobs.empty() && kernel->runtime_knob_generation() != knob_generation;
+    }
 
     double eval2(double x, double z) const noexcept override {
         uint64_t slots[32];
@@ -773,19 +777,13 @@ std::shared_ptr<CpuPointSampler> pointSamplerOf(Value kernelOrBound,
                     return fail("pointSamplerOf: " + berr);
                 }
                 const uint64_t count = elemBytes ? static_cast<uint64_t>(bh->buffer->bytes() / elemBytes) : 0;
-                std::shared_ptr<void> live;
-                if (bh->buffer->residency() == BufferResidency::Host) live = bh->buffer->retainHostMemory();
                 if (!count) {
                     sampler->base_slots[slotOffset] = reinterpret_cast<uint64_t>(fastEmptyStorePtr());
-                } else if (live) {
-                    // A host buffer is read live: its writes are seen by the
-                    // patches built after them. Its memory is held here, so
-                    // destroy() leaves the sampler reading the last bytes.
-                    sampler->base_slots[slotOffset] = reinterpret_cast<uint64_t>(bh->buffer->hostDataForCpu());
-                    sampler->retained_memory.push_back(std::move(live));
                 } else {
-                    // A shared buffer (whose GPU writes reach its host copy
-                    // only when asked) or a tensor's memory: its bytes now.
+                    // Its bytes now, whatever the residency: the sampler is
+                    // read on other threads, and nothing the script does to
+                    // the buffer after (a write, a typed-array view's, a
+                    // dispatch, destroy()) reaches them.
                     const auto* src = static_cast<const uint8_t*>(bh->buffer->hostDataForCpu());
                     if (!src) return fail("pointSamplerOf: bound KernelBuffer #" + std::to_string(i) + " has no host bytes");
                     sampler->owned_stores.emplace_back(src, src + bh->buffer->bytes());
@@ -822,8 +820,11 @@ std::shared_ptr<CpuPointSampler> pointSamplerOf(Value kernelOrBound,
                     std::to_string(sampler->coord_arity));
     }
     if (!k->runtime_knobs.empty()) {
-        sampler->base_slots[fastPlanTotalSlots(*sampler->plan)] =
-            reinterpret_cast<uint64_t>(k->runtime_knob_data());
+        // The runtime @knobs as they are now, copied as the stores are.
+        sampler->knob_generation = k->runtime_knob_generation();
+        const auto* kd = static_cast<const uint8_t*>(k->runtime_knob_data());
+        sampler->knobs.assign(kd, kd + std::max<uint32_t>(k->runtime_knob_bytes, 4));
+        sampler->base_slots[fastPlanTotalSlots(*sampler->plan)] = reinterpret_cast<uint64_t>(sampler->knobs.data());
     }
     uint32_t kernelCoords[3]{0, 0, 0};
     bool mappedCoords = true;

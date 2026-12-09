@@ -87,10 +87,6 @@ public:
     virtual BufferResidency residency() const { return BufferResidency::Gpu; }
     /// Host pointer for CPU kernel.run() on Host/Shared buffers.
     virtual void* hostDataForCpu() { return nullptr; }
-    /// The host memory hostDataForCpu() points into, owned: holding it keeps
-    /// those bytes alive past destroy(). Null when the host memory is not the
-    /// buffer's own (a tensor's) or there is none.
-    virtual std::shared_ptr<void> retainHostMemory() { return nullptr; }
     /// Ensure host memory reflects latest GPU writes before CPU execution.
     virtual bool prepareForCpu(std::string* err) {
         if (err) *err = "this KernelBuffer is GPU-resident (pass a TypedArray or create with { residency: 'shared' | 'host' })";
@@ -108,6 +104,13 @@ public:
     }
     /// Record that GPU dispatch modified device memory.
     virtual void markGpuWritten() {}
+    /// A 'shared' buffer's device buffer (null for every other kind): what a
+    /// compiled KernelGraph's writes to it go to, in order with its dispatches.
+    virtual std::shared_ptr<GpuBuffer> deviceBuffer() const { return nullptr; }
+    /// The same bytes a write to deviceBuffer() put there, into a 'shared'
+    /// buffer's host copy, leaving it clean (no upload owed). A host copy the
+    /// GPU has written since it was read is left: it is read again whole.
+    virtual void writeHostCopy(size_t offset, const void* data, size_t n) {}
     /// Copy `n` bytes of `data` (now) to byte `offset`, after every dispatch
     /// so far.
     virtual bool write(size_t offset, const void* data, size_t n, std::string* err) = 0;
@@ -271,9 +274,10 @@ public:
     /// SIMD lane width used by evalBatch2/evalBatch3 (8 or 4 on AVX2/NEON, 1 if scalar).
     virtual uint32_t simdLanes() const noexcept { return 1; }
     /// Whether bro.kernel.reload() replaced the module this sampler's kernel
-    /// came from since it was made: its owner makes it again (pointSamplerOf
-    /// on the same kernel and arguments) to run the new code. Asked on the
-    /// thread that reloads (the realm's page thread).
+    /// came from, or setKnobs() changed the runtime @knobs it copied, since
+    /// it was made: its owner makes it again (pointSamplerOf on the same
+    /// kernel and arguments) to run the new code or values. Asked on the
+    /// thread that reloads and sets knobs (the realm's page thread).
     virtual bool stale() const noexcept { return false; }
     virtual double eval2(double x, double z) const noexcept = 0;
     virtual double eval3(double x, double y, double z) const noexcept = 0;
@@ -282,13 +286,11 @@ public:
 };
 
 /// Builds a thread-safe C++ CpuPointSampler from a `Kernel`, `KernelFn`, or
-/// bound function returned by `.bind(...)`. Bound TypedArray stores, 'shared'
-/// KernelBuffers and tensor-backed buffers are copied as they are now; a
-/// 'host' KernelBuffer is read live (its memory held by the sampler, so a
-/// destroy() leaves the last bytes), as are runtime `@knob`s. A live buffer or
-/// knob changed while another thread evaluates the sampler races with it: the
-/// owner changes them between evaluations. Returns nullptr (with `*err` set)
-/// if invalid.
+/// bound function returned by `.bind(...)`. Its bound stores (TypedArrays,
+/// KernelBuffers of any residency) and the kernel's runtime `@knob`s are
+/// copied as they are now, so nothing done to them after races with the
+/// threads evaluating it; a new sampler takes their changes. Returns nullptr
+/// (with `*err` set) if invalid.
 std::shared_ptr<CpuPointSampler> pointSamplerOf(bronze::Value kernelOrBound,
                                                 std::span<const bronze::Value> boundArgs = {},
                                                 std::string* err = nullptr);

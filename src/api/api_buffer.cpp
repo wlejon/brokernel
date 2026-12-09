@@ -22,7 +22,6 @@ public:
     size_t capacity() const override { return data_ ? data_->size() : 0; }
     BufferResidency residency() const override { return BufferResidency::Host; }
     void* hostDataForCpu() override { return data_ ? data_->data() : nullptr; }
-    std::shared_ptr<void> retainHostMemory() override { return data_; }
     bool prepareForCpu(std::string* err) override {
         if (!data_) {
             if (err) *err = "the KernelBuffer has been destroyed";
@@ -79,7 +78,6 @@ public:
     size_t capacity() const override { return gpu_ ? gpu_->capacity() : 0; }
     BufferResidency residency() const override { return BufferResidency::Shared; }
     void* hostDataForCpu() override { return host_ ? host_->data() : nullptr; }
-    std::shared_ptr<void> retainHostMemory() override { return host_; }
 
     bool prepareForCpu(std::string* err) override {
         if (!host_ || !gpu_) {
@@ -106,6 +104,11 @@ public:
         return true;
     }
     void markGpuWritten() override { gpuDirty_ = true; }
+    std::shared_ptr<GpuBuffer> deviceBuffer() const override { return gpu_; }
+    void writeHostCopy(size_t offset, const void* data, size_t n) override {
+        if (!host_ || gpuDirty_ || offset > bytes_ || n > bytes_ - offset) return;
+        if (n > 0) std::memcpy(host_->data() + offset, data, n);
+    }
 
     bool write(size_t offset, const void* data, size_t n, std::string* err) override {
         if (!host_ || !gpu_) {

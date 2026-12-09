@@ -539,6 +539,9 @@ public:
 
     void init_runtime_knobs();
     bool set_knobs(const std::unordered_map<std::string, ConstValue>& overrides) const;
+    // Takes the runtime knob values `from` has (the kernel a reload replaces)
+    // for each knob of the same key and type.
+    void adopt_knob_values(const CompiledKernel& from) const;
     const void* runtime_knob_data() const;
     uint64_t runtime_knob_generation() const;
 
@@ -598,6 +601,9 @@ public:
         std::string direct_mir_entry;
         std::string direct_mir_error;
         std::shared_ptr<void> point_batch_cache;
+        // What the pieces above lower from (detail::install_cpu_build),
+        // until the build has run.
+        std::shared_ptr<void> source;
     };
     std::shared_ptr<CpuBuild> cpu_;
 

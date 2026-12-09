@@ -125,6 +125,33 @@ bool CompiledKernel::set_knobs(const std::unordered_map<std::string, ConstValue>
     return true;
 }
 
+void CompiledKernel::adopt_knob_values(const CompiledKernel& from) const {
+    if (runtime_knobs.empty() || !runtime_knob_storage || !from.runtime_knob_storage ||
+        from.runtime_knob_storage == runtime_knob_storage) {
+        return;
+    }
+    std::vector<uint8_t> was;
+    {
+        std::lock_guard<std::mutex> lock(from.runtime_knob_storage->mu);
+        was = from.runtime_knob_storage->bytes;
+    }
+    std::lock_guard<std::mutex> lock(runtime_knob_storage->mu);
+    std::vector<uint8_t> staged = runtime_knob_storage->bytes;
+    bool changed = false;
+    for (const auto& rk : runtime_knobs) {
+        for (const auto& old : from.runtime_knobs) {
+            if (old.key != rk.key || !(old.type == rk.type) || old.byte_size != rk.byte_size) continue;
+            if (old.byte_offset + old.byte_size > was.size() || rk.byte_offset + rk.byte_size > staged.size()) break;
+            std::memcpy(staged.data() + rk.byte_offset, was.data() + old.byte_offset, rk.byte_size);
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return;
+    runtime_knob_storage->bytes.swap(staged);
+    runtime_knob_storage->generation.fetch_add(1, std::memory_order_release);
+}
+
 const void* CompiledKernel::runtime_knob_data() const {
     return runtime_knob_storage ? runtime_knob_storage->bytes.data() : nullptr;
 }

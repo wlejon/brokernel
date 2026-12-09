@@ -48,6 +48,7 @@ set(BROKERNEL_SOURCES
     src/ast_cache.cpp
     src/compile_cache.cpp
     src/compile_result.cpp
+    src/cpu_build_install.cpp
     src/compile_result_io.cpp
     src/kernel_report.cpp
     src/kernel_verify.cpp

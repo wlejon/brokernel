@@ -292,6 +292,13 @@ bool executeGraphImpl(GraphHandle& g, std::optional<Value> params, bool flushBat
             if (!b->prepareForGpu(err)) return false;
         }
         if (!g.compiled->execute(flushBatch, err)) return false;
+        // A write to a 'shared' buffer went to its device buffer: its host
+        // copy takes the same bytes, in order.
+        for (const auto& step : g.steps) {
+            if (step.kind == GpuGraphStep::Kind::Write && step.targetBuffer->deviceBuffer()) {
+                step.targetBuffer->writeHostCopy(step.byteOffset, step.writeBytes.data(), step.writeBytes.size());
+            }
+        }
         for (const auto& b : g.writeBuffers) b->markGpuWritten();
     } else {
         // Step by step, each step's buffers prepared and marked as an eager
