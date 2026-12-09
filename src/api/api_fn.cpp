@@ -740,6 +740,11 @@ std::shared_ptr<const CompiledKernel> unwrapFnPointKernelShared(Value self) {
     return std::shared_ptr<const CompiledKernel>(h->point_result, h->point_kernel);
 }
 
+std::shared_ptr<ModuleCell> fnOwnerCell(Value self) {
+    FnHandle* h = fnHandle(self);
+    return h ? h->owner : nullptr;
+}
+
 void decorateModuleExtras(ev::ObjectBuilder& b) {
     b.accessor("consts", [](Value self, std::span<const Value>) -> Value {
         auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(self));

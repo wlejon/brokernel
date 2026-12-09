@@ -279,7 +279,8 @@ private:
     std::vector<std::vector<uint8_t>> bytes_;
 };
 
-void recordGraphDispatch(const KernelHandle& h,
+void recordGraphDispatch(Value kernelValue,
+                         const KernelHandle& h,
                          std::shared_ptr<GpuLaunch> launch,
                          std::shared_ptr<GpuBuffer> counts,
                          size_t countsOffset,
@@ -420,6 +421,8 @@ Value evalResolvedKernel(KernelHandle& h, std::span<const Value> args, const cha
 Value runResolvedKernel(KernelHandle& h, std::span<const Value> args);
 Value evalFnWithArgs(Value self, std::span<const Value> args);
 std::shared_ptr<const CompiledKernel> unwrapFnPointKernelShared(Value self);
+// The module a KernelFn came from (null: none).
+std::shared_ptr<ModuleCell> fnOwnerCell(Value self);
 void decorateBind(ev::ObjectBuilder& b, bool isFn);
 void decorateStructViewBind(ev::ObjectBuilder& b);
 Value makeTypedArrayFromVec(std::shared_ptr<std::vector<uint8_t>> vec,

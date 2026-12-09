@@ -568,12 +568,15 @@ public:
     size_t coord_indices[3]{0, 0, 0};
     uint64_t base_slots[32]{};
     std::vector<std::vector<uint8_t>> owned_stores;
-    std::vector<std::shared_ptr<GpuBuffer>> pinned_buffers;
+    std::vector<std::shared_ptr<void>> retained_memory;
     CompiledKernel::PointBatchFn batch_fn = nullptr;
     uint32_t batch_lanes = 1;
+    std::shared_ptr<ModuleCell> owner;   // the module the kernel came from
+    uint64_t generation = 0;             // the owner's, when made
 
     uint32_t arity() const noexcept override { return coord_arity; }
     uint32_t simdLanes() const noexcept override { return batch_lanes; }
+    bool stale() const noexcept override { return owner && owner->generation != generation; }
 
     double eval2(double x, double z) const noexcept override {
         uint64_t slots[32];
@@ -636,6 +639,7 @@ std::shared_ptr<CpuPointSampler> pointSamplerOf(Value kernelOrBound,
 
     std::shared_ptr<const CompileResult> modRes;
     std::shared_ptr<const CompiledKernel> k;
+    std::shared_ptr<ModuleCell> owner;
     std::vector<bool> pinned;
     std::vector<Value> pinnedVals;
 
@@ -645,9 +649,11 @@ std::shared_ptr<CpuPointSampler> pointSamplerOf(Value kernelOrBound,
         }
         if (closure->is_fn) {
             k = unwrapFnPointKernelShared(closure->target.get());
+            owner = fnOwnerCell(closure->target.get());
         } else if (KernelHandle* kh = kernelHandle(closure->target.get())) {
             k = kh->kernel;
             modRes = kh->module_result;
+            owner = kh->owner;
         }
         if (!k) return fail("pointSamplerOf: bound target is not a valid Kernel or KernelFn");
         pinned.resize(closure->slots.size(), false);
@@ -662,8 +668,10 @@ std::shared_ptr<CpuPointSampler> pointSamplerOf(Value kernelOrBound,
         if (KernelHandle* kh = kernelHandle(kernelOrBound)) {
             k = kh->kernel;
             modRes = kh->module_result;
+            owner = kh->owner;
         } else {
             k = unwrapFnPointKernelShared(kernelOrBound);
+            owner = fnOwnerCell(kernelOrBound);
         }
         if (!k) return fail("pointSamplerOf: expected a Kernel, KernelFn, or bound kernel");
         pinned.resize(boundArgs.size(), false);
@@ -696,6 +704,8 @@ std::shared_ptr<CpuPointSampler> pointSamplerOf(Value kernelOrBound,
     auto sampler = std::make_shared<CpuPointSamplerImpl>();
     sampler->module_result = std::move(modRes);
     sampler->kernel = k;
+    if (owner) sampler->generation = owner->generation;
+    sampler->owner = std::move(owner);
     sampler->plan = std::move(plan);
 
     // Reserve up front so owned_stores vectors never reallocate and invalidate pointers.
@@ -730,7 +740,10 @@ std::shared_ptr<CpuPointSampler> pointSamplerOf(Value kernelOrBound,
             }
             const Value v = pinnedVals[i];
             if (auto* bh = static_cast<BufferHandle*>(g_bufferClass.unwrap(v))) {
-                if (!bh->buffer || bh->buffer->residency() == BufferResidency::Gpu) {
+                if (!bh->buffer || bh->buffer->isDestroyed()) {
+                    return fail("pointSamplerOf: bound KernelBuffer #" + std::to_string(i) + " has been destroyed");
+                }
+                if (bh->buffer->residency() == BufferResidency::Gpu) {
                     return fail("pointSamplerOf: bound KernelBuffer must have 'host' or 'shared' residency");
                 }
                 std::string berr;
@@ -738,10 +751,25 @@ std::shared_ptr<CpuPointSampler> pointSamplerOf(Value kernelOrBound,
                     return fail("pointSamplerOf: " + berr);
                 }
                 const uint64_t count = elemBytes ? static_cast<uint64_t>(bh->buffer->bytes() / elemBytes) : 0;
-                const void* ptr = count ? bh->buffer->hostDataForCpu() : fastEmptyStorePtr();
-                sampler->base_slots[slotOffset] = reinterpret_cast<uint64_t>(ptr);
+                std::shared_ptr<void> live;
+                if (bh->buffer->residency() == BufferResidency::Host) live = bh->buffer->retainHostMemory();
+                if (!count) {
+                    sampler->base_slots[slotOffset] = reinterpret_cast<uint64_t>(fastEmptyStorePtr());
+                } else if (live) {
+                    // A host buffer is read live: its writes are seen by the
+                    // patches built after them. Its memory is held here, so
+                    // destroy() leaves the sampler reading the last bytes.
+                    sampler->base_slots[slotOffset] = reinterpret_cast<uint64_t>(bh->buffer->hostDataForCpu());
+                    sampler->retained_memory.push_back(std::move(live));
+                } else {
+                    // A shared buffer (whose GPU writes reach its host copy
+                    // only when asked) or a tensor's memory: its bytes now.
+                    const auto* src = static_cast<const uint8_t*>(bh->buffer->hostDataForCpu());
+                    if (!src) return fail("pointSamplerOf: bound KernelBuffer #" + std::to_string(i) + " has no host bytes");
+                    sampler->owned_stores.emplace_back(src, src + bh->buffer->bytes());
+                    sampler->base_slots[slotOffset] = reinterpret_cast<uint64_t>(sampler->owned_stores.back().data());
+                }
                 sampler->base_slots[slotOffset + 1] = count;
-                sampler->pinned_buffers.push_back(bh->buffer);
             } else if (ev::isTypedArray(v)) {
                 const auto info = ev::typedArrayInfo(v);
                 if (!info.data && info.byteLength > 0) {

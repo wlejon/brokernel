@@ -3,9 +3,11 @@
 // named dynamic scalar parameters (rec.scalar(name, init)) so hot GPU pipelines
 // replay in one C++ call with zero JS dispatch overhead.
 #include "api_internal.h"
+#include "../compile_internal.h"
 
 #include <brass/gpu/vulkan_driver.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -37,6 +39,7 @@ struct GraphScalarSlot {
 struct RecordingContext {
     GpuDevice* device = nullptr;
     std::vector<GpuGraphStep> steps;
+    std::vector<ev::Persistent> stepKernels;   // a dispatch's Kernel, per step (empty for a write)
     std::vector<std::shared_ptr<const CompileResult>> moduleResults;
     std::vector<std::shared_ptr<GpuBuffer>> allBuffers;
     std::vector<std::shared_ptr<GpuBuffer>> writeBuffers;
@@ -60,6 +63,9 @@ struct GraphHandle {
     GpuDevice* device = nullptr;
     bool destroyed = false;
     std::vector<GpuGraphStep> steps;
+    // Each dispatch's Kernel: a run follows bro.kernel.reload() through it.
+    std::vector<ev::Persistent> stepKernels;
+    std::vector<brass::gpu::VulkanArg> knobScratch;
     std::vector<std::shared_ptr<const CompileResult>> moduleResults;
     std::vector<std::shared_ptr<GpuBuffer>> allBuffers;
     std::vector<std::shared_ptr<GpuBuffer>> writeBuffers;
@@ -112,9 +118,7 @@ void patchScalarBinding(GraphHandle& g, const ScalarBinding& b, Value v) {
     auto setArg = [&](uint32_t argIdx, brass::gpu::VulkanArg arg) {
         if (argIdx >= step.launch->args.size()) return;
         step.launch->args[argIdx] = arg;
-        if (g.compiled) {
-            g.compiled->patchScalar(b.stepIndex, argIdx, static_cast<uint8_t>(arg.kind()), arg.bits());
-        }
+        if (g.compiled) g.compiled->invalidateStep(b.stepIndex);
     };
 
     switch (b.scalarKind) {
@@ -167,6 +171,81 @@ bool applyScalarByName(GraphHandle& g, const std::string& name, Value v, std::st
     return true;
 }
 
+// Whether a launch made for `a` is a launch of `b`: the same arguments, laid
+// out the same, over the same workgroups.
+bool sameInterface(const CompiledKernel& a, const CompiledKernel& b) {
+    if (a.params.size() != b.params.size() || a.runtime_knobs.size() != b.runtime_knobs.size()) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (std::max(1u, a.local_size[i]) != std::max(1u, b.local_size[i])) return false;
+    }
+    if (a.probes_compiled != b.probes_compiled || a.checks_compiled != b.checks_compiled ||
+        a.trap_non_finite_compiled != b.trap_non_finite_compiled || a.uses_telemetry != b.uses_telemetry) {
+        return false;
+    }
+    for (size_t i = 0; i < a.params.size(); ++i) {
+        const KernelParamInfo& pa = a.params[i];
+        const KernelParamInfo& pb = b.params[i];
+        if (pa.role != pb.role || !(pa.type == pb.type) || pa.access != pb.access ||
+            pa.mir_param_index != pb.mir_param_index || pa.mir_param_count != pb.mir_param_count) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Before a run: a dispatch whose module bro.kernel.reload() replaced runs
+// the new compile (its launch is the same when the kernel's interface is),
+// and a kernel's runtime @knobs take their current values.
+bool followKernels(GraphHandle& g, GpuDevice& dev, std::string* err) {
+    bool recompile = false;
+    for (size_t i = 0; i < g.steps.size(); ++i) {
+        GpuGraphStep& step = g.steps[i];
+        if (step.kind == GpuGraphStep::Kind::Write || i >= g.stepKernels.size()) continue;
+        KernelHandle* h = kernelHandle(g.stepKernels[i].get());
+        if (!h || !h->kernel) continue;
+        if (h->kernel != step.kernel) {
+            if (!sameInterface(*step.kernel, *h->kernel)) {
+                if (err) {
+                    *err = "kernel '" + step.kernel->name +
+                           "' was reloaded with different parameters: record the KernelGraph again";
+                }
+                return false;
+            }
+            if (!h->program) {
+                h->program = dev.createProgram(*h->kernel, err);
+                if (!h->program) return false;
+            }
+            step.kernel = h->kernel;
+            step.program = h->program;
+            recompile = true;
+        }
+        if (!step.kernel->runtime_knobs.empty() && step.launch->knob_arg_index != static_cast<size_t>(-1)) {
+            g.knobScratch.clear();
+            detail::append_gpu_runtime_knob_args(*step.kernel, g.knobScratch);
+            const size_t at = step.launch->knob_arg_index;
+            if (at + g.knobScratch.size() > step.launch->args.size()) continue;
+            bool changed = false;
+            for (size_t k = 0; k < g.knobScratch.size(); ++k) {
+                brass::gpu::VulkanArg& cur = step.launch->args[at + k];
+                if (cur.kind() != g.knobScratch[k].kind() || cur.bits() != g.knobScratch[k].bits()) {
+                    cur = g.knobScratch[k];
+                    changed = true;
+                }
+            }
+            if (changed && g.compiled) g.compiled->invalidateStep(static_cast<uint32_t>(i));
+        }
+    }
+    if (recompile) {
+        std::string cerr;
+        g.compiled = dev.compileGraph(g.steps, &cerr);
+        if (!g.compiled && !cerr.empty()) {
+            if (err) *err = cerr;
+            return false;
+        }
+    }
+    return true;
+}
+
 bool executeGraphImpl(GraphHandle& g, std::optional<Value> params, bool flushBatch, std::string* err) {
     if (g.destroyed) {
         if (err) *err = "the KernelGraph has been destroyed";
@@ -181,12 +260,12 @@ bool executeGraphImpl(GraphHandle& g, std::optional<Value> params, bool flushBat
         if (err) *err = "KernelGraph belongs to a different GPU device";
         return false;
     }
+    if (!followKernels(g, *dev, err)) return false;
     for (const auto& b : g.allBuffers) {
         if (!b || b->isDestroyed()) {
             if (err) *err = "a KernelBuffer captured by this KernelGraph has been destroyed";
             return false;
         }
-        if (!b->prepareForGpu(err)) return false;
     }
     if (params.has_value() && !ev::isUndefined(*params) && !ev::isNull(*params)) {
         if (!ev::isObject(*params)) {
@@ -207,20 +286,37 @@ bool executeGraphImpl(GraphHandle& g, std::optional<Value> params, bool flushBat
     }
 
     if (g.compiled) {
+        // (A compiled graph's writes go to device buffers: its host copies
+        // are brought over once, before any of it runs.)
+        for (const auto& b : g.allBuffers) {
+            if (!b->prepareForGpu(err)) return false;
+        }
         if (!g.compiled->execute(flushBatch, err)) return false;
+        for (const auto& b : g.writeBuffers) b->markGpuWritten();
     } else {
+        // Step by step, each step's buffers prepared and marked as an eager
+        // dispatch's are: a Write to a shared buffer between two dispatches
+        // reaches the GPU before the second reads it.
         if (flushBatch) dev->beginBatch();
         bool ok = true;
         for (const auto& step : g.steps) {
             if (step.kind == GpuGraphStep::Kind::Write) {
                 ok = step.targetBuffer->write(step.byteOffset, step.writeBytes.data(), step.writeBytes.size(), err);
-            } else if (step.kind == GpuGraphStep::Kind::DispatchCounted) {
+                if (!ok) break;
+                continue;
+            }
+            for (const auto& b : step.buffers) {
+                if (!(ok = b->prepareForGpu(err))) break;
+            }
+            if (!ok) break;
+            if (step.kind == GpuGraphStep::Kind::DispatchCounted) {
                 ok = dev->dispatchCounted(*step.program, *step.kernel, *step.launch,
                                           *step.targetBuffer, step.byteOffset, err);
             } else {
                 ok = dev->dispatch(*step.program, *step.kernel, *step.launch, err);
             }
             if (!ok) break;
+            for (const auto& b : step.writeBuffers) b->markGpuWritten();
         }
         if (flushBatch) {
             std::string endErr;
@@ -230,10 +326,6 @@ bool executeGraphImpl(GraphHandle& g, std::optional<Value> params, bool flushBat
             }
         }
         if (!ok) return false;
-    }
-
-    for (const auto& b : g.writeBuffers) {
-        if (b) b->markGpuWritten();
     }
     return true;
 }
@@ -309,6 +401,7 @@ Value js_graphDestroy(Value self, std::span<const Value>) {
     g->destroyed = true;
     g->compiled.reset();
     g->steps.clear();
+    g->stepKernels.clear();
     g->allBuffers.clear();
     g->writeBuffers.clear();
     g->moduleResults.clear();
@@ -348,6 +441,7 @@ Value js_record(Value, std::span<const Value> args) {
     auto gh = std::make_unique<GraphHandle>();
     gh->device = dev;
     gh->steps = std::move(ctx.steps);
+    gh->stepKernels = std::move(ctx.stepKernels);
     gh->moduleResults = std::move(ctx.moduleResults);
     gh->allBuffers = std::move(ctx.allBuffers);
     gh->writeBuffers = std::move(ctx.writeBuffers);
@@ -373,6 +467,14 @@ void decorateGraph(ev::ObjectBuilder& b) {
     b.accessor("commandCount", [](Value self, std::span<const Value>) -> Value {
         auto* g = static_cast<GraphHandle*>(g_graphClass.unwrap(self));
         return g ? ev::fromDouble(static_cast<double>(g->steps.size())) : ev::undefined();
+    });
+    // Whether the device packed the graph (push constants and hazards made
+    // once); false: it replays step by step (a shared buffer's write or
+    // counts, a kernel's spilled parameters, a tensor's memory, a device
+    // with no packed graphs).
+    b.accessor("prepacked", [](Value self, std::span<const Value>) -> Value {
+        auto* g = static_cast<GraphHandle*>(g_graphClass.unwrap(self));
+        return g ? ev::fromBool(g->compiled != nullptr) : ev::undefined();
     });
     b.accessor("scalars", [](Value self, std::span<const Value>) -> Value {
         auto* g = static_cast<GraphHandle*>(g_graphClass.unwrap(self));
@@ -400,7 +502,8 @@ bool tryUnwrapGraphScalar(Value v, uint32_t& outScalarId, double& outInitialValu
     return true;
 }
 
-void recordGraphDispatch(const KernelHandle& h,
+void recordGraphDispatch(Value kernelValue,
+                         const KernelHandle& h,
                          std::shared_ptr<GpuLaunch> launch,
                          std::shared_ptr<GpuBuffer> counts,
                          size_t countsOffset,
@@ -426,9 +529,13 @@ void recordGraphDispatch(const KernelHandle& h,
     step.program = h.program;
     step.kernel = h.kernel;
     step.launch = std::move(launch);
+    step.buffers = buffers;
+    if (counts) step.buffers.push_back(counts);
+    step.writeBuffers = writeBuffers;
     step.targetBuffer = std::move(counts);
     step.byteOffset = countsOffset;
     ctx.steps.push_back(std::move(step));
+    ctx.stepKernels.emplace_back(kernelValue);
 }
 
 void recordGraphWrite(std::shared_ptr<GpuBuffer> dst, size_t byteOffset, const uint8_t* data, size_t n) {
@@ -442,6 +549,7 @@ void recordGraphWrite(std::shared_ptr<GpuBuffer> dst, size_t byteOffset, const u
         step.writeBytes.assign(data, data + n);
     }
     ctx.steps.push_back(std::move(step));
+    ctx.stepKernels.emplace_back();
 }
 
 void installGraphClasses() {

@@ -369,6 +369,7 @@ bool CompiledKernel::gpu_launch(
         out.probe_arg_index = vk_args.size();
         vk_args.emplace_back(uint64_t(0));
     }
+    if (!runtime_knobs.empty()) out.knob_arg_index = vk_args.size();
     detail::append_gpu_runtime_knob_args(*this, vk_args);
     detail::append_gpu_telemetry_args(*this, out, vk_args);
     if (probes_compiled && stage == Stage::Compute && has_conditional_probes()) {

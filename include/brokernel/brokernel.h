@@ -427,6 +427,9 @@ struct GpuLaunch {
     uint32_t groups[3] = {1, 1, 1};
     uint32_t local_size[3] = {1, 1, 1};
     size_t probe_arg_index = static_cast<size_t>(-1);
+    // Where the runtime @knob values start in `args` (a replayed launch takes
+    // the knobs' current values there).
+    size_t knob_arg_index = static_cast<size_t>(-1);
     size_t probe_if_arg_index = static_cast<size_t>(-1);
     size_t check_arg_index = static_cast<size_t>(-1);
     size_t telemetry_arg_index = static_cast<size_t>(-1);

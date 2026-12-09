@@ -117,7 +117,7 @@ Value dispatchKernel(Value self, std::span<const Value> args, std::shared_ptr<Gp
         if (!k.gpu_launch(shape, pack.gpuArgs(), 0, *launch, &err)) {
             return ev::throwError(what + ": " + err);
         }
-        recordGraphDispatch(*h, std::move(launch), std::move(counts), offset,
+        recordGraphDispatch(self, *h, std::move(launch), std::move(counts), offset,
                             pack.buffers(), pack.writeBuffers(), pack.graphScalars());
         return ev::undefined();
     }
