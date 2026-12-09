@@ -547,6 +547,32 @@ void test_build_stamp() {
     std::cout << "  build stamp: ok\n";
 }
 
+// The entries of a build no longer run are deleted when a third build sets
+// the cache: the two most recent keep theirs.
+void test_old_builds_retired() {
+    const fs::path dir = fresh_dir("retire");
+    auto stamped = [&](const char* stamp) {
+        CompileCacheConfig c;
+        c.dir = dir;
+        c.build_stamp = stamp;
+        set_compile_cache(c);
+        // (Each build's turn a moment after the last: the lists order by mtime.)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return compile_with(kRootSrc, kShapesSrc, base_options());
+    };
+    CHECK(stamped("build A").cache_note == "no entry");
+    CHECK(stamped("build B").cache_note == "no entry");
+    CHECK(stamped("build B").cache_status == CacheStatus::Hit);
+    CHECK(stamped("build A").cache_status == CacheStatus::Hit);   // two builds: both kept
+    CHECK(stamped("build C").cache_note == "no entry");           // B, the oldest, goes
+    CHECK(stamped("build A").cache_status == CacheStatus::Hit);
+    CHECK(stamped("build B").cache_note == "no entry");
+    size_t lists = 0;
+    for (const auto& e : fs::directory_iterator(dir / "builds")) lists += e.path().extension() == ".keys";
+    CHECK(lists == 2);
+    std::cout << "  old builds retired: ok\n";
+}
+
 // A kernel's CPU build is stored as native code on its first run, and a
 // later hit's kernel loads it: nothing is compiled again (before, a hit's CPU
 // build compiled the whole source again, every process). The source's
@@ -765,6 +791,7 @@ int main() {
     test_damaged_entries();
     test_old_format_removed();
     test_build_stamp();
+    test_old_builds_retired();
     test_cpu_builds_cached();
     test_size_limit();
     test_threads();

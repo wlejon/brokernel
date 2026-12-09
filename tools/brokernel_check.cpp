@@ -1,4 +1,5 @@
 #include "brokernel/brokernel.h"
+#include "brokernel/hints.h"
 
 #include <brass/mir/module.hpp>
 #include <brass/mir/printer.hpp>
@@ -9,6 +10,7 @@
 #include <map>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -53,6 +55,8 @@ void printUsage(std::ostream& os) {
        << "  --each-entry               Compile each entry of a file on its own (each @kernel / @compute /\n"
        << "                             @vertex / @fragment fn; a module with none: each fn, and one\n"
        << "                             that builds only inside a stage is a note, not a failure)\n"
+       << "  --no-hints                 Leave out the notes on where a language feature would say more\n"
+       << "                             (arguments by name, a struct for a store read at fixed indices)\n"
        << "  -I <dir>                   Add module search path (repeatable)\n"
        << "  --resolve <prefix>=<dir>   Map <prefix>::name to <dir>/<name>.bk (repeatable)\n"
        << "  --verify                   Verify Compute SPIR-V safety & barrier uniformity\n"
@@ -307,6 +311,7 @@ int main(int argc, char** argv) {
     std::vector<ResolveMapping> resolvers;
     std::vector<std::string> inputs;
     bool verify = false;
+    bool hints = true;
     bool sandbox = false;
     bool no_spirv = false;
     bool enable_checks = false;
@@ -327,6 +332,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify") {
             verify = true;
+            continue;
+        }
+        if (arg == "--no-hints") {
+            hints = false;
             continue;
         }
         if (arg == "--sandbox") {
@@ -575,6 +584,15 @@ int main(int argc, char** argv) {
             const auto& items = u.res.diagnostics.items();
             out.diagnostics.insert(out.diagnostics.end(), items.begin(), items.end());
         }
+        if (hints) {
+            std::ifstream in(file, std::ios::binary);
+            std::stringstream ss;
+            ss << in.rdbuf();
+            brokernel::DiagnosticBag pd, hd;
+            if (auto ast = brokernel::parse_source(ss.str(), file.string(), pd)) brokernel::add_module_hints(*ast, hd);
+            const auto& items = hd.items();
+            out.diagnostics.insert(out.diagnostics.end(), items.begin(), items.end());
+        }
         // Which builds each function is inlined into (a helper's callers).
         std::map<std::string, std::vector<std::string>> callers_of;
         for (const auto& u : units) {
@@ -656,6 +674,15 @@ int main(int argc, char** argv) {
 
         if (out.ok) {
             ++passed;
+            if (!json) {
+                // Its notes and warnings, once each (every entry's build reports them).
+                std::set<std::string> shown;
+                for (const auto& d : out.diagnostics) {
+                    if (d.severity == brokernel::Severity::Error) continue;
+                    std::string text = d.format();
+                    if (shown.insert(text).second) std::cerr << text << "\n";
+                }
+            }
         } else {
             ++failed;
             if (!json) {

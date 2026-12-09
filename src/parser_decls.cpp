@@ -72,10 +72,10 @@ std::unique_ptr<ModuleAst> Parser::parse() {
 
 std::vector<std::string> Parser::parse_ident_path(const char* what) {
     std::vector<std::string> parts;
-    const Token& first = consume(TokenKind::Ident, what);
+    const Token& first = consume_path_segment(what);
     if (!first.text.empty()) parts.push_back(first.text);
     while (match(TokenKind::ColonColon)) {
-        if (check(TokenKind::Ident)) {
+        if (check_path_segment()) {
             parts.push_back(advance().text);
         } else {
             break;
@@ -144,7 +144,7 @@ ImportDecl Parser::parse_import(bool is_pub) {
         imp.span = SourceSpan::merge(imp.span, previous().span);
         return imp;
     }
-    imp.module_path.push_back(consume(TokenKind::Ident, "module name").text);
+    imp.module_path.push_back(consume_path_segment("module name").text);
     while (match(TokenKind::ColonColon)) {
         if (match(TokenKind::Star)) { imp.wildcard = true; break; }
         if (match(TokenKind::LBrace)) {
@@ -156,7 +156,7 @@ ImportDecl Parser::parse_import(bool is_pub) {
             consume(TokenKind::RBrace, "'}' after import list");
             break;
         }
-        imp.module_path.push_back(consume(TokenKind::Ident, "module path segment").text);
+        imp.module_path.push_back(consume_path_segment("module path segment").text);
     }
     if (match(TokenKind::KwAs)) imp.alias = consume(TokenKind::Ident, "module alias").text;
     match(TokenKind::Semi);

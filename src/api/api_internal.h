@@ -7,6 +7,8 @@
 #include "embed/embed_object_builder.h"
 #include "embed/embed_typed_array.h"
 
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -102,6 +104,49 @@ inline bool isStore(const KernelParamInfo& p) {
     return p.role == ParamRole::Store || p.role == ParamRole::Stencil;
 }
 
+// A plain JS object: not an array, typed array, function or kernel handle.
+bool isPlainObject(Value v);
+// Object.keys(obj).
+std::vector<std::string> objectOwnKeys(Value obj, const std::string& what);
+size_t countPassedParams(const CompiledKernel& k) noexcept;
+
+// Named arguments (api_named.cpp): a call's arguments are named when they are
+// one plain object and the kernel would not take that object positionally
+// (its only argument a struct, which takes a plain object of its fields,
+// unless the object's one key is that parameter's name).
+bool isNamedArgs(const CompiledKernel& k, std::span<const Value> js);
+// The kernel's passed arguments in order, taken from the named-argument
+// object `obj`. A name the kernel does not take is an error. A parameter the
+// object leaves out (or gives as undefined) is undefined in `out` when
+// `allowMissing` (bind's holes), else an error naming every one missing.
+void resolveNamedArgs(const CompiledKernel& k, Value obj, const std::string& what, bool allowMissing,
+                      std::vector<ev::Persistent>& out);
+
+inline bool isIntegerKind(ScalarKind sk) {
+    return sk == ScalarKind::I32 || sk == ScalarKind::U32 || sk == ScalarKind::I64 || sk == ScalarKind::U64;
+}
+// A JS number given to an integer parameter must be integral: 1.7 for an i32
+// is a caller's mistake, not a value to truncate. (BigInts and booleans pass.)
+inline bool integralForKind(ScalarKind sk, Value v) {
+    if (!isIntegerKind(sk) || !ev::isNumber(v)) return true;
+    const double d = ev::toDouble(v);
+    return std::isfinite(d) && std::trunc(d) == d;
+}
+inline std::string numberText(Value v) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%.17g", ev::toDouble(v));
+    return buf;
+}
+inline const char* scalarKindName(ScalarKind sk) {
+    switch (sk) {
+        case ScalarKind::I32: return "i32";
+        case ScalarKind::U32: return "u32";
+        case ScalarKind::I64: return "i64";
+        case ScalarKind::U64: return "u64";
+        default: return "integer";
+    }
+}
+
 inline std::optional<bronze::ElementKind> elementKindOf(ScalarKind sk) {
     switch (sk) {
         case ScalarKind::F32:
@@ -151,16 +196,18 @@ public:
     ArgPack(const CompiledKernel& k, std::span<const Value> js, const std::string& what, bool gpu = false) {
         size_t passed = 0;
         for (const auto& p : k.params) passed += isPassed(p) ? 1 : 0;
-        if (js.size() != passed) {
+        if (isNamedArgs(k, js)) resolveNamedArgs(k, js[0], what, /*allowMissing=*/false, named_);
+        const size_t given = named_.empty() ? js.size() : named_.size();
+        if (given != passed) {
             ev::throwTypeError(what + ": kernel '" + k.name + "' takes " + std::to_string(passed) +
-                               " argument(s), got " + std::to_string(js.size()));
+                               " argument(s), got " + std::to_string(given));
         }
         args_.resize(passed);
         bytes_.resize(passed);
         size_t i = 0;
         for (const auto& p : k.params) {
             if (!isPassed(p)) continue;
-            const Value v = js[i];
+            const Value v = at(js, i);
             if (isStore(p) && gpu) {
                 auto* h = static_cast<BufferHandle*>(g_bufferClass.unwrap(v));
                 if (!h) ev::throwTypeError(what + ": '" + p.name + "' is a store and takes a KernelBuffer");
@@ -198,6 +245,10 @@ public:
                     if (!ev::isNumber(v) && !ev::isBigInt(v) && !ev::isBool(v)) {
                         ev::throwTypeError(what + ": '" + p.name + "' takes a number");
                     }
+                    if (!integralForKind(p.type.scalar, v)) {
+                        ev::throwTypeError(what + ": '" + p.name + "' is " + scalarKindName(p.type.scalar) +
+                                           " and takes an integer, got " + numberText(v));
+                    }
                     args_[i] = scalarArg(p.type.scalar, v);
                 }
             } else if (ev::isTypedArray(v)) {
@@ -226,7 +277,12 @@ public:
                 const size_t eb = scalarBytes(sk);
                 bytes_[i].assign(n * eb, 0);
                 for (uint32_t e = 0; e < n; ++e) {
-                    const double d = ev::toDouble(ev::getElement(v, e));
+                    const Value ev_e = ev::getElement(v, e);
+                    if (!integralForKind(sk, ev_e)) {
+                        ev::throwTypeError(what + ": '" + p.name + "' is a vector of " + scalarKindName(sk) +
+                                           " and takes integers, got " + numberText(ev_e));
+                    }
+                    const double d = ev::toDouble(ev_e);
                     uint8_t* at = bytes_[i].data() + e * eb;
                     if (sk == ScalarKind::F64) {
                         std::memcpy(at, &d, 8);
@@ -253,7 +309,7 @@ public:
 
     std::span<const KernelArg> bind(std::span<const Value> js) {
         for (size_t i : stores_) {
-            const auto info = ev::typedArrayInfo(js[i]);
+            const auto info = ev::typedArrayInfo(at(js, i));
             args_[i] = KernelArg::buffer(static_cast<void*>(info.data), info.byteLength);
         }
         return args_;
@@ -271,6 +327,11 @@ public:
     }
 
 private:
+    // The i-th passed argument: positional, or resolved from named arguments
+    // (held, since the young generation moves).
+    Value at(std::span<const Value> js, size_t i) const { return named_.empty() ? js[i] : named_[i].get(); }
+
+    std::vector<ev::Persistent> named_;
     std::vector<KernelArg> args_;
     std::vector<std::shared_ptr<GpuBuffer>> buffers_;
     std::vector<std::shared_ptr<GpuBuffer>> write_buffers_;

@@ -13,9 +13,12 @@
 // cache brokernel kept before (`*.bkc`) are never read, and are deleted when
 // a cache is set on their directory.
 //
-// An entry is keyed by brass's build (KeyBuilder::add_brass_build: its
-// version, its binary, the target and the CPU features codegen reads),
-// brokernel's version and binary (or build_stamp), the source, its file name,
+// An entry is keyed by brass's codegen (KeyBuilder::add_brass_codegen: a
+// hash of its sources, the target and the CPU features codegen reads),
+// brokernel's version and a hash of its sources (or build_stamp), so a relink
+// that changes neither compiler keeps every entry (setting a cache deletes
+// the entries of every build but the two that set it last: builds/*.keys);
+// the source, its file name,
 // every CompileOptions field (knob overrides in any order) and the modules
 // given by name. It records each module the compile read otherwise (as it was
 // asked for, where it resolved and a hash of its source), and a lookup
@@ -46,8 +49,8 @@ struct CompileCacheConfig {
     std::filesystem::path dir;              // empty: no cache
     uint64_t max_bytes = 512ull << 20;      // 0: no bound
     // What identifies brokernel's build in the key, beside brass's own.
-    // Empty: the binary that holds brokernel's code (its path, size and
-    // mtime), which covers the built-in modules linked into it.
+    // Empty: a hash of brokernel's sources taken at build time, which covers
+    // the built-in modules linked into it.
     std::string build_stamp;
 };
 

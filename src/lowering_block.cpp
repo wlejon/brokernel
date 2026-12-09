@@ -506,140 +506,29 @@ bool MirBodyLowerer::try_block_assign(const Stmt* s, ValueList rhs) {
     return true;
 }
 
-namespace {
-
-brass::Value* cpu_atomic_op(Ops& b, brass::Type mt, bool is_u, brass::Value* base_ptr, brass::Value* index64,
-                            uint8_t scale, const std::string& op, const std::vector<ValueList>& args,
-                            const Ops::Bound* bound = nullptr) {
-    brass::Value* val = (op == "atomic_cas") ? args[1][0] : args[0][0];
-    brass::Value* cmp = (op == "atomic_cas") ? args[0][0] : nullptr;
-    if (cmp && b.vector_mode() && Ops::is_varying(cmp)) {
-        throw VectorUnsupported("varying atomic_cas");
-    }
-    brass::Builder& sb = b.builder();
-    return b.build_atomic_rmw(mt, base_ptr, index64, scale, val, bound,
-                              [&](brass::Value* cur, brass::Value* v) -> brass::Value* {
-                                  if (op == "atomic_add") return sb.build_add(cur, v);
-                                  if (op == "atomic_min") {
-                                      return sb.build_select(is_u ? sb.build_ult(cur, v) : sb.build_slt(cur, v), cur, v);
-                                  }
-                                  if (op == "atomic_max") {
-                                      return sb.build_select(is_u ? sb.build_ugt(cur, v) : sb.build_sgt(cur, v), cur, v);
-                                  }
-                                  if (op == "atomic_or") return sb.build_or(cur, v);
-                                  if (op == "atomic_and") return sb.build_and(cur, v);
-                                  if (op == "atomic_xor") return sb.build_xor(cur, v);
-                                  if (op == "atomic_cas") return sb.build_select(sb.build_eq(cur, cmp), v, cur);
-                                  return v;
-                              });
-}
-
-} // namespace
-
-ValueList MirBodyLowerer::block_atomic(const Expr* e, const BlockPlace& p, const std::string& op,
-                                       const std::vector<ValueList>& args) {
-    const CheckedParam* param = &bound_param(p.param);
-    if (!param->type.is_buffer() || param->type.access == AccessMode::Read) {
-        diags.error(e->span, "'" + param->name + "' is read-only (" + param->type.to_string() + ")");
-        return make_zero_leaves(e->resolved_type);
-    }
-    if (!is_gpu) {
-        auto it = cpu_block_ptrs.find(p.param);
-        brass::Value* base_ptr = it != cpu_block_ptrs.end() ? it->second.first : b.build_iconst_i64(0);
-        return {cpu_atomic_op(b, to_mir_scalar_type(p.type.scalar), p.type.is_u32(), base_ptr,
-                              b.build_sext_i64(p.offset), 1, op, args)};
-    }
-    const uint32_t ds = param->descriptor_set;
-    const uint32_t db = param->descriptor_binding;
-    brass::Value* byte_off = p.offset;
-    if (p.type.is_f32()) {
-        if (op == "atomic_exchange") {
-            brass::Value* vi = b.build_bitcast_i32_f32(args[0][0]);
-            brass::Value* old = kb.buffer_atomic_exch_u32(ds, db, byte_off, vi);
-            return {b.build_bitcast_f32_i32(old)};
-        }
-        // CAS loop for f32 atomic_add on a descriptor storage buffer.
-        brass::Value* init_bits = kb.buffer_load(ds, db, 0, byte_off, brass::Type::i32());
-        int cur_id = alloc_var("__fadd_cur", {init_bits});
-        int old_id = alloc_var("__fadd_old", {b.build_fconst_f32(0.0f)});
-        int broke_id = alloc_var("__fadd_broke", {b.build_iconst_i32(0)});
-        int cont_id = alloc_var("__fadd_cont", {b.build_iconst_i32(0)});
-        Stmt dummy_assign;
-        dummy_assign.kind = Stmt::Kind::Assign;
-        dummy_assign.assign_target = std::make_unique<Expr>();
-        dummy_assign.assign_target->kind = Expr::Kind::Ident;
-        dummy_assign.assign_target->name = "__fadd_cur";
-        Stmt dummy_assign2;
-        dummy_assign2.kind = Stmt::Kind::Assign;
-        dummy_assign2.assign_target = std::make_unique<Expr>();
-        dummy_assign2.assign_target->kind = Expr::Kind::Ident;
-        dummy_assign2.assign_target->name = "__fadd_old";
-        lower_loop(
-            broke_id, cont_id, -1, {&dummy_assign, &dummy_assign2},
-            [&] { return b.true_value(); },
-            [&] {
-                brass::Value* expected = var_values[cur_id][0];
-                brass::Value* cur_f = b.build_bitcast_f32_i32(expected);
-                brass::Value* next_f = b.build_add(cur_f, args[0][0]);
-                brass::Value* desired = b.build_bitcast_i32_f32(next_f);
-                brass::Value* prev = kb.buffer_atomic_cas_u32(ds, db, byte_off, expected, desired);
-                var_values[old_id] = {cur_f};
-                var_values[cur_id] = {prev};
-                var_values[broke_id] = {b.build_eq(prev, expected)};
-            },
-            [] {});
-        brass::Value* res = var_values[old_id][0];
-        var_values.erase(cur_id);
-        var_values.erase(old_id);
-        var_values.erase(broke_id);
-        var_values.erase(cont_id);
-        return {res};
-    }
-    const bool u = p.type.is_u32();
-    brass::Value* v0 = args[0][0];
-    if (op == "atomic_add") return {u ? kb.buffer_atomic_add_u32(ds, db, byte_off, v0) : kb.buffer_atomic_add_i32(ds, db, byte_off, v0)};
-    if (op == "atomic_min") return {u ? kb.buffer_atomic_min_u32(ds, db, byte_off, v0) : kb.buffer_atomic_min_i32(ds, db, byte_off, v0)};
-    if (op == "atomic_max") return {u ? kb.buffer_atomic_max_u32(ds, db, byte_off, v0) : kb.buffer_atomic_max_i32(ds, db, byte_off, v0)};
-    if (op == "atomic_exchange") return {u ? kb.buffer_atomic_exch_u32(ds, db, byte_off, v0) : kb.buffer_atomic_exch_i32(ds, db, byte_off, v0)};
-    if (op == "atomic_or") return {u ? kb.buffer_atomic_or_u32(ds, db, byte_off, v0) : kb.buffer_atomic_or_i32(ds, db, byte_off, v0)};
-    if (op == "atomic_and") return {u ? kb.buffer_atomic_and_u32(ds, db, byte_off, v0) : kb.buffer_atomic_and_i32(ds, db, byte_off, v0)};
-    if (op == "atomic_xor") return {u ? kb.buffer_atomic_xor_u32(ds, db, byte_off, v0) : kb.buffer_atomic_xor_i32(ds, db, byte_off, v0)};
-    if (op == "atomic_cas") {
-        brass::Value* v1 = args[1][0];
-        return {u ? kb.buffer_atomic_cas_u32(ds, db, byte_off, v0, v1) : kb.buffer_atomic_cas_i32(ds, db, byte_off, v0, v1)};
-    }
-    return {v0};
-}
-
 // ---------------------------------------------------------------------------
 // Shared workgroup memory
 // ---------------------------------------------------------------------------
 
 void MirBodyLowerer::init_shared_memory() {
+    // The variables, in the order found; and those an f32 atomic_min / max
+    // reaches, which the GPU keeps as i32 words (its compare-and-swap is on
+    // integers).
+    std::vector<std::pair<std::string, Type>> found;
+    std::unordered_set<std::string> int_words;
     auto alloc_shared = [&](const std::string& key, const Type& t) {
-        if (shared_vars.count(key)) return;
-        uint32_t words = std::max(1u, mod.types.flat_leaf_count(t));
-        const auto kinds = mod.types.flatten_scalars(t);
-        SharedVar sv;
-        sv.type = t;
-        sv.gpu_alloc_f32 = !kinds.empty() && std::all_of(kinds.begin(), kinds.end(), [](ScalarKind k) {
-            return k == ScalarKind::F32;
-        });
-        if (is_gpu) {
-            sv.gpu_base = sv.gpu_alloc_f32 ? kb.shared_alloc_f32(words) : kb.shared_alloc_i32(words);
-        } else {
-            sv.cpu_byte_offset = total_cpu_shared_bytes;
-            total_cpu_shared_bytes += words * 4;
+        for (const auto& [k, _] : found) {
+            if (k == key) return;
         }
-        shared_vars.emplace(key, sv);
+        found.emplace_back(key, t);
     };
 
     std::unordered_set<std::string> visited_fns;
-    std::function<void(const Expr*)> scan_expr;
+    std::function<void(const Expr*, const std::string&)> scan_expr;
     std::function<void(const Stmt*, const std::string&)> scan_stmt;
     std::function<void(const CheckedFunction&)> scan_fn;
 
-    scan_expr = [&](const Expr* e) {
+    scan_expr = [&](const Expr* e, const std::string& fn_name) {
         if (!e) return;
         if (e->global_index >= 0) {
             const CheckedParam& g = mod.globals[static_cast<size_t>(e->global_index)];
@@ -652,11 +541,21 @@ void MirBodyLowerer::init_shared_memory() {
                 scan_fn(*callee);
             }
         }
-        scan_expr(e->lhs.get());
-        scan_expr(e->rhs.get());
-        scan_expr(e->cond.get());
-        for (const auto& a : e->args) scan_expr(a.get());
-        for (const auto& fi : e->fields) scan_expr(fi.value.get());
+        if (e->kind == Expr::Kind::MethodCall && e->resolved_type.is_f32() &&
+            (e->name == "atomic_min" || e->name == "atomic_max")) {
+            const Expr* base = e->lhs.get();
+            while (base && (base->kind == Expr::Kind::Field || base->kind == Expr::Kind::Index)) base = base->lhs.get();
+            if (base && base->global_index >= 0) {
+                int_words.insert("g:" + std::to_string(base->global_index));
+            } else if (base && base->kind == Expr::Kind::Ident) {
+                int_words.insert("l:" + fn_name + ":" + base->name);
+            }
+        }
+        scan_expr(e->lhs.get(), fn_name);
+        scan_expr(e->rhs.get(), fn_name);
+        scan_expr(e->cond.get(), fn_name);
+        for (const auto& a : e->args) scan_expr(a.get(), fn_name);
+        for (const auto& fi : e->fields) scan_expr(fi.value.get(), fn_name);
     };
 
     scan_stmt = [&](const Stmt* s, const std::string& fn_name) {
@@ -664,13 +563,13 @@ void MirBodyLowerer::init_shared_memory() {
         if (s->kind == Stmt::Kind::Var && s->is_shared) {
             alloc_shared("l:" + fn_name + ":" + s->var_name, s->resolved_var_type);
         }
-        scan_expr(s->init_expr.get());
-        scan_expr(s->assign_target.get());
-        scan_expr(s->assign_value.get());
-        scan_expr(s->cond.get());
-        scan_expr(s->range_start.get());
-        scan_expr(s->range_end.get());
-        scan_expr(s->expr.get());
+        scan_expr(s->init_expr.get(), fn_name);
+        scan_expr(s->assign_target.get(), fn_name);
+        scan_expr(s->assign_value.get(), fn_name);
+        scan_expr(s->cond.get(), fn_name);
+        scan_expr(s->range_start.get(), fn_name);
+        scan_expr(s->range_end.get(), fn_name);
+        scan_expr(s->expr.get(), fn_name);
         scan_stmt(s->for_init.get(), fn_name);
         scan_stmt(s->for_step.get(), fn_name);
         for (const auto& b_stmt : s->body) scan_stmt(b_stmt.get(), fn_name);
@@ -683,6 +582,23 @@ void MirBodyLowerer::init_shared_memory() {
     };
 
     scan_fn(root_fn);
+
+    for (const auto& [key, t] : found) {
+        if (shared_vars.count(key)) continue;
+        uint32_t words = std::max(1u, mod.types.flat_leaf_count(t));
+        const auto kinds = mod.types.flatten_scalars(t);
+        SharedVar sv;
+        sv.type = t;
+        sv.gpu_alloc_f32 = !int_words.count(key) && !kinds.empty() &&
+                           std::all_of(kinds.begin(), kinds.end(), [](ScalarKind k) { return k == ScalarKind::F32; });
+        if (is_gpu) {
+            sv.gpu_base = sv.gpu_alloc_f32 ? kb.shared_alloc_f32(words) : kb.shared_alloc_i32(words);
+        } else {
+            sv.cpu_byte_offset = total_cpu_shared_bytes;
+            total_cpu_shared_bytes += words * 4;
+        }
+        shared_vars.emplace(key, sv);
+    }
 }
 
 bool MirBodyLowerer::is_shared_path(const Expr* e) const {
@@ -867,47 +783,6 @@ bool MirBodyLowerer::try_shared_assign(const Stmt* s, ValueList rhs) {
     }
     shared_store(target, p, rhs);
     return true;
-}
-
-ValueList MirBodyLowerer::shared_atomic(const Expr* e, const SharedPlace& p, const std::string& op,
-                                        const std::vector<ValueList>& args) {
-    (void)e;
-    if (!is_gpu) {
-        brass::Value* base_ptr = b.build_add(cpu_shared_base, b.build_iconst_i64(p.var->cpu_byte_offset));
-        return {cpu_atomic_op(b, to_mir_scalar_type(p.type.scalar), p.type.is_u32(), base_ptr,
-                              b.build_sext_i64(p.word_offset), 4, op, args)};
-    }
-    brass::Value* addr = p.var->gpu_base;
-    const brass::Instruction* def =
-        p.word_offset && p.word_offset->is_instruction() ? p.word_offset->defining_instruction() : nullptr;
-    if (def && def->opcode() == brass::Opcode::iconst_i32) {
-        if (def->imm_i32() != 0) {
-            addr = b.build_add(addr, b.build_iconst_i64(static_cast<int64_t>(def->imm_i32()) * 4));
-        }
-    } else {
-        addr = b.build_add(addr, b.build_mul(b.build_sext_i64(p.word_offset), b.build_iconst_i64(4)));
-    }
-    const bool u = p.type.is_u32();
-    const bool f = p.type.is_f32();
-    brass::Value* v0 = args[0][0];
-    if (op == "atomic_add") {
-        if (f) return {kb.atom_shared_add_f32(addr, v0)};
-        return {u ? kb.atom_shared_add_u32(addr, v0) : kb.atom_shared_add_i32(addr, v0)};
-    }
-    if (op == "atomic_min") return {u ? kb.atom_shared_min_u32(addr, v0) : kb.atom_shared_min_i32(addr, v0)};
-    if (op == "atomic_max") return {u ? kb.atom_shared_max_u32(addr, v0) : kb.atom_shared_max_i32(addr, v0)};
-    if (op == "atomic_exchange") {
-        if (f) return {kb.atom_shared_exch_f32(addr, v0)};
-        return {u ? kb.atom_shared_exch_u32(addr, v0) : kb.atom_shared_exch_i32(addr, v0)};
-    }
-    if (op == "atomic_or") return {u ? kb.atom_shared_or_u32(addr, v0) : kb.atom_shared_or_i32(addr, v0)};
-    if (op == "atomic_and") return {u ? kb.atom_shared_and_u32(addr, v0) : kb.atom_shared_and_i32(addr, v0)};
-    if (op == "atomic_xor") return {u ? kb.atom_shared_xor_u32(addr, v0) : kb.atom_shared_xor_i32(addr, v0)};
-    if (op == "atomic_cas") {
-        brass::Value* v1 = args[1][0];
-        return {u ? kb.atom_shared_cas_u32(addr, v0, v1) : kb.atom_shared_cas_i32(addr, v0, v1)};
-    }
-    return {v0};
 }
 
 brass::Type to_mir_scalar_type(ScalarKind sk) {

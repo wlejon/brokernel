@@ -439,6 +439,12 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                                 if (elem_t.is_f32()) return kb.atom_add_f32(addr, val[0]);
                                 return elem_t.is_u32() ? kb.atom_add_u32(addr, val[0]) : kb.atom_add_i32(addr, val[0]);
                             }
+                            if (elem_t.is_f32() && (m == "atomic_min" || m == "atomic_max")) {
+                                brass::Value* init_bits = b.builder().build_load(brass::Type::i32(), addr);
+                                return f32_cas_loop(m, val[0], init_bits, [&](brass::Value* expected, brass::Value* desired) {
+                                    return kb.atom_cas_u32(addr, expected, desired);
+                                });
+                            }
                             if (m == "atomic_min") {
                                 return elem_t.is_u32() ? kb.atom_min_u32(addr, val[0]) : kb.atom_min_i32(addr, val[0]);
                             }
@@ -477,7 +483,8 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                         const Ops::Bound bound_v{idx64, base.size() > 1 ? base[1] : nullptr};
                         const Ops::Bound* bound = bound_v.count ? &bound_v : nullptr;
                         brass::Builder& sb = b.builder();
-                        bool is_u = elem_t.is_u32();
+                        const bool is_u = elem_t.is_u32();
+                        const bool is_f = elem_t.is_f32();
                         brass::Value* rmw_val = (m == "atomic_cas") ? val2[0] : val[0];
                         brass::Value* cmp_val = (m == "atomic_cas") ? val[0] : nullptr;
                         if (cmp_val && b.vector_mode() && Ops::is_varying(cmp_val)) {
@@ -486,18 +493,7 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                         brass::Value* old_v = b.build_atomic_rmw(
                             mt, base[0], idx64, static_cast<uint8_t>(mt.size_in_bytes()), rmw_val, bound,
                             [&](brass::Value* cur, brass::Value* v) -> brass::Value* {
-                                if (m == "atomic_add") return sb.build_add(cur, v);
-                                if (m == "atomic_min") {
-                                    return sb.build_select(is_u ? sb.build_ult(cur, v) : sb.build_slt(cur, v), cur, v);
-                                }
-                                if (m == "atomic_max") {
-                                    return sb.build_select(is_u ? sb.build_ugt(cur, v) : sb.build_sgt(cur, v), cur, v);
-                                }
-                                if (m == "atomic_or") return sb.build_or(cur, v);
-                                if (m == "atomic_and") return sb.build_and(cur, v);
-                                if (m == "atomic_xor") return sb.build_xor(cur, v);
-                                if (m == "atomic_cas") return sb.build_select(sb.build_eq(cur, cmp_val), v, cur);
-                                return v;
+                                return atomic_combine(sb, m, is_u, is_f, cur, v, cmp_val);
                             });
                         return {old_v};
                     }

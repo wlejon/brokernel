@@ -153,9 +153,10 @@ Type FnCheckState::check_method_call(Expr* e) {
                 ctx.diags.error(e->span, "atomic store operation requires a read-write store ('rw_store' or 'store')");
             }
             bool is_cas = (canonical == "atomic_cas");
-            bool valid_elem = elem.is_i32() || elem.is_u32() || (canonical == "atomic_add" && elem.is_f32());
+            const bool float_ok = canonical == "atomic_add" || canonical == "atomic_min" || canonical == "atomic_max";
+            bool valid_elem = elem.is_i32() || elem.is_u32() || (float_ok && elem.is_f32());
             if (!valid_elem) {
-                std::string allowed = (canonical == "atomic_add") ? "'i32', 'u32', or 'f32'" : "'i32' or 'u32'";
+                std::string allowed = float_ok ? "'i32', 'u32', or 'f32'" : "'i32' or 'u32'";
                 ctx.diags.error(e->span, canonical + " requires store element type " + allowed + ", got '" + elem.to_string() + "'");
             }
             size_t val_args = is_cas ? 2 : 1;
@@ -173,6 +174,7 @@ Type FnCheckState::check_method_call(Expr* e) {
                     check_expr(e->args[i].get(), elem);
                     check_assignable(e->args[i].get(), elem, ctx.diags, e->args[i]->span);
                 }
+                note_float_bits_atomic(e, e->args[dim].get(), elem);
             }
             e->resolved_type = elem;
             return elem;
@@ -243,9 +245,10 @@ Type FnCheckState::check_method_call(Expr* e) {
                 idx_expr->resolved_type = recv_t;
                 e->lhs = std::move(idx_expr);
             }
-            bool valid_elem = recv_t.is_i32() || recv_t.is_u32() || (canonical == "atomic_add" && recv_t.is_f32());
+            const bool float_ok = canonical == "atomic_add" || canonical == "atomic_min" || canonical == "atomic_max";
+            bool valid_elem = recv_t.is_i32() || recv_t.is_u32() || (float_ok && recv_t.is_f32());
             if (!valid_elem) {
-                std::string allowed = (canonical == "atomic_add") ? "'i32', 'u32', or 'f32'" : "'i32' or 'u32'";
+                std::string allowed = float_ok ? "'i32', 'u32', or 'f32'" : "'i32' or 'u32'";
                 ctx.diags.error(e->span, canonical + " requires scalar place of type " + allowed + ", got '" + recv_t.to_string() + "'");
             }
             if (e->args.size() != val_args) {
@@ -256,6 +259,7 @@ Type FnCheckState::check_method_call(Expr* e) {
                     check_expr(e->args[i].get(), recv_t);
                     check_assignable(e->args[i].get(), recv_t, ctx.diags, e->args[i]->span);
                 }
+                note_float_bits_atomic(e, e->args[0].get(), recv_t);
             }
             e->resolved_type = recv_t;
             return recv_t;
@@ -263,6 +267,37 @@ Type FnCheckState::check_method_call(Expr* e) {
     }
     ctx.diags.error(e->span, "type '" + recv_t.to_string() + "' has no method '" + m + "'");
     return Type::void_type();
+}
+
+bool FnCheckState::from_float_bits(const Expr* e) {
+    if (!e) return false;
+    switch (e->kind) {
+        case Expr::Kind::Call:
+            if (e->name == "bitcast") {
+                return e->args.size() == 1 && e->args[0]->resolved_type.is_f32() &&
+                       (e->resolved_type.is_i32() || e->resolved_type.is_u32());
+            }
+            if (e->name == "i32" || e->name == "u32") return e->args.size() == 1 && from_float_bits(e->args[0].get());
+            return false;
+        case Expr::Kind::Ident: {
+            const LocalVar* lv = lookup_var(e->name);
+            return lv && lv->float_bits;
+        }
+        case Expr::Kind::Unary:
+        case Expr::Kind::Cast:
+            return from_float_bits(e->lhs.get());
+        case Expr::Kind::Binary:
+            return from_float_bits(e->lhs.get()) || from_float_bits(e->rhs.get());
+        default:
+            return false;
+    }
+}
+
+void FnCheckState::note_float_bits_atomic(const Expr* e, const Expr* value, const Type& elem) {
+    if (e->name != "atomic_min" && e->name != "atomic_max") return;
+    if (!(elem.is_i32() || elem.is_u32()) || !from_float_bits(value)) return;
+    ctx.diags.note(e->span, e->name + " on '" + elem.to_string() + "' is given an f32's bits: an f32 store or "
+                            "buffer has " + e->name + " itself (a NaN operand leaves the value unchanged)");
 }
 
 } // namespace brokernel::detail

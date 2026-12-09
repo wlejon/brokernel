@@ -4,6 +4,7 @@
 // and stores what it read. A kernel's CPU build, on its first run, is stored
 // as native code through brass's native module cache, or loaded from it.
 #include "brokernel/brokernel.h"
+#include "compile_cache_builds.h"
 #include "compile_cache_internal.h"
 #include "compile_internal.h"
 
@@ -16,17 +17,13 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
+#include <string_view>
 
 namespace brokernel {
+
+// A hash of the compiler's sources, generated at build time
+// (cmake/brokernel_source_fingerprint.cmake).
+std::string_view source_fingerprint() noexcept;
 
 namespace {
 
@@ -45,41 +42,11 @@ constexpr std::string_view kCpuDomain = "brokernel.cpu/3";
 constexpr std::string_view kCpuMetaDomain = "brokernel.cpu-meta/1";
 constexpr const char* kUndecodable = "the entry does not decode";
 
-// "path|size|mtime" of the binary brokernel's code is in, or empty.
-// add_brass_build names the binary brass is in; when brass is a shared
-// library of its own, that is another file, and a rebuild of brokernel
-// (its lowering, its built-in modules) would not change it.
-std::string brokernel_binary_identity() {
-    std::filesystem::path self;
-#ifdef _WIN32
-    HMODULE module = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(&brokernel_binary_identity), &module)) {
-        std::wstring buf(1024, L'\0');
-        for (;;) {
-            const DWORD n = GetModuleFileNameW(module, buf.data(), static_cast<DWORD>(buf.size()));
-            if (n == 0) break;
-            if (n < buf.size()) {
-                buf.resize(n);
-                self = std::filesystem::path(buf);
-                break;
-            }
-            buf.resize(buf.size() * 2);
-        }
-    }
-#else
-    Dl_info info{};
-    if (dladdr(reinterpret_cast<void*>(&brokernel_binary_identity), &info) && info.dli_fname) self = info.dli_fname;
-#endif
-    if (self.empty()) return {};
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(self, ec);
-    if (ec) return {};
-    const auto mtime = std::filesystem::last_write_time(self, ec);
-    if (ec) return {};
-    return self.generic_string() + "|" + std::to_string(size) + "|" +
-           std::to_string(static_cast<long long>(mtime.time_since_epoch().count()));
-}
+// What a compile is a function of, besides its inputs, is the code of the two
+// compilers: brass's codegen (add_brass_codegen: its source fingerprint,
+// target and CPU features) and brokernel's (source_fingerprint). Neither is
+// the binary they are linked into, so a relink that changes no compiler
+// source keeps every entry.
 
 // The cache brokernel kept before brass had one: "<32 hex>.bkc" entries and
 // their temporaries "<...>.bkc.tmp<pid>_<n>". Nothing reads them (their names
@@ -96,13 +63,19 @@ void remove_old_format(const std::filesystem::path& dir) {
     }
 }
 
+// Builds whose entries are kept: this one and the one run before it (a
+// checkout and the installed app taking turns keep both).
+constexpr size_t kKeptBuilds = 2;
+
 struct ActiveCache {
     ActiveCache(CompileCacheConfig c, std::string b)
-        : config(std::move(c)), build(std::move(b)), store(config.dir, config.max_bytes), natives(store) {}
+        : config(std::move(c)), build(std::move(b)), store(config.dir, config.max_bytes), natives(store),
+          ledger(config.dir, build) {}
     CompileCacheConfig config;
-    std::string build;                          // brokernel's binary, or the build stamp
+    std::string build;                          // a hash of brokernel's sources, or the build stamp
     brass::cache::ArtifactCache store;
     brass::cache::NativeModuleCache natives;    // CPU builds, in `store`
+    detail::BuildLedger ledger;                 // which build stored what
 };
 
 std::mutex g_mu;
@@ -123,7 +96,7 @@ CacheKey base_key(const ActiveCache& c, std::string_view source, const std::stri
     detail::ByteWriter w(options);
     detail::encode_options(opts, w);
     return KeyBuilder(kBaseDomain)
-        .add_brass_build()
+        .add_brass_codegen()
         .add_u64("brokernel.format", detail::kEntryFormat)
         .add("brokernel.version", version())
         .add("brokernel.build", c.build)
@@ -241,6 +214,10 @@ brass::cache::NativeOptions cpu_native_options(const brass::codegen::KernelOptio
     nopts.enable_post_ra_schedule = o.enable_post_ra_schedule;
     nopts.enable_software_pipelining = o.enable_software_pipelining;
     nopts.enable_trace_layout = o.enable_trace_layout;
+    // The key a CPU build is stored under names both compilers by their
+    // sources (cpu_key over the entry's base_key), so brass need not add the
+    // binary it is linked into: a relink keeps the native images.
+    nopts.key_by_codegen = true;
     return nopts;
 }
 
@@ -262,7 +239,8 @@ bool store_cpu(ActiveCache& c, const CacheKey& key, CompiledKernel::CpuBuild& b)
         key, [&](brass::Module& mod, std::string& error) { return build_cpu_module(*src, b.options, mod, error); },
         nopts);
     if (!m || !bind_image(m, meta, b)) return false;
-    c.store.put(cpu_meta_key(key), {BlobRef("meta", encode_meta(meta))});
+    c.ledger.note(c.natives.storage_key(key, nopts));
+    if (c.store.put(cpu_meta_key(key), {BlobRef("meta", encode_meta(meta))})) c.ledger.note(cpu_meta_key(key));
     return true;
 }
 
@@ -359,7 +337,7 @@ void store_read_lists(ActiveCache& c, const CacheKey& base, const std::vector<Re
             w.str(dir);
         }
     }
-    c.store.put(reads_key(base), {BlobRef("reads", out)});
+    if (c.store.put(reads_key(base), {BlobRef("reads", out)})) c.ledger.note(reads_key(base));
 }
 
 // The entry of `base` compiled with `reads` resolving as they do now in
@@ -465,13 +443,15 @@ std::function<bool(std::shared_ptr<brass::Module>&, std::string&)> recompiling_g
 void set_compile_cache(CompileCacheConfig config) {
     std::shared_ptr<ActiveCache> next;
     if (!config.dir.empty()) {
-        std::string build = config.build_stamp.empty() ? brokernel_binary_identity() : config.build_stamp;
-        // Nothing is cached that its key cannot invalidate: brass's binary
+        std::string build =
+            config.build_stamp.empty() ? std::string(source_fingerprint()) : config.build_stamp;
+        // Nothing is cached that its key cannot invalidate: brass's codegen
         // and brokernel's must both be known.
-        const bool brass_known = KeyBuilder(kEntryDomain).add_brass_build().finish().valid;
+        const bool brass_known = KeyBuilder(kEntryDomain).add_brass_codegen().finish().valid;
         if (!build.empty() && brass_known) {
             remove_old_format(config.dir);
             next = std::make_shared<ActiveCache>(std::move(config), std::move(build));
+            next->ledger.retire_old(next->store, kKeptBuilds);
         }
     }
     std::shared_ptr<ActiveCache> prev;
@@ -631,6 +611,7 @@ CompileResult Compiler::compile_source(std::string_view source, std::string file
     detail::ByteWriter w(out);
     detail::encode_result(res, w);
     if (cache->store.put(key, {BlobRef("modules", records), BlobRef("result", out)})) {
+        cache->ledger.note(key);
         g_stores.fetch_add(1, std::memory_order_relaxed);
     } else {
         g_store_failures.fetch_add(1, std::memory_order_relaxed);

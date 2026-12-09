@@ -22,6 +22,10 @@ brass::Type to_mir_scalar_type(ScalarKind sk);
 uint32_t swizzle_index(char c);
 bool stmt_has_return(const Stmt* s);
 void collect_assigned_names(const Stmt* s, std::set<std::string>& out);
+// lowering_atomic.cpp: the value an atomic `op` stores over `cur` (`cmp` is
+// atomic_cas's comparand). f32 min / max ignore a NaN operand.
+brass::Value* atomic_combine(brass::Builder& sb, const std::string& op, bool is_u, bool is_f,
+                             brass::Value* cur, brass::Value* v, brass::Value* cmp);
 
 // lowering_math.cpp: the transcendentals as MIR arithmetic, one algorithm for
 // the CPU and the GPU. nullptr when `name` is not one of them.
@@ -216,8 +220,14 @@ struct MirBodyLowerer {
     void shared_store(const Expr* e, const SharedPlace& p, const ValueList& value);
     std::optional<ValueList> try_shared_read(const Expr* e);
     bool try_shared_assign(const Stmt* s, ValueList rhs);
+    // Atomics on blocks and shared memory (lowering_atomic.cpp).
     ValueList shared_atomic(const Expr* e, const SharedPlace& p, const std::string& op,
                             const std::vector<ValueList>& args);
+    // An f32 atomic `op` with operand `v` as a compare-and-swap loop on the
+    // word's bits, from `init_bits` (the word as read); `cas(expected,
+    // desired)` swaps and returns the bits it found. Returns the old value.
+    brass::Value* f32_cas_loop(const std::string& op, brass::Value* v, brass::Value* init_bits,
+                               const std::function<brass::Value*(brass::Value*, brass::Value*)>& cas);
 
     // Function-local stack/Function-storage array places (lowering_block.cpp).
     struct LocalPlace {

@@ -474,11 +474,18 @@ Type FnCheckState::check_builtin_call(Expr* e, std::optional<Type> expected) {
             return check_expr(e, expected);
         }
         Type ct = check_expr(e->args[0].get(), Type::bool_type());
+        check_expr(e->args[1].get(), expected);
+        Type last_t = check_expr(e->args[2].get(), expected);
+        if (!ct.is_bool() && last_t.is_bool()) {
+            // WGSL's argument order: one error, and the value type stands.
+            ctx.diags.error(e->span, "select(cond, a, b) takes the condition first "
+                                     "(WGSL's select(f, t, cond) is the other way round)");
+            e->resolved_type = expected ? *expected : e->args[1]->resolved_type;
+            return e->resolved_type;
+        }
         if (!ct.is_bool()) {
             ctx.diags.error(e->args[0]->span, "'select(cond, a, b)': cond is a " + ct.to_string() + ", not a bool");
         }
-        check_expr(e->args[1].get(), expected);
-        check_expr(e->args[2].get(), expected);
         if (!coerce_expr_to_type(e->args[2].get(), e->args[1]->resolved_type)) {
             coerce_expr_to_type(e->args[1].get(), e->args[2]->resolved_type);
         }
@@ -698,9 +705,36 @@ bool coerce_expr_to_type(Expr* e, const Type& target_type) {
     }
     return false;
 }
-bool check_assignable(Expr* expr, const Type& to, DiagnosticBag& diags, const SourceSpan& span) {
+bool promote_int_literal_to_float(Expr* e, const Type& to) {
+    if (!is_unsuffixed_int(e) || to.is_newtype() || to.is_enum()) return false;
+    if (!(to.is_scalar() || to.is_vector() || to.is_matrix())) return false;
+    if (to.scalar != ScalarKind::F32 && to.scalar != ScalarKind::F64) return false;
+    const Type st = Type::scalar_type(to.scalar);
+    Expr* lit = e;
+    for (; lit->kind == Expr::Kind::Unary; lit = lit->lhs.get()) lit->resolved_type = st;
+    lit->kind = Expr::Kind::FloatLit;
+    lit->float_val = static_cast<double>(lit->int_val);
+    lit->resolved_type = st;
+    return to.is_scalar() || coerce_expr_to_type(e, to);
+}
+bool type_expr_mentions_generic(const TypeExpr* t, const std::vector<GenericParamDecl>& params) {
+    if (!t) return false;
+    for (const auto& gp : params) {
+        if (!gp.is_const && gp.name == t->name) return true;
+    }
+    for (const auto& a : t->args) {
+        if (type_expr_mentions_generic(a.type_arg.get(), params)) return true;
+        for (const auto& gp : params) {
+            if (!gp.is_const && !a.ident_or_const_name.empty() && gp.name == a.ident_or_const_name) return true;
+        }
+    }
+    return false;
+}
+bool check_assignable(Expr* expr, const Type& to, DiagnosticBag& diags, const SourceSpan& span,
+                      bool promote_int_literal) {
     if (!expr) return false;
     if (coerce_expr_to_type(expr, to)) return true;
+    if (promote_int_literal && promote_int_literal_to_float(expr, to)) return true;
     const Type& from = expr->resolved_type;
     if (from.is_void() || to.is_void()) return false;
     if (from.is_f64() && to.is_f32()) {

@@ -12,8 +12,12 @@
 
 Only successful compiles are cached. Each key hashes:
 
-- **Brass build:** `brass::cache::KeyBuilder::add_brass_build` (Brass version and binary, target, and host AVX/AVX2/FMA features).
-- **brokernel build:** version and the binary holding brokernel's code (path, size, mtime; or `CompileCacheConfig::build_stamp`), plus the entry blob format version.
+- **Brass codegen:** `brass::cache::KeyBuilder::add_brass_codegen` (a hash of Brass's sources, its cache format, target, and host AVX/AVX2/FMA features).
+- **brokernel build:** version and a hash of brokernel's compiler sources taken at build time (`cmake/brokernel_source_fingerprint.cmake`; or `CompileCacheConfig::build_stamp`), plus the entry blob format version.
+
+Each build lists the keys it stores in `<dir>/builds/<hash of the build>.keys`; when a cache is set, every build but the two that set it most recently has its entries and its list deleted (a checkout and an installed app taking turns keep both). What a compiler change leaves behind goes then, not only when the size limit's trim reaches it.
+
+Neither key names the binary the compilers are linked into, so relinking an application (or rebuilding it with no compiler source changed) keeps every entry, native CPU images included (stored with `NativeOptions::key_by_codegen`).
 - **Inputs & options:** source text, file name, and every `CompileOptions` field (knob overrides are order-independent).
 - **Read modules:** every module the compile actually read (import as requested, resolved location, and source hash), whether registered by name, resolved via callback, or found on a search path.
 

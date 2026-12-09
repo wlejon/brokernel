@@ -543,13 +543,36 @@ Value js_fnProbe(Value self, std::span<const Value> args) {
     return formatProbeSamples(samples);
 }
 
+// A batch wrapper's parameters are __p0.., so arguments by name are resolved
+// against the function itself into positional ones first. They are held:
+// building the wrapper compiles, and a collection may move what they point
+// at; at() gives them as they are now.
+class FnArgs {
+public:
+    FnArgs(const CompiledKernel& pk, std::span<const Value> js, const char* what) : js_(js) {
+        if (isNamedArgs(pk, js)) resolveNamedArgs(pk, js[0], what, /*allowMissing=*/false, held_);
+    }
+    std::span<const Value> at() {
+        if (held_.empty()) return js_;
+        now_.clear();
+        for (const auto& p : held_) now_.push_back(p.get());
+        return now_;
+    }
+
+private:
+    std::span<const Value> js_;
+    std::vector<ev::Persistent> held_;
+    std::vector<Value> now_;
+};
+
 Value js_fnRun(Value self, std::span<const Value> args) {
     FnHandle* h = fnHandle(self);
     if (!h || !h->point_kernel) return ev::throwTypeError("KernelFn.run: invalid receiver");
     if (args.empty()) return ev::throwTypeError("KernelFn.run: first argument must be the count");
     const GridShape shape = shapeArg(args[0], *h->point_kernel, "KernelFn.run");
-    const std::span<const Value> fargs = args.subspan(1);
     const CompiledKernel& pk = *h->point_kernel;
+    FnArgs given(pk, args.subspan(1), "KernelFn.run");
+    std::span<const Value> fargs = given.at();
 
     uint64_t batch_mask = 0;
     size_t passed_idx = 0;
@@ -572,6 +595,7 @@ Value js_fnRun(Value self, std::span<const Value> args) {
     const BatchVariant* bv = getOrBuildBatchVariant(*h, batch_mask, /*need_gpu=*/false, &err);
     if (!bv || !bv->kernel) return ev::throwError("KernelFn.run: " + err);
     const CompiledKernel& k = *bv->kernel;
+    fargs = given.at();
     ArgPack pack(k, fargs, "KernelFn.run");
 
     if (k.has_return_value()) {
@@ -601,8 +625,9 @@ Value js_fnDispatch(Value self, std::span<const Value> args) {
     if (!dev) return ev::throwError("KernelFn.dispatch: this realm has no GPU device (bro.kernel.gpu is false)");
     if (args.empty()) return ev::throwTypeError("KernelFn.dispatch: first argument must be the count");
     const GridShape shape = shapeArg(args[0], *h->point_kernel, "KernelFn.dispatch");
-    const std::span<const Value> fargs = args.subspan(1);
     const CompiledKernel& pk = *h->point_kernel;
+    FnArgs given(pk, args.subspan(1), "KernelFn.dispatch");
+    std::span<const Value> fargs = given.at();
 
     uint64_t batch_mask = 0;
     size_t passed_idx = 0;
@@ -620,6 +645,7 @@ Value js_fnDispatch(Value self, std::span<const Value> args) {
     const BatchVariant* bv = getOrBuildBatchVariant(*h, batch_mask, /*need_gpu=*/true, &err);
     if (!bv || !bv->kernel || !bv->program) return ev::throwError("KernelFn.dispatch: " + err);
     const CompiledKernel& k = *bv->kernel;
+    fargs = given.at();
     ArgPack pack(k, fargs, "KernelFn.dispatch", /*gpu=*/true);
 
     std::shared_ptr<GpuBuffer> returns;

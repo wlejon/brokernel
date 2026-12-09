@@ -68,6 +68,17 @@ private:
         }
     }
 
+    // A module path segment: a name, or a keyword (`sw::shared`), which a
+    // module path never reads as one.
+    bool check_path_segment() const noexcept {
+        const TokenKind k = peek().kind;
+        return k == TokenKind::Ident || (k >= TokenKind::KwModule && k <= TokenKind::KwShared);
+    }
+    const Token& consume_path_segment(const char* what) {
+        if (check_path_segment()) return advance();
+        return consume(TokenKind::Ident, what);
+    }
+
     // Declarations (src/parser_decls.cpp)
     std::vector<std::string> parse_ident_path(const char* what);
     std::vector<Attribute> parse_attributes();

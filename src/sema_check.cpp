@@ -344,7 +344,9 @@ Type FnCheckState::check_user_call(Expr* e, const FnDecl& callee_decl, const std
                 ctx.diags.error(e->args[i]->span, "cannot pass write-only store to readable store parameter");
             }
         } else {
-            check_assignable(e->args[i].get(), cparam.type, ctx.diags, e->args[i]->span);
+            // A literal to a generic parameter keeps the type inference gave it.
+            check_assignable(e->args[i].get(), cparam.type, ctx.diags, e->args[i]->span,
+                             !type_expr_mentions_generic(callee_decl.params[i].type.get(), callee_decl.generic_params));
         }
     }
     e->resolved_type = inst_ret;
@@ -538,6 +540,10 @@ Type FnCheckState::check_expr(Expr* e, std::optional<Type> expected) {
             }
             if (lt != rt) {
                 if (!coerce_expr_to_type(e->rhs.get(), lt)) coerce_expr_to_type(e->lhs.get(), rt);
+                if (e->lhs->resolved_type != e->rhs->resolved_type &&
+                    !promote_int_literal_to_float(e->rhs.get(), e->lhs->resolved_type)) {
+                    promote_int_literal_to_float(e->lhs.get(), e->rhs->resolved_type);
+                }
                 lt = e->lhs->resolved_type;
                 rt = e->rhs->resolved_type;
             }

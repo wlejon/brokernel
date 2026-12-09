@@ -634,6 +634,7 @@ void FnCheckState::check_stmt(Stmt* s) {
             lv.type = final_t;
             lv.is_mutable = (s->kind == Stmt::Kind::Var) || s->is_shared;
             lv.is_shared = s->is_shared;
+            lv.float_bits = s->init_expr && from_float_bits(s->init_expr.get());
             if (!lv.is_mutable && s->init_expr) {
                 if (auto cv = ctx.eval_const_expr(s->init_expr.get(), fn.module_name, genv, scopes)) {
                     lv.is_const = true;

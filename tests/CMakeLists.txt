@@ -22,6 +22,9 @@ find_program(BROKERNEL_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/bin")
 target_compile_definitions(test_spirv_stages PRIVATE
     BROKERNEL_SPIRV_VAL="$<$<BOOL:${BROKERNEL_SPIRV_VAL}>:${BROKERNEL_SPIRV_VAL}>")
 brokernel_add_test(test_cpu_gpu_parity)
+target_sources(test_cpu_gpu_parity PRIVATE test_cpu_gpu_parity_atomics.cpp)
+target_compile_definitions(test_cpu_gpu_parity PRIVATE
+    BROKERNEL_SPIRV_VAL="$<$<BOOL:${BROKERNEL_SPIRV_VAL}>:${BROKERNEL_SPIRV_VAL}>")
 brokernel_add_test(test_math_parity)
 brokernel_add_test(test_noise_reference)
 target_compile_definitions(test_noise_reference PRIVATE
@@ -42,6 +45,8 @@ brokernel_add_test(test_telemetry)
 brokernel_add_test(test_diagnostics)
 brokernel_add_test(test_stdlib_domains)
 brokernel_add_test(test_lang_upgrades)
+brokernel_add_test(test_lang_ergonomics)
+brokernel_add_test(test_hints)
 
 add_library(brokernel_c_headers_check STATIC test_c_headers.c)
 target_link_libraries(brokernel_c_headers_check PRIVATE brokernel)

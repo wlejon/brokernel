@@ -35,6 +35,7 @@ struct LocalVar {
     bool is_shared = false;
     ConstValue const_val{};
     int param_index = -1; // >= 0 if this refers to a CheckedFunction parameter
+    bool float_bits = false;   // its initializer is from an f32's bits (FnCheckState::from_float_bits)
 };
 struct SemaContext {
     ModuleRegistry& registry;
@@ -133,7 +134,14 @@ struct SemaContext {
 /// Coerces an expression to `target_type` if permitted (e.g. unsuffixed literals or scalar->vector splat).
 bool coerce_expr_to_type(Expr* e, const Type& target_type);
 /// Checks if `from` can assign to `to` (updating `expr` if `expr` is an unsuffixed literal).
-bool check_assignable(Expr* expr, const Type& to, DiagnosticBag& diags, const SourceSpan& span);
+/// `promote_int_literal`: an unsuffixed integer literal may become the float `to` expects.
+bool check_assignable(Expr* expr, const Type& to, DiagnosticBag& diags, const SourceSpan& span,
+                      bool promote_int_literal = true);
+/// An unsuffixed integer literal (optionally signed) rewritten as a float literal where `to`
+/// is concretely f32 / f64, or a vector or matrix of them (splatted); false otherwise.
+bool promote_int_literal_to_float(Expr* e, const Type& to);
+/// `t` names one of `params`' type parameters, itself or in its arguments.
+bool type_expr_mentions_generic(const TypeExpr* t, const std::vector<GenericParamDecl>& params);
 bool is_unsuffixed_literal(const Expr* e);
 ConstValue convert_const_value(const ConstValue& cv, const Type& target, const TypeRegistry& types);
 void fold_const_into_expr(Expr* e, const ConstValue& cv);
@@ -220,6 +228,11 @@ struct FnCheckState {
     Type check_user_call(Expr* e, const FnDecl& callee_decl, const std::string& callee_mod);
     Type check_method_call(Expr* e);
     Type check_texture_method(Expr* e, const Type& recv_t);   // an image's or a sampler's method
+    // `e` is made from an f32's bits (`bitcast<i32>(x)` or `bitcast<u32>(x)`,
+    // through arithmetic, casts and `let`s), seen syntactically.
+    bool from_float_bits(const Expr* e);
+    // A note on an integer atomic_min / max given a float's bits.
+    void note_float_bits_atomic(const Expr* e, const Expr* value, const Type& elem);
 };
 
 // Phase 1 language feature helpers (src/sema_lang.cpp)

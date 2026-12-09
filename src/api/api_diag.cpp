@@ -30,12 +30,21 @@ bool isJsArray(Value v) {
     return !res.thrown && ev::toBool(res.value);
 }
 
+} // namespace
+
 bool isPlainObject(Value v) {
     if (!ev::isObject(v) || ev::isFunction(v) || ev::isTypedArray(v) || ev::isArrayBuffer(v)) return false;
     if (g_bufferClass.unwrap(v) || g_kernelClass.unwrap(v) || g_moduleClass.unwrap(v) || g_fnClass.unwrap(v)) {
         return false;
     }
-    return !isJsArray(v);
+    if (isJsArray(v)) return false;
+    // An object literal's prototype is Object.prototype (or none); any host
+    // handle (a graph scalar, a tensor's view) or class instance has its
+    // class's prototype first, and is an argument, never arguments by name.
+    const Value proto = ev::getPrototype(v);
+    if (ev::isNull(proto) || ev::isUndefined(proto)) return true;
+    const Value above = ev::getPrototype(proto);
+    return ev::isNull(above) || ev::isUndefined(above);
 }
 
 std::vector<std::string> objectOwnKeys(Value obj, const std::string& what) {
@@ -64,6 +73,8 @@ size_t countPassedParams(const CompiledKernel& k) noexcept {
     return count;
 }
 
+namespace {
+
 void splitGridAndOpts(
     const CompiledKernel& k,
     std::span<const Value> args,
@@ -73,10 +84,18 @@ void splitGridAndOpts(
     Value& outOpts) {
     const size_t passed = countPassedParams(k);
     outOpts = ev::undefined();
+    const auto optsLike = [](Value v) { return isPlainObject(v) || ev::isUndefined(v) || ev::isNull(v); };
+    const auto named = [&](std::span<const Value> s, size_t i) { return isNamedArgs(k, s.subspan(i, 1)); };
     if (k.grid_dim > 0) {
         if (args.empty()) ev::throwTypeError(what + ": the first argument is the grid");
         outShape = shapeArg(args[0], k, what);
         std::span<const Value> rem = args.subspan(1);
+        // (grid, {named}, opts): the arguments by name, then the options.
+        if (rem.size() == 2 && named(rem, 0) && optsLike(rem[1])) {
+            if (isPlainObject(rem[1])) outOpts = rem[1];
+            outKargs = rem.subspan(0, 1);
+            return;
+        }
         if (rem.size() == passed + 1 && (isPlainObject(rem.back()) || ev::isUndefined(rem.back()) || ev::isNull(rem.back()))) {
             if (isPlainObject(rem.back())) outOpts = rem.back();
             outKargs = rem.subspan(0, passed);
@@ -87,6 +106,29 @@ void splitGridAndOpts(
     }
 
     // Point kernel (grid_dim == 0): grid may be omitted or passed explicitly.
+    // By name: ([grid,] {named} [, opts]); a grid is never a plain object.
+    if (args.size() == 3 && named(args, 1) && optsLike(args[2])) {
+        outShape = shapeArg(args[0], k, what);
+        if (isPlainObject(args[2])) outOpts = args[2];
+        outKargs = args.subspan(1, 1);
+        return;
+    }
+    if (args.size() == 2 && named(args, 0) && optsLike(args[1])) {
+        outShape = GridShape(1, 1, 1);
+        if (isPlainObject(args[1])) outOpts = args[1];
+        outKargs = args.subspan(0, 1);
+        return;
+    }
+    if (args.size() == 2 && !isPlainObject(args[0]) && named(args, 1)) {
+        outShape = shapeArg(args[0], k, what);
+        outKargs = args.subspan(1, 1);
+        return;
+    }
+    if (args.size() == 1 && named(args, 0)) {
+        outShape = GridShape(1, 1, 1);
+        outKargs = args;
+        return;
+    }
     if (args.size() == passed + 2 && (isPlainObject(args.back()) || ev::isUndefined(args.back()) || ev::isNull(args.back()))) {
         outShape = shapeArg(args[0], k, what);
         if (isPlainObject(args.back())) outOpts = args.back();

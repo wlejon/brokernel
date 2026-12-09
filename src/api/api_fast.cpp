@@ -58,6 +58,8 @@ void fastLoneBarrier(void*) {}
 
 bool packFastScalarSlots(ScalarKind sk, Value v, uint64_t* dst) {
     if (!ev::isNumber(v) && !ev::isBigInt(v) && !ev::isBool(v)) return false;
+    // A fraction for an integer parameter: the slow path names the mistake.
+    if (!integralForKind(sk, v)) return false;
     switch (sk) {
         case ScalarKind::F32: {
             float f = static_cast<float>(ev::toDouble(v));

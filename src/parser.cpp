@@ -30,7 +30,7 @@ StmtPtr Parser::parse_stmt() {
         st->span = SourceSpan::merge(start_sp, previous().span);
         return st;
     }
-    if (match(TokenKind::KwShared)) {
+    if (!check(TokenKind::ColonColon, 1) && match(TokenKind::KwShared)) {   // `shared::f()` is a path
         match(TokenKind::KwVar);
         auto st = parse_let_or_var(true, start_sp);
         st->is_shared = true;
@@ -582,8 +582,9 @@ ExprPtr Parser::parse_primary() {
         call->span = SourceSpan::merge(lb.span, rb.span);
         return call;
     }
-    if (match(TokenKind::Ident)) {
-        Token first = previous();
+    // A path may start with a keyword module segment (`shared::f()`).
+    if (check(TokenKind::Ident) || (check_path_segment() && check(TokenKind::ColonColon, 1))) {
+        Token first = advance();
         std::vector<std::string> path = {first.text};
         std::vector<GenericArg> generic_args;
         while (match(TokenKind::ColonColon)) {
@@ -591,7 +592,7 @@ ExprPtr Parser::parse_primary() {
                 try_parse_generic_call_args(generic_args);
                 break;
             }
-            const Token& seg = consume(TokenKind::Ident, "identifier after '::'");
+            const Token& seg = consume_path_segment("identifier after '::'");
             path.push_back(seg.text);
         }
         if (generic_args.empty() && check(TokenKind::Lt)) {

@@ -386,6 +386,28 @@ Value makeBoundFunction(bool isFn, Value target, std::span<const Value> boundArg
         }
     }
 
+    // bind({ name: value, ... }): the parameters named are pinned and every
+    // other passed parameter is a hole, filled in order by the call's arguments.
+    std::vector<ev::Persistent> namedHeld;
+    std::vector<Value> namedArgs;
+    {
+        std::shared_ptr<const CompiledKernel> sp;
+        const CompiledKernel* k = nullptr;
+        if (isFn) {
+            sp = unwrapFnPointKernelShared(target);
+            k = sp.get();
+        } else if (KernelHandle* kh = kernelHandle(target)) {
+            k = kh->kernel.get();
+        }
+        if (k && isNamedArgs(*k, boundArgs)) {
+            resolveNamedArgs(*k, boundArgs[0], isFn ? "KernelFn.bind" : "Kernel.bind", /*allowMissing=*/true,
+                             namedHeld);
+            namedArgs.reserve(namedHeld.size());
+            for (const auto& p : namedHeld) namedArgs.push_back(p.get());
+            boundArgs = namedArgs;
+        }
+    }
+
     auto closure = std::make_shared<BoundClosure>();
     closure->is_fn = isFn;
     closure->target.set(target);

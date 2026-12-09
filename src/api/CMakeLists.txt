@@ -10,6 +10,7 @@ add_library(brokernel_api STATIC
     api_fn.cpp
     api_knobs.cpp
     api_modules.cpp
+    api_named.cpp
     api_reload.cpp
     api_struct_pack.cpp
 )

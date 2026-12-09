@@ -220,14 +220,25 @@ static void test_store_access_modes_and_mutability() {
         assert(res.error_message().find("atomic_add requires store element type") != std::string::npos);
     }
     {
-        const char* src = R"(
-            @kernel fn bad_atomic_f32_min(s: rw_store<f32, 1>) {
-                s.atomic_min(0, 1.0);
+        // f32 takes add, min and max; the bitwise atomics stay integer-only.
+        const char* ok_src = R"(
+            @kernel fn ok_atomic_f32(s: rw_store<f32, 1>) -> f32 {
+                let a = s.atomic_min(0, 1.0);
+                let b = s.atomic_max(1, -2.5);
+                return a + b + s.atomic_add(2, 0.5);
             }
         )";
-        auto res = compile_source(src, "bad_atomic_f32_min.bk");
+        auto ok = compile_source(ok_src, "ok_atomic_f32.bk");
+        if (!ok.ok) std::cerr << ok.error_message() << "\n";
+        assert(ok.ok);
+        const char* src = R"(
+            @kernel fn bad_atomic_f32_or(s: rw_store<f32, 1>) {
+                s.atomic_or(0, 1.0);
+            }
+        )";
+        auto res = compile_source(src, "bad_atomic_f32_or.bk");
         assert(!res.ok);
-        assert(res.error_message().find("atomic_min requires store element type") != std::string::npos);
+        assert(res.error_message().find("atomic_or requires store element type 'i32' or 'u32'") != std::string::npos);
     }
     {
         const char* src = R"(

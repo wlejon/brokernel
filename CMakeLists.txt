@@ -47,6 +47,7 @@ set(BROKERNEL_SOURCES
     src/runtime_gpu.cpp
     src/ast_cache.cpp
     src/compile_cache.cpp
+    src/compile_cache_builds.cpp
     src/compile_result.cpp
     src/cpu_build_install.cpp
     src/compile_result_io.cpp
@@ -76,6 +77,7 @@ set(BROKERNEL_SOURCES
     src/sema_ad.cpp
     src/sema_ad_knobs.cpp
     src/sema_quad.cpp
+    src/hints.cpp
     src/lowering_mir.cpp
     src/lowering_cpu.cpp
     src/lowering_point_batch.cpp
@@ -84,6 +86,7 @@ set(BROKERNEL_SOURCES
     src/lowering_math.cpp
     src/lowering_ops.cpp
     src/lowering_block.cpp
+    src/lowering_atomic.cpp
     src/lowering_checks.cpp
     src/lowering_df32.cpp
     src/lowering_direct_cpu.cpp
@@ -91,6 +94,24 @@ set(BROKERNEL_SOURCES
     src/lowering_telemetry.cpp
     src/lowering_texture.cpp
 )
+
+# brokernel::source_fingerprint() (compile_cache.cpp): a hash of every file
+# of the compiler, recomputed at build time when one changes
+# (cmake/brokernel_source_fingerprint.cmake). The compile cache keys on it, so
+# an entry outlives a relink of the binary brokernel is linked into.
+file(GLOB_RECURSE _brokernel_fingerprint_inputs CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/*")
+list(FILTER _brokernel_fingerprint_inputs EXCLUDE REGEX "/src/api/")
+set(_brokernel_fingerprint_cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/brokernel_source_fingerprint.cpp")
+add_custom_command(
+    OUTPUT "${_brokernel_fingerprint_cpp}"
+    COMMAND "${CMAKE_COMMAND}" "-DBROKERNEL_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUT=${_brokernel_fingerprint_cpp}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/brokernel_source_fingerprint.cmake"
+    DEPENDS ${_brokernel_fingerprint_inputs} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/brokernel_source_fingerprint.cmake"
+    COMMENT "Fingerprinting brokernel's sources"
+    VERBATIM)
+list(APPEND BROKERNEL_SOURCES "${_brokernel_fingerprint_cpp}")
 
 add_library(brokernel STATIC ${BROKERNEL_SOURCES})
 add_library(brokernel::brokernel ALIAS brokernel)

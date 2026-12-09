@@ -36,6 +36,14 @@ Call any `pub fn` directly from JavaScript without writing a `@kernel` wrapper b
 - `f.run(count, ...args)`: runs `count` invocations on the CPU where each argument is either a broadcast scalar/vector or a per-invocation `TypedArray`.
 - `f.dispatch(count, ...args)`: runs `count` invocations on the GPU with `KernelBuffer`s for per-invocation arguments.
 
+### Arguments by Name, and Integers Kept Whole
+
+- Wherever a kernel takes arguments from JavaScript (`eval`, `run`, `dispatch`, `bind`, `probe`, `check`, `probeIf`, `compareCpuGpu`, and a `mod.fn` harness), one plain object of them by parameter name may stand for all of them, in any order: `k.dispatch([n], { src, dst, gain: 2, bias: 1 })`, `k.compareCpuGpu([n], { src, dst, gain: 2 }, { absTol: 1e-6 })`. Options still follow the arguments.
+- `bind({ radius, seed })` pins the parameters it names; the rest are left for each call, in the kernel's order (as `undefined` holes in a positional `bind`).
+- A name the kernel does not take, a parameter left out (except in `bind`), or the grid's own parameter named is a `TypeError` that lists what the kernel takes. The object is names when every key is a parameter's name; when its keys are instead the fields of the kernel's first parameter, a struct, it is that struct, positionally (`k.bind({ gain, bias })` pins `p: Params`); `{ p: {...} }` names the parameter itself. Host handles (buffers, graph scalars, tensor views) are always arguments, never names.
+- An integer parameter (`i32`, `u32`, `i64`, `u64`, and integer vector components) given a fraction, NaN or infinity throws (`'n' is i32 and takes an integer, got 1.7`) instead of truncating.
+- A struct parameter is passed by value from a plain object of its fields (vectors as arrays) on the CPU and the GPU, so a block of per-dispatch settings can be one typed struct rather than a float buffer indexed by constants.
+
 ### Modules & Re-Exports (`pub import` / `pub use`)
 
 - `import` and `use` are synonyms (`import a::b::*;`, `use a::b::{x, y};`, `from a::b import x, y;`).
@@ -60,13 +68,17 @@ Call any `pub fn` directly from JavaScript without writing a `@kernel` wrapper b
 - **Generics:** write a noise function or filter once over its dimension and scalar type.
 - **GPU is `f32`; `f64` is CPU-only:** a GPU kernel reaching `f64` is a compile error at the `f64` site. Precision far from the origin uses anchors (compute an anchor in `f64` on CPU, pass `f32` offsets to GPU). Kernels marked `@cpu` have no GPU build and use `f64` freely (e.g. planetary height queries for physics and camera).
 - **Grids, stencils & bounded stores:** kernels run per point of `grid<1..3>`; neighbor reads use `stencil<T, D>` visible to the compiler; `read_store` / `write_store` / `rw_store` carry element bounds on both CPU and GPU (out-of-bounds reads return zero; out-of-bounds writes are ignored). `g.linear_index()` and `g.total_cells()` are 64-bit.
+- **Atomics:** `atomic_add` / `atomic_min` / `atomic_max` / `atomic_exchange` / `atomic_or` / `atomic_and` / `atomic_xor` / `atomic_cas` (or `add`, `min`, ...) on `rw_store`, `buffer<T>` and `shared` places of `i32` / `u32` return the old value. `f32` takes `atomic_add`, `atomic_min` and `atomic_max` (a compare-and-swap loop where the GPU has no instruction). `f32` min / max ignore a `NaN` operand as `fmin` / `fmax` do, leaving the stored value unchanged; a stored `NaN` is replaced by any other operand; `-0.0` and `+0.0` compare equal, so the stored zero keeps its sign. An `i32` / `u32` `atomic_min` / `atomic_max` given an `f32`'s bits (`bitcast<i32>(x)`) gets a note pointing at the `f32` form.
+- **Literals:** an unsuffixed integer literal (optionally negated) where a concrete `f32` / `f64` is expected becomes a float literal: a typed `let` / `var`, an assignment or store element, a non-generic float parameter, a float `return`, the other operand of a float binary operation, or a float vector (splatted): `let x: f32 = 1;`, `v * 2`. A literal passed to a generic `T` parameter keeps the type inference gives it, and a non-literal integer needs `as f32`.
+- **`select(cond, a, b)`:** the condition comes first (WGSL's `select(f, t, cond)` is the other way round): `let y = select(x > 0.0, x, 0.0);`.
+- **Module paths:** a segment may be a keyword: `import sw::shared::*;`, `shared::boost(x)`.
 - **Vertex & fragment stages (`@vertex`, `@fragment`):** stage inputs at `@location(n)` (`@flat` supported); outputs via `set_vertex_output`, `set_frag_output`, `set_frag_color`, `set_vertex_position`, `set_frag_depth`, `set_frag_depth_less` (preserves early depth tests by never writing a depth greater than rasterized); builtins `vertex_index()`, `instance_index()`, `frag_coord()`, `front_facing()`, `discard_fragment()`.
 - **Descriptor resources (`@binding(set, binding)`):** combined samplers (`sampler2d<T>`, `sampler_cube<T>`, shadow samplers), separate `texture*` and `sampler`, storage images (`image2d<T>`, `@format(...)`), `uniform<T>` (`std140`), and `buffer<T>` / `read_buffer<T>` (`std430`). Module-scope `@binding(set, binding) pub var camera: uniform<Camera>;` declarations bind automatically for any stage that references them.
 - **Fast math & CPU vectorization:** GPU builds use `GLSL.std.450` fast math; CPU builds use FMA and Cephes polynomials (`src/lowering_math.cpp`), vectorizing grid loops 8-wide (or 4-wide for 64-bit) on AVX2 hosts (`src/lowering_ops.cpp`).
 
 ## Standalone CLI Checker (`brokernel-check`)
 
-Type-checks and compiles `.bk` files or directories.
+Type-checks and compiles `.bk` files or directories. A file that passes still prints its notes and warnings (once each).
 
 ### General Flags
 
@@ -74,6 +86,7 @@ Type-checks and compiles `.bk` files or directories.
 - `--verify`, `--sandbox`, `--no-spirv`, `--enable-checks`, `--json`: control compute SPIR-V safety & barrier uniformity verification, compute sandbox hardening & proof receipt verification (`--sandbox`), SPIR-V emission, runtime checks, and JSON output.
 - `--entry <name>` (repeatable): compile only the named entry, as a host builds one stage of a file.
 - `--each-entry`: compile every `@kernel` / `@compute` / `@vertex` / `@fragment` fn of a file individually (in a module with none, compiles each fn; one that builds only inside a stage, such as sampling a texture, is reported as a note).
+- Hints (on unless `--no-hints`; `brokernel/hints.h`, from the syntax alone, never errors): an entry kernel taking 12 or more scalar and vector parameters is pointed to arguments by name or a struct parameter, and a `read_store` / `rw_store` of scalars read only at constant indices (four or more, a `params[P_*]` block) to a struct. They print as notes for a file that passes and are in `--json` either way.
 - `--dump-mir`: print each GPU build's Brass MIR.
 - `--costs`: print each GPU build's MIR instruction count by source function (`CompiledKernel::function_costs`): `self` for its own body and `total` including inlined callees (a loop body counts once — code size, not execution time).
 - `--profile`: compile fragment stages with `CompileOptions::profile` — each inlined call is timed by the subgroup clock, per-lane sums stay in private memory, and one lane per subgroup accumulates into set 4 binding 23 (`CompiledKernel::profile_functions` names slots; `bro`'s `scene.profileShaders` runs and reads them).
