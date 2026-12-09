@@ -35,12 +35,12 @@ brass MIR (KernelBuilder)
 ```
 
 - **brass** handles code generation (verified SPIR-V 1.5/1.6, MSL, PTX, and native CPU). `brokernel` is a frontend over it, alongside `bronze` (JS) and `brasslua` (Lua).
-- **bro.kernel** (`src/api/`) exposes compilation, CPU/GPU dispatch, function harnesses, probes, knobs, and reflection to Bronze JavaScript.
+- **bro.kernel** (`src/api/`) exposes compilation, CPU/GPU dispatch, GPU command-graph recording (`bro.kernel.record` → `KernelGraph`), thread-safe C++ `CpuPointSampler` (`pointSamplerOf`), function harnesses, probes, knobs, and reflection to Bronze JavaScript.
 
 ## Capabilities
 
-- **Single source for GPU & CPU:** `f32` GPU compute/vertex/fragment stages (`@kernel`, `@vertex`, `@fragment`, `@binding(set, binding)` descriptors, `GLSL.std.450` math) plus `@cpu` kernels with `f64` precision and AVX2 8-wide/4-wide vectorized grid loops.
-- **Generics, grids & bounded stores:** generic math/noise/filters, `grid<1..3>` with 64-bit linear indices, compiler-visible `stencil<T, D>`, bounded `read_store`/`write_store`/`rw_store`, and built-in `std::math`, `std::noise` (FastNoise2 nodes), `std::filter`, `std::sphere`, `std::color`, `std::dsp`, `std::image`, `std::sim`, and `std::fuzzy`.
+- **Single source for GPU & CPU:** `f32` GPU compute/vertex/fragment stages (`@kernel`, `@vertex`, `@fragment`, `@binding(set, binding)` descriptors, `GLSL.std.450` math) plus `@cpu` kernels with `f64` precision, vectorized grid loops, and SIMD point batching (AVX2 8-wide/4-wide and AArch64 NEON 4-wide).
+- **Generics, grids & bounded stores:** generic math/noise/filters, `grid<1..3>` with 64-bit linear indices, compiler-visible `stencil<T, D>`, bounded `read_store`/`write_store`/`rw_store`, and built-in `std::math`, `std::quat`, `std::hash`, `std::noise` (FastNoise2 nodes), `std::filter`, `std::sphere`, `std::color`, `std::dsp`, `std::audio`, `std::image`, `std::sim`, and `std::fuzzy`.
 - **Inspect & tune without edits:** zero-cost `probe("label", expr)` value capture at any cell/pixel, `@knob const` runtime parameter overrides (`mod.withKnobs(...)`), and direct `mod.fn(name)` CPU/GPU test harnesses.
 - **Autodiff & quadrature:** built-in forward-mode `grad(f, x)` for exact analytical derivatives, plus Gauss-Hermite `expect`/`moments` and 2×2 Gauss-Legendre `cell_expect` for LOD footprints.
 - **Modules & JS reflection:** `import`/`use` with `pub` re-exports, on-demand module resolvers, `mod.consts`, `mod.enums`, `mod.structLayout(name)` (`std140`/`std430`), and `bro.kernel.registerConstants`.
@@ -63,7 +63,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 `brokernel` exposes both C++20 (`brokernel/brokernel.h`) and pure-C11 (`brokernel/brokernel_c.h`) APIs, with `BROKERNEL_ENABLE_API=OFF` by default so standalone embedders have no JS runtime dependency.
 
-Install with `cmake --install build --prefix /opt/brokernel` for `find_package(brokernel CONFIG REQUIRED)` or `pkg-config` (`-DBROKERNEL_BUILD_SHARED=ON` optional).
+Install with `cmake --install build-release --prefix /opt/brokernel` for `find_package(brokernel CONFIG REQUIRED)` or `pkg-config` (`-DBROKERNEL_BUILD_SHARED=ON` optional).
 
 ### Standalone CLI Checker
 
