@@ -91,7 +91,15 @@ brass::Value* MirBodyLowerer::f32_cas_loop(const std::string& op, brass::Value* 
             brass::Value* prev = cas(expected, desired);
             var_values[old_id] = {cur_f};
             var_values[cur_id] = {prev};
-            var_values[broke_id] = {b.build_eq(prev, expected)};
+            brass::Value* done = b.build_eq(prev, expected);
+            // A fragment's helper invocation (a quad's padding, or one a
+            // discard demoted) touches no memory: its swap never lands, so it
+            // stops at once (what it would return is never seen).
+            if (is_gpu && root_fn.stage == Stage::Fragment) {
+                brass::Value* helper = b.build_call("spirv_is_helper_invocation", brass::Type::i32());
+                done = b.build_or(done, b.build_ne(helper, b.build_iconst_i32(0)));
+            }
+            var_values[broke_id] = {done};
         },
         [] {});
     brass::Value* res = var_values[old_id][0];
