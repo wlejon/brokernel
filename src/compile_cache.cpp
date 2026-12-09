@@ -473,6 +473,42 @@ std::function<void(std::shared_ptr<const brass::Module>&, std::string&, std::str
     };
 }
 
+// The point-batch builder's checked module, from compiling the source again
+// (the cached result keeps none): the recompiled kernel's point_batch_cache.
+std::function<std::shared_ptr<void>(std::string&)> recompiling_point_batch(std::shared_ptr<const CompileInputs> in,
+                                                                           const CompiledKernel& k) {
+    return [in = std::move(in), name = k.name, stage = k.stage, grid_dim = k.grid_dim](std::string& out_err)
+               -> std::shared_ptr<void> {
+        CompileOptions o = in->options;
+        o.emit_spirv = false;
+        o.emit_spirv_disassembly = false;
+        o.emit_ptx = false;
+        o.emit_msl = false;
+        o.verify_spirv_equivalence = false;
+        o.compile_cpu = true;
+        o.entry_names.clear();
+        for (const bool alone : {true, false}) {
+            Compiler c;
+            c.set_use_compile_cache(false);
+            for (const auto& sp : in->search_paths) c.add_search_path(sp);
+            for (const auto& [mn, ms] : in->modules) c.register_module(mn, ms);
+            if (in->resolver) c.set_module_resolver(in->resolver);
+            o.entry_name = alone ? name : in->options.entry_name;
+            CompileResult r = c.compile_source(in->source, in->file_name, o);
+            if (!r.ok) {
+                out_err = r.diagnostics.format_all();
+                continue;
+            }
+            for (auto& rk : r.kernels) {
+                if (rk.name != name || rk.stage != stage || rk.grid_dim != grid_dim) continue;
+                if (rk.cpu_ && rk.cpu_->point_batch_cache) return rk.cpu_->point_batch_cache;
+            }
+        }
+        if (out_err.empty()) out_err = "kernel '" + name + "' is not eligible for SIMD point batching";
+        return nullptr;
+    };
+}
+
 std::function<bool(std::shared_ptr<brass::Module>&, std::string&)> recompiling_gpu_mir(
     std::shared_ptr<const CompileInputs> in, const CompiledKernel& k) {
     return [in = std::move(in), name = k.name, stage = k.stage, grid_dim = k.grid_dim](
@@ -637,6 +673,9 @@ CompileResult Compiler::compile_source(std::string_view source, std::string file
                         !k.uses_telemetry && k.runtime_knobs.empty() &&
                         !k.checks_compiled && !k.trap_non_finite_compiled && !k.probes_compiled) {
                         k.cpu_->lower_direct_mir = recompiling_direct_mir(get_inputs(), k);
+                    }
+                    if (!k.uses_barriers_or_shared && !k.uses_grid_coords) {
+                        detail::install_recompiling_point_batch_builder(*k.cpu_, recompiling_point_batch(get_inputs(), k));
                     }
                 }
             }

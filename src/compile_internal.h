@@ -45,6 +45,11 @@ void install_point_batch_builder(CompiledKernel::CpuBuild& cpu,
                                  const CheckedFunction* fn,
                                  std::vector<KernelParamInfo> block_bindings,
                                  std::vector<std::string> check_labels);
+// A point-batch builder whose checked module `recompile` makes on first use
+// (a code-cache hit's): it returns the recompiled kernel's point_batch_cache,
+// or null with the reason.
+void install_recompiling_point_batch_builder(CompiledKernel::CpuBuild& cpu,
+                                             std::function<std::shared_ptr<void>(std::string&)> recompile);
 
 // Appends GPU runtime `@knob` leaf arguments to `vk_args` (runtime_knobs.cpp).
 void append_gpu_runtime_knob_args(const CompiledKernel& k, std::vector<brass::gpu::VulkanArg>& vk_args);

@@ -414,8 +414,30 @@ Value makeBoundFunction(bool isFn, Value target, std::span<const Value> boundArg
         },
         2,
         "evalBatch"));
+    // simdLanes(): the lanes evalBatch's evaluator computes at once (8 or 4
+    // on AVX2 / NEON; 1: the kernel did not vectorize and runs one point at
+    // a time; 0: no batch evaluator for it).
+    ev::Persistent lanesFn(ev::makeFunction(
+        [closure](Value, std::span<const Value>) -> Value {
+            const CompiledKernel* k = nullptr;
+            std::shared_ptr<const CompiledKernel> sp;
+            if (closure->is_fn) {
+                sp = unwrapFnPointKernelShared(closure->target.get());
+                if (sp && !sp->uses_grid_coords && !sp->cpu_built()) ensureCpuBuilt(*sp);
+                k = sp.get();
+            } else if (KernelHandle* kh = kernelHandle(closure->target.get())) {
+                k = kh->kernel.get();
+                if (k && isPointEvalKernel(*k) && !k->cpu_built()) ensureCpuBuilt(*k);
+            }
+            if (!k) return ev::fromDouble(0);
+            ensureBoundBatchPlan(*closure, k);
+            return ev::fromDouble(closure->batch_fn ? static_cast<double>(closure->batch_lanes) : 0.0);
+        },
+        0,
+        "simdLanes"));
     fnVal.set(ev::setProperty(fnVal.get(), "__bkBoundId", ev::fromDouble(static_cast<double>(boundId))));
     fnVal.set(ev::setProperty(fnVal.get(), "evalBatch", evalBatchFn.get()));
+    fnVal.set(ev::setProperty(fnVal.get(), "simdLanes", lanesFn.get()));
     return fnVal.get();
 }
 

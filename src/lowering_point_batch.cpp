@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -39,6 +40,11 @@ struct PointBatchCache {
     };
 
     std::mutex mu;
+    // A code-cache hit has no checked module: this compiles the source again
+    // for one (the kernel's own point-batch cache from that compile), once,
+    // when a batch is first asked for.
+    std::function<std::shared_ptr<void>(std::string&)> recompile;
+    std::string recompile_err;
     std::shared_ptr<const CheckedModule> checked;
     const CheckedFunction* fn = nullptr;
     std::vector<KernelParamInfo> block_bindings;
@@ -365,6 +371,14 @@ void install_point_batch_builder(CompiledKernel::CpuBuild& cpu,
     cpu.point_batch_cache = std::move(cache);
 }
 
+void install_recompiling_point_batch_builder(CompiledKernel::CpuBuild& cpu,
+                                             std::function<std::shared_ptr<void>(std::string&)> recompile) {
+    auto cache = std::make_shared<PointBatchCache>();
+    cache->recompile = std::move(recompile);
+    cache->options = cpu.options;
+    cpu.point_batch_cache = std::move(cache);
+}
+
 } // namespace detail
 
 bool CompiledKernel::ensure_cpu_point_batch(uint32_t arity,
@@ -383,6 +397,23 @@ bool CompiledKernel::ensure_cpu_point_batch(uint32_t arity,
         return false;
     }
     auto cache = std::static_pointer_cast<detail::PointBatchCache>(cpu_->point_batch_cache);
+    if (cache->recompile) {
+        std::lock_guard<std::mutex> lk(cache->mu);
+        if (cache->recompile) {
+            auto from = std::static_pointer_cast<detail::PointBatchCache>(cache->recompile(cache->recompile_err));
+            cache->recompile = nullptr;
+            if (from) {
+                cache->checked = from->checked;
+                cache->fn = from->fn;
+                cache->block_bindings = from->block_bindings;
+                cache->check_labels = from->check_labels;
+            }
+        }
+    }
+    if (!cache->fn && !cache->recompile_err.empty()) {
+        if (err) *err = cache->recompile_err;
+        return false;
+    }
     const CheckedFunction* fn = cache->fn;
     if (!fn || !cache->checked || fn->uses_grid_coords || fn->uses_barriers_or_shared ||
         !fn->return_type.is_scalar()) {
