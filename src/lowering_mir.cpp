@@ -434,7 +434,7 @@ void MirBodyLowerer::lower_stmt(const Stmt* s) {
                     brass::Value* cur_i = var_values[loop_var_id][0];
                     return s->inclusive_range ? b.build_sle(cur_i, end_v[0]) : b.build_slt(cur_i, end_v[0]);
                 },
-                [&] { lower_stmt_list(s->body); },
+                [&] { push_scope(); lower_stmt_list(s->body); pop_scope(); },
                 [&] {
                     brass::Value* step_one = (s->resolved_var_type.scalar == ScalarKind::I64 ||
                                               s->resolved_var_type.scalar == ScalarKind::U64)
@@ -458,7 +458,8 @@ void MirBodyLowerer::lower_stmt(const Stmt* s) {
                     ValueList cv = lower_expr(s->cond.get());
                     return cv.empty() ? b.true_value() : cv[0];
                 },
-                [&] { lower_stmt_list(s->body); },
+                // (Its own scope: a name the body declares again is not the one the step moves.)
+                [&] { push_scope(); lower_stmt_list(s->body); pop_scope(); },
                 [&] { if (s->kind == Stmt::Kind::ForC && s->for_step) lower_stmt(s->for_step.get()); });
             pop_scope();
             break;

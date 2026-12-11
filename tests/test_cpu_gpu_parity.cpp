@@ -935,6 +935,43 @@ static void test_matrix_linear_algebra_parity() {
     assert(rep.ok && rep.ran_gpu);
 }
 
+// A body that declares its loop's counter again leaves the counter to the
+// step. (`turns` ends the loop if not, rather than the GPU's watchdog.)
+static void test_loop_counter_shadowed() {
+    const char* src = R"(
+        @kernel fn k_shadowed(out: write_store<i32, 1>, g: grid<1>) {
+            var turns: i32 = 0;
+            var sum: i32 = 0;
+            for (var l: i32 = 0; l < 10 + (g.x() & 3); l += 1) {
+                turns += 1;
+                if (turns > 100) { break; }
+                if (l % 5 == 1) { l += 1; continue; }
+                let d = l as f32;
+                let l = sqrt(d * d);
+                sum += (l + 0.5) as i32;
+            }
+            out.write(1000 * turns + sum);
+        }
+    )";
+    auto res = compile_source(src, "loop_counter_shadowed.bk");
+    if (!res.ok) std::cerr << res.error_message() << "\n";
+    assert(res.ok);
+    std::vector<int32_t> out(19, 0);
+    std::vector<KernelArg> args = {KernelArg::store(out)};
+    auto rep = res.find_kernel("k_shadowed")->compare_cpu_gpu(GridShape(19), args, 0.0, 0.0);
+    if (!rep.ok) std::cerr << "k_shadowed parity failed: " << rep.message << "\n";
+    assert(rep.ok && rep.ran_gpu);
+    for (int32_t x = 0; x < 19; ++x) {
+        int32_t turns = 0, sum = 0;
+        for (int32_t l = 0; l < 10 + (x & 3); ++l) {
+            ++turns;
+            if (l % 5 == 1) { ++l; continue; }
+            sum += l;
+        }
+        assert(out[x] == 1000 * turns + sum);
+    }
+}
+
 int main() {
     if (!brass::gpu::vulkan_available()) {
         std::cout << "test_cpu_gpu_parity: no Vulkan device, skipped\n";
@@ -952,6 +989,7 @@ int main() {
     test_atomics_parity();
     test_float_atomic_min_max_parity();
     test_lowering_quirks_parity();
+    test_loop_counter_shadowed();
     test_tan_then_branch_update();
     test_vector_and_matrix_constants_parity();
     test_matrix_linear_algebra_parity();
