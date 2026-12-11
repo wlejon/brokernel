@@ -55,7 +55,9 @@ uint32_t Type::size_in_bytes() const noexcept {
         case TypeKind::Image:
         case TypeKind::Sampler:
         case TypeKind::Uniform:
-        case TypeKind::Buffer: return 0;
+        case TypeKind::Buffer:
+        case TypeKind::AccelStruct:
+        case TypeKind::RayQuery: return 0;
     }
     return 0;
 }
@@ -107,6 +109,10 @@ std::string Type::to_string() const {
             return "uniform<" + element_type().to_string() + ">";
         case TypeKind::Buffer:
             return std::string(access == AccessMode::Read ? "read_buffer<" : "buffer<") + element_type().to_string() + ">";
+        case TypeKind::AccelStruct:
+            return "accel_struct";
+        case TypeKind::RayQuery:
+            return "ray_query";
     }
     return "unknown";
 }
@@ -155,6 +161,9 @@ bool Type::operator==(const Type& o) const noexcept {
             if (nested_elem && *nested_elem != *o.nested_elem) return false;
             return scalar == o.scalar && access == o.access && elem_kind == o.elem_kind &&
                    elem_lanes == o.elem_lanes && struct_id == o.struct_id;
+        case TypeKind::AccelStruct:
+        case TypeKind::RayQuery:
+            return true;
     }
     return false;
 }

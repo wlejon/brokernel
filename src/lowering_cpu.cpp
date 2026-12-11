@@ -297,7 +297,7 @@ brass::Function* build_cpu_grid(brass::Module& m, const CheckedModule& mod, cons
 using namespace detail;
 
 bool has_cpu_lowering(const CheckedFunction& fn) {
-    return fn.stage == Stage::Compute && !fn.uses_textures;
+    return fn.stage == Stage::Compute && !fn.uses_textures && !fn.uses_ray_query;
 }
 
 void lower_kernel_cpu_to_mir(

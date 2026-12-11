@@ -164,6 +164,8 @@ struct MirBodyLowerer {
     }
     // An image's or a sampler's method (lowering_texture.cpp).
     ValueList lower_texture_call(const Expr* e);
+    // A ray_query's method (lowering_rayquery.cpp).
+    ValueList lower_ray_query_method(const Expr* e);
 
     // Buffers at descriptors (lowering_block.cpp). A block parameter's
     // placeholder value -> its parameter index.

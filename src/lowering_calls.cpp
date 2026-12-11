@@ -265,6 +265,9 @@ ValueList MirBodyLowerer::lower_call_expr(const Expr* e) {
         lower_telemetry(slot[0], e->args[0]->resolved_type.scalar, val[0], e->args[1]->resolved_type.scalar);
         return {};
     }
+    if (n == "ray_query") {
+        return {kb.rq_alloc()};
+    }
     // 3. Newtype constructors Meters(x) and Scalar casts f32(x), ...
     if (e->resolved_type.is_newtype() && e->args.size() == 1) {
         return lower_expr(e->args[0].get());

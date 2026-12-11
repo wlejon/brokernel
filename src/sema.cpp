@@ -581,11 +581,9 @@ Type SemaContext::resolve_type(
             return Type::array_of(Type::f32(), 1);
         }
         Type elem = resolve_type(texpr->args[0].type_arg.get(), current_mod, genv);
+        validate_ray_query_type_context(elem, "an array element", texpr->span, diags);
         auto len_opt = resolve_generic_int_arg(texpr->args[1], current_mod, genv, *this);
-        if (!len_opt || *len_opt <= 0) {
-            diags.error(texpr->span, "'array<T, N>' length N must be > 0");
-            return Type::array_of(elem, 1);
-        }
+        if (!len_opt || *len_opt <= 0) { diags.error(texpr->span, "'array<T, N>' length N must be > 0"); return Type::array_of(elem, 1); }
         return Type::array_of(elem, static_cast<uint32_t>(*len_opt));
     }
 
@@ -808,9 +806,8 @@ Type SemaContext::resolve_type(
         StructDef def;
         def.name = mangled;
         for (const auto& fdecl : sdecl->fields) {
-            StructField sf;
-            sf.name = fdecl.name;
-            sf.type = resolve_type(fdecl.type.get(), st_mod, st_env);
+            StructField sf{fdecl.name, resolve_type(fdecl.type.get(), st_mod, st_env)};
+            validate_ray_query_type_context(sf.type, "a struct field", fdecl.span, diags);
             def.fields.push_back(std::move(sf));
         }
         uint32_t id = out->types.register_struct(std::move(def));

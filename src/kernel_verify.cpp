@@ -418,7 +418,7 @@ namespace detail {
 
 void emit_optional_gpu_targets(const CompileOptions& opts, const CheckedFunction& fn,
                                const brass::Function& gpu_fn, CompiledKernel& ck) {
-    if (ck.stage != Stage::Compute || fn.cpu_only || fn.uses_f64) return;
+    if (ck.stage != Stage::Compute || fn.cpu_only || fn.uses_f64 || fn.uses_ray_query) return;
     if (opts.emit_ptx) {
         ck.ptx = brass::target::PtxTarget::emit_function(gpu_fn);
     }

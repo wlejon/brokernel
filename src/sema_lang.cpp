@@ -171,6 +171,7 @@ std::optional<Type> SemaContext::resolve_enum_or_newtype_type(
     const TypeExpr* texpr,
     const std::string& current_mod) {
     if (!texpr) return std::nullopt;
+    if (auto rq = resolve_ray_query_type(texpr, diags)) return *rq;
     const std::string& n = texpr->name;
 
     std::string enum_mod;
@@ -211,7 +212,7 @@ std::optional<Type> SemaContext::resolve_enum_or_newtype_type(
         GenericEnv empty_env;
         Type underlying = resolve_type(nt->target.get(), nt_mod, empty_env);
         active_newtype_stack.pop_back();
-        if (underlying.is_void() || underlying.is_resource()) {
+        if (underlying.is_void() || underlying.is_resource() || underlying.is_ray_query()) {
             diags.error(nt->span, "newtype '" + nt->name + "' cannot wrap '" + underlying.to_string() + "'");
             return Type::void_type();
         }
@@ -647,9 +648,11 @@ void SemaContext::resolve_globals() {
                 cp.role = ParamRole::Uniform;
             } else if (cp.type.is_buffer()) {
                 cp.role = ParamRole::Buffer;
+            } else if (cp.type.is_accel_struct()) {
+                cp.role = ParamRole::AccelStruct;
             } else {
                 diags.error(d.span, "module-level '" + d.name + "' is a resource at a descriptor (a texture, "
-                                    "sampler, image, uniform or buffer), not '" + cp.type.to_string() + "'");
+                                    "sampler, image, uniform, buffer or accel_struct), not '" + cp.type.to_string() + "'");
                 continue;
             }
             const Attribute* at = d.find_attribute("binding");

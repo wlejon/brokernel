@@ -21,6 +21,12 @@ brokernel_add_test(test_spirv_stages)
 find_program(BROKERNEL_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/bin")
 target_compile_definitions(test_spirv_stages PRIVATE
     BROKERNEL_SPIRV_VAL="$<$<BOOL:${BROKERNEL_SPIRV_VAL}>:${BROKERNEL_SPIRV_VAL}>")
+brokernel_add_test(test_ray_query)
+target_compile_definitions(test_ray_query PRIVATE
+    BROKERNEL_SPIRV_VAL="$<$<BOOL:${BROKERNEL_SPIRV_VAL}>:${BROKERNEL_SPIRV_VAL}>")
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_ray_query PRIVATE dl)
+endif()
 brokernel_add_test(test_cpu_gpu_parity)
 target_sources(test_cpu_gpu_parity PRIVATE test_cpu_gpu_parity_atomics.cpp)
 target_compile_definitions(test_cpu_gpu_parity PRIVATE

@@ -74,6 +74,7 @@ set(BROKERNEL_SOURCES
     src/sema_ext.cpp
     src/sema_builtins.cpp
     src/sema_methods.cpp
+    src/sema_rayquery.cpp
     src/sema_ad.cpp
     src/sema_ad_knobs.cpp
     src/sema_quad.cpp
@@ -93,6 +94,7 @@ set(BROKERNEL_SOURCES
     src/lowering_store_place.cpp
     src/lowering_telemetry.cpp
     src/lowering_texture.cpp
+    src/lowering_rayquery.cpp
 )
 
 # brokernel::source_fingerprint() (compile_cache.cpp): a hash of every file

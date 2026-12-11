@@ -228,6 +228,8 @@ struct FnCheckState {
     Type check_user_call(Expr* e, const FnDecl& callee_decl, const std::string& callee_mod);
     Type check_method_call(Expr* e);
     Type check_texture_method(Expr* e, const Type& recv_t);   // an image's or a sampler's method
+    Type check_ray_query_builtin(Expr* e);
+    Type check_ray_query_method(Expr* e);
     // `e` is made from an f32's bits (`bitcast<i32>(x)` or `bitcast<u32>(x)`,
     // through arithmetic, casts and `let`s), seen syntactically.
     bool from_float_bits(const Expr* e);
@@ -241,5 +243,12 @@ Type check_newtype_or_enum_cast(FnCheckState& st, Expr* e);
 Type check_newtype_unary(FnCheckState& st, Expr* e, const Type& sub);
 std::optional<Type> check_newtype_or_enum_binary(FnCheckState& st, Expr* e, Type lt, Type rt);
 std::optional<Type> check_newtype_constructor(FnCheckState& st, Expr* e, const std::string& qname);
+
+// Ray-query helpers (src/sema_rayquery.cpp)
+std::optional<Type> resolve_ray_query_type(const TypeExpr* texpr, DiagnosticBag& diags);
+void validate_ray_query_local_decl(FnCheckState& st, Stmt* s, const Type& final_t);
+void validate_ray_query_type_context(const Type& t, std::string_view where, const SourceSpan& span, DiagnosticBag& diags);
+bool classify_accel_struct_param(CheckedParam& cp, CheckedFunction& cfn, DiagnosticBag& diags);
+void note_global_resource_use(FnCheckState& st, const CheckedParam& gp, const SourceSpan& span);
 
 } // namespace brokernel::detail

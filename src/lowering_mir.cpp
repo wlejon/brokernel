@@ -535,7 +535,8 @@ LoweredKernelMir lower_kernel_to_mir(
                 lowerer.alloc_var(cp.name, {ptr_p, count_p});
                 lowerer.bind_store_param(out.param_infos.size(), {ptr_p, count_p});
                 mir_idx += 2;
-            } else if (cp.role == ParamRole::Image || cp.role == ParamRole::Sampler) {
+            } else if (cp.role == ParamRole::Image || cp.role == ParamRole::Sampler ||
+                       cp.role == ParamRole::AccelStruct) {
                 pinfo.mir_param_count = 0;
                 pinfo.image_format = cp.image_format;
                 brass::Value* placeholder =

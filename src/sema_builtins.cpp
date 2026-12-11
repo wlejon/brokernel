@@ -24,6 +24,9 @@ static void harmonize_args(std::vector<ExprPtr>& args, std::optional<Type> expec
 }
 Type FnCheckState::check_builtin_call(Expr* e, std::optional<Type> expected) {
     const std::string& n = e->name;
+    if (n == "ray_query") {
+        return check_ray_query_builtin(e);
+    }
     // 1. Scalar constructors / explicit casts: f32(x), f64(x), df32(x[, lo]), i32(x), u32(x), i64(x), u64(x), bool(x)
     if (n == "df32" && e->generic_args.empty()) {
         Type target = Type::df32();

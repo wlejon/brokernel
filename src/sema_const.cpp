@@ -627,6 +627,7 @@ void FnCheckState::check_stmt(Stmt* s) {
             if (annotated && s->init_expr) {
                 check_assignable(s->init_expr.get(), *annotated, ctx.diags, s->span);
             }
+            validate_ray_query_local_decl(*this, s, final_t);
             s->resolved_var_type = final_t;
             mark_type_usage(final_t);
             LocalVar lv;
@@ -716,6 +717,17 @@ void FnCheckState::check_stmt(Stmt* s) {
             }
             if (lv->type.is_stencil()) {
                 ctx.diags.error(s->span, "cannot write to read-only stencil");
+                return;
+            }
+            if (lv->type.is_ray_query()) {
+                ctx.diags.error(s->span, "cannot reassign 'ray_query' variable '" + base->name +
+                                             "' (use rq.init(...) to reuse a ray_query)");
+                if (s->assign_value) check_expr(s->assign_value.get());
+                return;
+            }
+            if (lv->type.is_accel_struct()) {
+                ctx.diags.error(s->span, "cannot assign to 'accel_struct' resource '" + base->name + "'");
+                if (s->assign_value) check_expr(s->assign_value.get());
                 return;
             }
             if (lv->type.is_store()) {

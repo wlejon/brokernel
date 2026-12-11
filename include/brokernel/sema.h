@@ -49,13 +49,15 @@ enum class ParamRole : uint8_t {
     Uniform = 12,      // uniform<T> at a descriptor
     Buffer = 13,       // buffer<T> / read_buffer<T> at a descriptor
     Shared = 14,       // shared workgroup variable
+    AccelStruct = 15,  // accel_struct (TLAS) at a descriptor
 };
 
 // A parameter whose value the caller does not pack: the grid (the dispatch's
 // domain), a texture or buffer at a descriptor, or a stage input.
 constexpr bool is_bound_param(ParamRole r) noexcept {
     return r == ParamRole::Grid || r == ParamRole::Image || r == ParamRole::Sampler || r == ParamRole::StageInput ||
-           r == ParamRole::Uniform || r == ParamRole::Buffer || r == ParamRole::Shared;
+           r == ParamRole::Uniform || r == ParamRole::Buffer || r == ParamRole::Shared ||
+           r == ParamRole::AccelStruct;
 }
 
 /// Checked parameter metadata for a kernel or helper function.
@@ -178,6 +180,7 @@ struct CheckedFunction {
     bool uses_barriers_or_shared = false;
     bool uses_descriptors = false;     // a texture or buffer parameter at a descriptor
     bool uses_textures = false;        // an image or sampler at a descriptor: GPU only, no CPU build
+    bool uses_ray_query = false;       // uses SPV_KHR_ray_query / accel_struct: GPU only, no CPU build
     bool uses_telemetry = false;       // calls telemetry(slot, val) directly or transitively
     // @cpu: a kernel with no GPU build (it may use f64).
     bool cpu_only = false;

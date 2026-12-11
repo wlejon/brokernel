@@ -258,6 +258,7 @@ Type FnCheckState::check_user_call(Expr* e, const FnDecl& callee_decl, const std
     if (inst_f64) note_f64(inst->f64_site ? &*inst->f64_site : &e->span);
     if (inst->uses_descriptors) fn.uses_descriptors = true;   // a resource read in the callee
     if (inst->uses_textures) fn.uses_textures = true;
+    if (inst->uses_ray_query) fn.uses_ray_query = true;
     if (inst->uses_barriers_or_shared) fn.uses_barriers_or_shared = true;
     if (inst->uses_telemetry) fn.uses_telemetry = true;
     if (inst->required_stage) require_stage(*inst->required_stage, callee_decl.name, e->span);
@@ -418,13 +419,7 @@ Type FnCheckState::check_expr(Expr* e, std::optional<Type> expected) {
             if (int32_t g = ctx.find_global(fn.module_name, {}, e->name); g >= 0) {
                 e->global_index = g;
                 const auto& gp = ctx.out->globals[static_cast<size_t>(g)];
-                if (gp.role == ParamRole::Shared) {
-                    require_stage(Stage::Compute, "shared variable '" + e->name + "'", e->span);
-                    fn.uses_barriers_or_shared = true;
-                } else {
-                    fn.uses_descriptors = true;
-                    if (gp.role == ParamRole::Image || gp.role == ParamRole::Sampler) fn.uses_textures = true;
-                }
+                note_global_resource_use(*this, gp, e->span);
                 mark_type_usage(gp.type);
                 return e->resolved_type = gp.type;
             }
@@ -455,13 +450,7 @@ Type FnCheckState::check_expr(Expr* e, std::optional<Type> expected) {
             if (int32_t g = ctx.find_global(fn.module_name, e->path, e->name); g >= 0) {
                 e->global_index = g;
                 const auto& gp = ctx.out->globals[static_cast<size_t>(g)];
-                if (gp.role == ParamRole::Shared) {
-                    require_stage(Stage::Compute, "shared variable '" + e->name + "'", e->span);
-                    fn.uses_barriers_or_shared = true;
-                } else {
-                    fn.uses_descriptors = true;
-                    if (gp.role == ParamRole::Image || gp.role == ParamRole::Sampler) fn.uses_textures = true;
-                }
+                note_global_resource_use(*this, gp, e->span);
                 mark_type_usage(gp.type);
                 return e->resolved_type = gp.type;
             }
@@ -603,6 +592,7 @@ Type FnCheckState::check_expr(Expr* e, std::optional<Type> expected) {
                 ctx.diags.error(e->span, "ternary branches must have identical types ('" +
                                          lt.to_string() + "' vs '" + rt.to_string() + "')");
             }
+            validate_ray_query_type_context(lt, "a ternary expression", e->span, ctx.diags);
             mark_type_usage(lt);
             e->resolved_type = lt;
             return lt;
@@ -927,6 +917,7 @@ const CheckedFunction* SemaContext::instantiate_function(
         } else if (cp.type.is_sampler()) cp.role = ParamRole::Sampler;
         else if (cp.type.is_uniform()) cp.role = ParamRole::Uniform;
         else if (cp.type.is_buffer()) cp.role = ParamRole::Buffer;
+        else classify_accel_struct_param(cp, cfn, diags);
         if (cp.role == ParamRole::Image || cp.role == ParamRole::Sampler || cp.role == ParamRole::Uniform ||
             cp.role == ParamRole::Buffer)
             cfn.uses_descriptors = true;
@@ -960,6 +951,7 @@ const CheckedFunction* SemaContext::instantiate_function(
         else if (cfn.grid_dim == 3) { cfn.local_size[0] = 4; cfn.local_size[1] = 4; cfn.local_size[2] = 4; }
     }
     cfn.return_type = decl.return_type ? resolve_type(decl.return_type.get(), decl_mod, genv) : Type::void_type();
+    validate_ray_query_type_context(cfn.return_type, "a function return type", decl.span, diags);
     if (cfn.return_type.scalar == ScalarKind::F64 ||
         ((cfn.return_type.is_struct() || cfn.return_type.is_array()) &&
          [&] { for (auto sk : out->types.flatten_scalars(cfn.return_type)) if (sk == ScalarKind::F64) return true; return false; }())) {

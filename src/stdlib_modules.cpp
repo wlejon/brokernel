@@ -408,6 +408,29 @@ pub fn hash34(p: vec3<i32>, seed: u32 = 0u) -> vec4<f32> {
 }
 )BK";
 
+constexpr const char* kStdRaySource = R"BK(
+module ray;
+
+pub const RAY_FLAG_NONE: u32 = 0u;
+pub const RAY_FLAG_OPAQUE: u32 = 1u;
+pub const RAY_FLAG_NO_OPAQUE: u32 = 2u;
+pub const RAY_FLAG_TERMINATE_ON_FIRST_HIT: u32 = 4u;
+pub const RAY_FLAG_SKIP_CLOSEST_HIT_SHADER: u32 = 8u;
+pub const RAY_FLAG_CULL_BACK_FACING: u32 = 16u;
+pub const RAY_FLAG_CULL_FRONT_FACING: u32 = 32u;
+pub const RAY_FLAG_CULL_OPAQUE: u32 = 64u;
+pub const RAY_FLAG_CULL_NO_OPAQUE: u32 = 128u;
+pub const RAY_FLAG_SKIP_TRIANGLES: u32 = 256u;
+pub const RAY_FLAG_SKIP_AABBS: u32 = 512u;
+
+pub const COMMITTED_NOTHING: u32 = 0u;
+pub const COMMITTED_TRIANGLE_HIT: u32 = 1u;
+pub const COMMITTED_GENERATED_HIT: u32 = 2u;
+
+pub const CANDIDATE_TRIANGLE: u32 = 0u;
+pub const CANDIDATE_AABB: u32 = 1u;
+)BK";
+
 const std::string& std_noise_source() {
     static const std::string* src = [] {
         auto* s = new std::string();
@@ -443,6 +466,9 @@ void ModuleRegistry::register_builtin_modules() {
 
     register_module("hash", kStdHashSource, "<builtin:hash.bk>");
     aliases_["std::hash"] = "hash";
+
+    register_module("ray", kStdRaySource, "<builtin:ray.bk>");
+    aliases_["std::ray"] = "ray";
 
     register_domain_builtin_modules();
 }

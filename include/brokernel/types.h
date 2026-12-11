@@ -41,6 +41,8 @@ enum class TypeKind : uint8_t {
     Sampler = 9,
     Uniform = 10,   // a uniform buffer at a descriptor holding one T (std140)
     Buffer = 11,    // a storage buffer at a descriptor, an array of T (std430)
+    AccelStruct = 12, // a Vulkan acceleration structure (TLAS) at a descriptor
+    RayQuery = 13,    // an opaque function-local SPV_KHR_ray_query handle
 };
 
 /// Value type descriptor.
@@ -217,6 +219,19 @@ struct Type {
         return t;
     }
 
+    static Type accel_struct() noexcept {
+        Type t;
+        t.kind = TypeKind::AccelStruct;
+        t.access = AccessMode::Read;
+        return t;
+    }
+
+    static Type ray_query() noexcept {
+        Type t;
+        t.kind = TypeKind::RayQuery;
+        return t;
+    }
+
     bool image_arrayed() const noexcept { return (image_flags & kImageArrayed) != 0; }
     bool image_shadow() const noexcept { return (image_flags & kImageShadow) != 0; }
     bool image_cube() const noexcept { return (image_flags & kImageCube) != 0; }
@@ -252,8 +267,11 @@ struct Type {
     bool is_uniform() const noexcept { return kind == TypeKind::Uniform; }
     bool is_buffer() const noexcept { return kind == TypeKind::Buffer; }
     bool is_block() const noexcept { return is_uniform() || is_buffer(); }
+    bool is_accel_struct() const noexcept { return kind == TypeKind::AccelStruct; }
+    bool is_ray_query() const noexcept { return kind == TypeKind::RayQuery; }
     bool is_resource() const noexcept {
-        return is_grid() || is_stencil() || is_store() || is_image() || is_sampler() || is_block();
+        return is_grid() || is_stencil() || is_store() || is_image() || is_sampler() || is_block() ||
+               is_accel_struct();
     }
 
     bool is_bool() const noexcept { return is_scalar() && scalar == ScalarKind::Bool; }
