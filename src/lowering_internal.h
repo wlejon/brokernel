@@ -177,7 +177,18 @@ struct MirBodyLowerer {
         brass::Value* offset = nullptr;   // bytes, i32
         Type type;
         std::vector<uint32_t> lanes;      // a swizzle's
+        // The element of a buffer<T> it is in, and how many there are: an
+        // access outside reads zero, stores nothing. Null: not checked (a
+        // uniform, or CompileOptions::unchecked_indices on the GPU).
+        brass::Value* elem_index = nullptr;   // i32
+        brass::Value* elem_count = nullptr;   // i32 on the GPU, i64 on the CPU
     };
+    void bound_block_element(BlockPlace& p, brass::Value* idx);
+    brass::Value* block_len(size_t param, const Type& elem);
+    ValueList block_load_words(const BlockPlace& p);
+    ValueList block_atomic_word(const BlockPlace& p, const std::string& op, const std::vector<ValueList>& args);
+    // `leaves_if_out` unless `p` is in its buffer, then what `access` gives.
+    ValueList in_block_bounds(const BlockPlace& p, ValueList leaves_if_out, const std::function<ValueList()>& access);
     std::unordered_map<int, BlockPlace> block_places;
     BlockLayout block_layout(const Type& t, bool std140) const { return mod.types.block_layout(t, std140); }
     uint32_t block_stride(const Type& elem, bool std140) const { return mod.types.block_stride(elem, std140); }
@@ -313,6 +324,8 @@ struct MirBodyLowerer {
     std::vector<brass::Value*> pack_var_ids(const std::vector<int>& ids) const;
 
     brass::Value* clamp_coord(brass::Value* c, brass::Value* extent);
+    // An index into an array or a vector of `count` elements, held to them.
+    brass::Value* bounded_index(brass::Value* idx, uint32_t count);
     // s[dx, dy, dz]: the cell that far from this one, clamped into the grid.
     ValueList lower_stencil_read(const Expr* stencil, const Type& st, const std::vector<ExprPtr>& offsets);
     brass::Value* compute_linear_index(uint32_t dim, brass::Value* x, brass::Value* y, brass::Value* z);

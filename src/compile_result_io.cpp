@@ -496,6 +496,7 @@ void encode_options(const CompileOptions& o, ByteWriter& w) {
     w.boolean(o.trap_non_finite);
     w.boolean(o.runtime_knobs);
     w.boolean(o.harden_sandbox);
+    w.boolean(o.unchecked_indices);
     w.u32(o.sandbox_max_loop_iterations);
     w.u32(o.telemetry_slots);
     std::vector<const std::pair<const std::string, ConstValue>*> knobs;

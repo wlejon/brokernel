@@ -82,6 +82,7 @@ CompileResult Compiler::compile_uncached(
     checked->profile = opts.profile;
     checked->enable_checks = opts.enable_checks;
     checked->trap_non_finite = opts.trap_non_finite;
+    checked->unchecked_indices = opts.unchecked_indices;
 
     res.module_name = checked->module_name;
     res.types = checked->types;

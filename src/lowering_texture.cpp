@@ -365,18 +365,11 @@ bool MirBodyLowerer::local_place(const Expr* e, LocalPlace& p) {
             brass::Value* idx = lower_expr(e->args[0].get())[0];
             if (b.vector_mode() && Ops::is_varying(idx)) return false;
             if (idx->type() == brass::Type::i64()) idx = b.build_trunc_i32(idx);
-            const brass::Instruction* def = idx && idx->is_instruction() ? idx->defining_instruction() : nullptr;
+            idx = bounded_index(idx, count);
+            const brass::Instruction* def = idx->is_instruction() ? idx->defining_instruction() : nullptr;
             if (def && def->opcode() == brass::Opcode::iconst_i32) {
-                uint32_t c = static_cast<uint32_t>(
-                    std::clamp<int32_t>(def->imm_i32(), 0, static_cast<int32_t>(count) - 1));
-                p.word_offset = add_words(b, p.word_offset, c * stride_words);
+                p.word_offset = add_words(b, p.word_offset, static_cast<uint32_t>(def->imm_i32()) * stride_words);
             } else {
-                if (!is_gpu && count > 1) {
-                    brass::Value* zero = b.build_iconst_i32(0);
-                    brass::Value* max_i = b.build_iconst_i32(static_cast<int32_t>(count - 1));
-                    idx = b.build_select(b.build_slt(idx, zero), zero,
-                                         b.build_select(b.build_sgt(idx, max_i), max_i, idx));
-                }
                 brass::Value* delta =
                     stride_words == 1 ? idx : b.build_mul(idx, b.build_iconst_i32(static_cast<int32_t>(stride_words)));
                 const brass::Instruction* wdef =
@@ -391,7 +384,10 @@ bool MirBodyLowerer::local_place(const Expr* e, LocalPlace& p) {
             return true;
         }
     }
-    if (e->resolved_type.is_array()) {
+    // Not a path that is no place (an array of arrays the vector build keeps in
+    // registers): lowering it reads it as a place, which is to come back here.
+    const bool path = e->kind == Expr::Kind::Index || e->kind == Expr::Kind::Field;
+    if (e->resolved_type.is_array() && !(path && is_local_path(e, false))) {
         p = materialize_array_slot(e->resolved_type, lower_expr(e), true);
         return p.base != nullptr;
     }
@@ -553,10 +549,10 @@ void MirBodyLowerer::assign_local_lvalue(const Stmt* s, const ValueList& rhs) {
             Type elem_t = base_t.element_type();
             uint32_t elem_leaves = mod.types.flat_leaf_count(elem_t);
             uint32_t count = base_t.dimension;
-            const brass::Instruction* def = idx && idx->is_instruction() ? idx->defining_instruction() : nullptr;
+            idx = bounded_index(idx, count);
+            const brass::Instruction* def = idx->is_instruction() ? idx->defining_instruction() : nullptr;
             if (def && def->opcode() == brass::Opcode::iconst_i32) {
-                uint32_t c = static_cast<uint32_t>(
-                    std::clamp<int32_t>(def->imm_i32(), 0, static_cast<int32_t>(count) - 1));
+                uint32_t c = static_cast<uint32_t>(def->imm_i32());
                 update_lvalue(target->lhs.get(), [&](const ValueList& cur) -> ValueList {
                     if (cur.empty() || elem_leaves == 0 || count == 0) return cur;
                     ValueList old_sub(elem_leaves, cur[0]);

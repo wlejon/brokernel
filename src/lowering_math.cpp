@@ -369,6 +369,18 @@ brass::Value* MirBodyLowerer::clamp_coord(brass::Value* c, brass::Value* extent)
     return b.build_select(b.build_sgt(c_lo, hi), hi, c_lo);
 }
 
+brass::Value* MirBodyLowerer::bounded_index(brass::Value* idx, uint32_t count) {
+    const int32_t last = static_cast<int32_t>(std::max(1u, count)) - 1;
+    const brass::Instruction* def = idx->is_instruction() ? idx->defining_instruction() : nullptr;
+    if (def && def->opcode() == brass::Opcode::iconst_i32) {
+        const int32_t held = std::clamp(def->imm_i32(), 0, last);
+        return held == def->imm_i32() ? idx : b.build_iconst_i32(held);
+    }
+    if (is_gpu && mod.unchecked_indices) return idx;
+    if (last == 0) return b.build_iconst_i32(0);
+    return clamp_coord(idx, b.build_iconst_i32(last + 1));
+}
+
 ValueList MirBodyLowerer::at_cells(const ValueList& store, uint32_t dim) {
     auto it = store_param.find(store[0]);
     if (it == store_param.end()) return store;

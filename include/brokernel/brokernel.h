@@ -280,6 +280,11 @@ struct CompileOptions {
     bool trap_non_finite = false;
     bool runtime_knobs = false;
     bool harden_sandbox = false;
+    /// The GPU build's indices into buffer<T>, shared and local arrays are used
+    /// as they are, with no bounds check: for source the embedder wrote itself
+    /// and knows stays in bounds. Never for source that came from outside. The
+    /// CPU build is checked either way, and so are stores.
+    bool unchecked_indices = false;
     uint32_t sandbox_max_loop_iterations = 1000000;
     uint32_t telemetry_slots = 0;
     std::unordered_map<std::string, ConstValue> knob_overrides;

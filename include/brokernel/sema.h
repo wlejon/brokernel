@@ -226,6 +226,7 @@ struct CheckedModule {
     bool profile = false;
     bool enable_checks = false;
     bool trap_non_finite = false;
+    bool unchecked_indices = false;   // CompileOptions::unchecked_indices
     // Module-level resources at descriptors (`@binding(s, b) var name: T;`),
     // each as the bound parameter it stands for, keyed "module::name".
     std::vector<CheckedParam> globals;

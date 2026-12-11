@@ -28,6 +28,45 @@ brass::Value* add_bytes(Ops& b, brass::Value* base, uint32_t bytes) {
 
 } // namespace
 
+// How many elements of type `elem` the buffer at block `param` holds: i32 on
+// the GPU, i64 on the CPU.
+brass::Value* MirBodyLowerer::block_len(size_t param, const Type& elem) {
+    const uint32_t stride = std::max(4u, block_stride(elem, false));
+    if (!is_gpu) {
+        auto it = cpu_block_ptrs.find(param);
+        if (it == cpu_block_ptrs.end()) return b.build_iconst_i64(0);
+        return b.build_udiv(it->second.second, b.build_iconst_i64(stride));
+    }
+    const CheckedParam& p = bound_param(param);
+    brass::Value* words = kb.buffer_length(p.descriptor_set, p.descriptor_binding);
+    return stride == 4 ? words : b.build_udiv(words, b.build_iconst_i32(static_cast<int32_t>(stride / 4)));
+}
+
+// `p`, a whole buffer<T>, is about to become its element `idx` (i32): what its
+// accesses are checked against.
+void MirBodyLowerer::bound_block_element(BlockPlace& p, brass::Value* idx) {
+    if (is_gpu && mod.unchecked_indices) return;
+    const Type elem = p.type.element_type();
+    p.elem_index = idx;
+    p.elem_count = block_len(p.param, elem);
+    if (!is_gpu) {
+        // The CPU's byte offsets are signed 32-bit: elements past them are out.
+        brass::Value* cap = b.build_iconst_i64(0x7fffffff / std::max(4u, block_stride(elem, false)));
+        p.elem_count = b.build_select(b.build_ult(p.elem_count, cap), p.elem_count, cap);
+    }
+}
+
+ValueList MirBodyLowerer::in_block_bounds(const BlockPlace& p, ValueList leaves_if_out,
+                                          const std::function<ValueList()>& access) {
+    if (!p.elem_index) return access();
+    const int out_id = alloc_var("__block_value", std::move(leaves_if_out));
+    // Unsigned, so a negative index is out too.
+    lower_branch(b.build_ult(p.elem_index, p.elem_count), [&] { var_values[out_id] = access(); }, {});
+    ValueList out = var_values[out_id];
+    var_values.erase(out_id);
+    return out;
+}
+
 // `e` as a place in a block: which parameter, the byte offset, the type
 // there and, after a swizzle, the lanes it picks. False when `e` is not a
 // path from a block parameter.
@@ -63,6 +102,8 @@ bool MirBodyLowerer::block_place(const Expr* e, BlockPlace& p) {
             p.offset = b.build_iconst_i32(0);
             p.type = e->resolved_type.is_uniform() ? e->resolved_type.element_type() : e->resolved_type;
             p.lanes.clear();
+            p.elem_index = nullptr;
+            p.elem_count = nullptr;
             return true;
         }
         case Expr::Kind::Field: {
@@ -73,6 +114,7 @@ bool MirBodyLowerer::block_place(const Expr* e, BlockPlace& p) {
                 return true;
             }
             if (p.type.is_buffer() && p.type.element_type().is_struct()) {
+                bound_block_element(p, b.build_iconst_i32(0));
                 p.type = p.type.element_type();
             }
             if (p.type.is_struct()) {
@@ -103,22 +145,25 @@ bool MirBodyLowerer::block_place(const Expr* e, BlockPlace& p) {
         }
         case Expr::Kind::Index: {
             if (!block_place(e->lhs.get(), p) || !p.lanes.empty() || e->args.size() != 1) return false;
+            brass::Value* idx = lower_expr(e->args[0].get())[0];
+            if (idx->type() == brass::Type::i64()) idx = b.build_trunc_i32(idx);
             Type elem;
             uint32_t stride = 0;
             if (p.type.is_buffer()) {
+                bound_block_element(p, idx);
                 elem = p.type.element_type();
                 stride = block_stride(elem, false);
             } else if (p.type.is_array()) {
                 elem = p.type.element_type();
                 stride = block_stride(elem, p.std140);
+                idx = bounded_index(idx, p.type.dimension);
             } else if (p.type.is_vector()) {
                 elem = Type::scalar_type(p.type.scalar);
                 stride = 4;
+                idx = bounded_index(idx, p.type.dimension);
             } else {
                 return false;
             }
-            brass::Value* idx = lower_expr(e->args[0].get())[0];
-            if (idx->type() == brass::Type::i64()) idx = b.build_trunc_i32(idx);
             const brass::Instruction* def = idx && idx->is_instruction() ? idx->defining_instruction() : nullptr;
             if (def && def->opcode() == brass::Opcode::iconst_i32 && def->imm_i32() >= 0) {
                 uint32_t ioff = static_cast<uint32_t>(def->imm_i32()) * stride;
@@ -183,20 +228,30 @@ void MirBodyLowerer::block_words(const Type& t, bool std140, brass::Value* base,
 }
 
 ValueList MirBodyLowerer::block_load(const Expr* e, const BlockPlace& p) {
-    const CheckedParam* param = &bound_param(p.param);
     for (ScalarKind sk : mod.types.flatten_scalars(p.type)) {
         if (sk == ScalarKind::Bool || sk == ScalarKind::F64 || sk == ScalarKind::I64 || sk == ScalarKind::U64) {
             diags.error(e->span, "a buffer holds 32-bit scalars, not '" + Type::scalar_type(sk).to_string() + "'");
             return make_zero_leaves(e->resolved_type);
         }
     }
+    if (!is_gpu) return block_load_words(p);
+    return in_block_bounds(p, make_zero_leaves(p.lanes.empty() ? p.type : Type::vec(p.type.scalar, static_cast<uint32_t>(p.lanes.size()))),
+                           [&] { return block_load_words(p); });
+}
+
+// The words of `p`. The CPU's are checked one by one here; the GPU's by the
+// branch block_load puts around them.
+ValueList MirBodyLowerer::block_load_words(const BlockPlace& p) {
+    const CheckedParam* param = &bound_param(p.param);
     ValueList out;
     if (!is_gpu) {
+        const Ops::Bound bound_v{p.elem_index ? b.build_sext_i64(p.elem_index) : nullptr, p.elem_count};
+        const Ops::Bound* bound = p.elem_index ? &bound_v : nullptr;
         auto it = cpu_block_ptrs.find(p.param);
         brass::Value* base_ptr = it != cpu_block_ptrs.end() ? it->second.first : b.build_iconst_i64(0);
         auto load_cpu_scalar = [&](ScalarKind sk, brass::Value* byte_off) {
             brass::Type mt = (sk == ScalarKind::F32 || sk == ScalarKind::DF32) ? brass::Type::f32() : brass::Type::i32();
-            return b.build_load_indexed(mt, base_ptr, b.build_sext_i64(byte_off), 1, 0);
+            return b.build_load_indexed(mt, base_ptr, b.build_sext_i64(byte_off), 1, 0, bound);
         };
         if (!p.lanes.empty()) {
             const uint32_t lane_stride = (p.type.scalar == ScalarKind::DF32) ? 8u : 4u;
@@ -307,15 +362,20 @@ void MirBodyLowerer::block_store(const Expr* e, const BlockPlace& p, const Value
     if (!is_gpu) {
         auto it = cpu_block_ptrs.find(p.param);
         brass::Value* base_ptr = it != cpu_block_ptrs.end() ? it->second.first : b.build_iconst_i64(0);
+        const Ops::Bound bound_v{p.elem_index ? b.build_sext_i64(p.elem_index) : nullptr, p.elem_count};
+        const Ops::Bound* bound = p.elem_index ? &bound_v : nullptr;
         for (size_t i = 0; i < words.size() && i < value.size(); ++i) {
             brass::Type mt = kinds[i] == ScalarKind::F32 ? brass::Type::f32() : brass::Type::i32();
-            b.build_store_indexed(mt, base_ptr, b.build_sext_i64(words[i]), 1, 0, value[i]);
+            b.build_store_indexed(mt, base_ptr, b.build_sext_i64(words[i]), 1, 0, value[i], bound);
         }
         return;
     }
-    for (size_t i = 0; i < words.size() && i < value.size(); ++i) {
-        kb.buffer_store(param->descriptor_set, param->descriptor_binding, words[i], value[i]);
-    }
+    in_block_bounds(p, {}, [&]() -> ValueList {
+        for (size_t i = 0; i < words.size() && i < value.size(); ++i) {
+            kb.buffer_store(param->descriptor_set, param->descriptor_binding, words[i], value[i]);
+        }
+        return {};
+    });
 }
 
 void MirBodyLowerer::emit_probe(uint32_t probe_idx, const Type& val_type, const ValueList& vals) {
@@ -677,6 +737,7 @@ bool MirBodyLowerer::shared_place(const Expr* e, SharedPlace& p) {
             uint32_t stride_words = std::max(1u, mod.types.flat_leaf_count(elem));
             brass::Value* idx = lower_expr(e->args[0].get())[0];
             if (idx->type() == brass::Type::i64()) idx = b.build_trunc_i32(idx);
+            idx = bounded_index(idx, p.type.dimension);
             const brass::Instruction* def = idx && idx->is_instruction() ? idx->defining_instruction() : nullptr;
             if (def && def->opcode() == brass::Opcode::iconst_i32 && def->imm_i32() >= 0) {
                 p.word_offset = add_bytes(b, p.word_offset, static_cast<uint32_t>(def->imm_i32()) * stride_words);

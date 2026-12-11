@@ -282,8 +282,10 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
             for (uint32_t k = 0; k < elem_leaves; ++k) {
                 brass::Value* acc = recv[k];
                 for (uint32_t i = 1; i < count; ++i) {
-                    brass::Value* eq = b.build_eq(idx, b.build_iconst_i32(static_cast<int32_t>(i)));
-                    acc = b.build_select(eq, recv[i * elem_leaves + k], acc);
+                    // At least i, so an index past the end takes the last
+                    // element, as bounded_index gives.
+                    brass::Value* ge = b.build_sge(idx, b.build_iconst_i32(static_cast<int32_t>(i)));
+                    acc = b.build_select(ge, recv[i * elem_leaves + k], acc);
                 }
                 res[k] = acc;
             }
@@ -356,16 +358,8 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                 auto found = base.empty() ? block_param.end() : block_param.find(base[0]);
                 if (found == block_param.end()) return {b.build_iconst_i32(0)};
                 used_block_params.insert(found->second);
-                if (!is_gpu) {
-                    auto it = cpu_block_ptrs.find(found->second);
-                    if (it == cpu_block_ptrs.end()) return {b.build_iconst_i32(0)};
-                    const uint32_t stride = std::max(4u, block_stride(rt.element_type(), false));
-                    return {b.build_trunc_i32(b.build_udiv(it->second.second, b.build_iconst_i64(stride)))};
-                }
-                const CheckedParam& p = bound_param(found->second);
-                const uint32_t words = std::max(1u, block_stride(rt.element_type(), false) / 4);
-                brass::Value* n = kb.buffer_length(p.descriptor_set, p.descriptor_binding);
-                return {words == 1 ? n : b.build_udiv(n, b.build_iconst_i32(static_cast<int32_t>(words)))};
+                brass::Value* n = block_len(found->second, rt.element_type());
+                return {is_gpu ? n : b.build_trunc_i32(n)};
             }
             if (m.rfind("atomic_", 0) == 0 && is_block_path(e->lhs.get())) {
                 BlockPlace bp;

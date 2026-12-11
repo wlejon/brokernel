@@ -118,11 +118,19 @@ ValueList MirBodyLowerer::block_atomic(const Expr* e, const BlockPlace& p, const
         return make_zero_leaves(e->resolved_type);
     }
     if (!is_gpu) {
+        const Ops::Bound bound_v{p.elem_index ? b.build_sext_i64(p.elem_index) : nullptr, p.elem_count};
         auto it = cpu_block_ptrs.find(p.param);
         brass::Value* base_ptr = it != cpu_block_ptrs.end() ? it->second.first : b.build_iconst_i64(0);
         return {cpu_atomic_op(b, to_mir_scalar_type(p.type.scalar), p.type.is_u32(), p.type.is_f32(), base_ptr,
-                              b.build_sext_i64(p.offset), 1, op, args)};
+                              b.build_sext_i64(p.offset), 1, op, args, p.elem_index ? &bound_v : nullptr)};
     }
+    return in_block_bounds(p, make_zero_leaves(p.type), [&] { return block_atomic_word(p, op, args); });
+}
+
+// The GPU's atomic at `p`, with no check of where it is.
+ValueList MirBodyLowerer::block_atomic_word(const BlockPlace& p, const std::string& op,
+                                            const std::vector<ValueList>& args) {
+    const CheckedParam* param = &bound_param(p.param);
     const uint32_t ds = param->descriptor_set;
     const uint32_t db = param->descriptor_binding;
     brass::Value* byte_off = p.offset;

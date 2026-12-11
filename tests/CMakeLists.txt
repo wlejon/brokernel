@@ -32,6 +32,7 @@ target_compile_definitions(test_noise_reference PRIVATE
 brokernel_add_test(test_wishlist)
 brokernel_add_test(test_compile_cache)
 brokernel_add_test(test_struct_stores)
+brokernel_add_test(test_index_bounds)
 brokernel_add_test(test_df32)
 target_compile_definitions(test_df32 PRIVATE
     BROKERNEL_SPIRV_VAL="$<$<BOOL:${BROKERNEL_SPIRV_VAL}>:${BROKERNEL_SPIRV_VAL}>")
