@@ -1,0 +1,303 @@
+#include "brokernel/brokernel.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+using namespace brokernel;
+
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::fprintf(stderr, "CHECK FAILED (%s:%d): %s\n", __FILE__, __LINE__, #cond);         \
+            std::abort();                                                                          \
+        }                                                                                          \
+    } while (0)
+
+namespace {
+
+bool run_cpu(const CompiledKernel* k, GridShape g, std::initializer_list<KernelArg> list) {
+    std::vector<KernelArg> args(list);
+    std::string err;
+    if (!k->dispatch_cpu(g, args, nullptr, &err)) {
+        std::fprintf(stderr, "dispatch_cpu(%s) failed: %s\n", k->name.c_str(), err.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool run_gpu(const CompiledKernel* k, GridShape g, std::initializer_list<KernelArg> list, std::string* err = nullptr) {
+    std::vector<KernelArg> args(list);
+    return k->dispatch_gpu(g, args, nullptr, err);
+}
+
+void test_1d_stencil_and_knobs() {
+    const char* src = R"(
+        @knob const W_DIFF: f32 = 0.75;
+        @knob const W_NONLIN: f32 = 0.40;
+
+        fn smooth_pen(x: f32) -> f32 {
+            return sin(x) * sin(x) + 0.25 * smoothstep(-1.0, 1.0, x);
+        }
+
+        pub fn energy(g: grid<1>, u: read_store<f32, 1>, n: i32) -> f32 {
+            let i: i32 = g.x();
+            let ui: f32 = u[i];
+            var ur: f32 = ui;
+            if (i + 1 < n) {
+                ur = u[i + 1];
+            } else {
+                ur = u[i - 1];
+            }
+            let diff: f32 = ur - ui;
+            return W_DIFF * 0.5 * diff * diff + W_NONLIN * smooth_pen(ui);
+        }
+
+        @kernel @grid(1)
+        pub fn sum_energy(g: grid<1>, u: read_store<f32, 1>, n: i32, out_e: rw_store<f32, 1>) {
+            out_e.atomic_add(0, energy(g, u, n));
+        }
+    )";
+
+    CompileOptions opts;
+    opts.runtime_knobs = true;
+    auto res = compile_source(src, "vjp_1d.bk", opts);
+    if (!res.ok) std::fprintf(stderr, "compile failed: %s\n", res.error_message().c_str());
+    CHECK(res.ok);
+
+    CompileResult::VjpOptions vopts;
+    vopts.store_params = {"u"};
+    vopts.knob_names = {"W_DIFF", "W_NONLIN"};
+    vopts.grid_dim = 1;
+    auto vjp = res.compile_vjp("energy", vopts);
+    if (!vjp.ok) std::fprintf(stderr, "compile_vjp failed: %s\n", vjp.error_message().c_str());
+    CHECK(vjp.ok);
+
+    const CompiledKernel* k_sum = res.find_kernel("sum_energy");
+    const CompiledKernel* k_vjp = vjp.find_kernel("vjp_energy");
+    CHECK(k_sum && k_vjp);
+
+    const int N = 16;
+    std::vector<float> u(N);
+    for (int i = 0; i < N; ++i) u[i] = 0.55f * std::sin(i * 0.45f) - 0.15f * std::cos(i * 0.3f);
+
+    auto eval_total = [&](const std::vector<float>& field, float wd, float wn) {
+        k_sum->set_knobs({{"W_DIFF", ConstValue::from_f32(wd)}, {"W_NONLIN", ConstValue::from_f32(wn)}});
+        std::vector<float> out_e(1, 0.0f);
+        CHECK(run_cpu(k_sum, GridShape(N), {KernelArg::store(field), N, KernelArg::store(out_e)}));
+        return out_e[0];
+    };
+
+    const float wd0 = 1.15f, wn0 = 0.65f;
+    k_vjp->set_knobs({{"W_DIFF", ConstValue::from_f32(wd0)}, {"W_NONLIN", ConstValue::from_f32(wn0)}});
+    std::vector<float> du_cpu(N, 0.0f), dk_cpu(2, 0.0f);
+    CHECK(run_cpu(k_vjp, GridShape(N),
+                  {KernelArg::store(u), N, 1.0f, KernelArg::store(du_cpu), KernelArg::store(dk_cpu)}));
+
+    const float eps = 1e-3f;
+    float max_u_err = 0.0f;
+    for (int i = 0; i < N; ++i) {
+        std::vector<float> up = u, um = u;
+        up[i] += eps;
+        um[i] -= eps;
+        float fd = (eval_total(up, wd0, wn0) - eval_total(um, wd0, wn0)) / (2.0f * eps);
+        max_u_err = std::max(max_u_err, std::fabs(du_cpu[i] - fd));
+    }
+    float fd_wd = (eval_total(u, wd0 + eps, wn0) - eval_total(u, wd0 - eps, wn0)) / (2.0f * eps);
+    float fd_wn = (eval_total(u, wd0, wn0 + eps) - eval_total(u, wd0, wn0 - eps)) / (2.0f * eps);
+    float max_k_err = std::max(std::fabs(dk_cpu[0] - fd_wd), std::fabs(dk_cpu[1] - fd_wn));
+    std::printf("test_1d_stencil_and_knobs CPU: max_u_err=%.6g max_k_err=%.6g\n", max_u_err, max_k_err);
+    CHECK(max_u_err < 1e-3f);
+    CHECK(max_k_err < 1e-3f);
+
+    if (brass::gpu::vulkan_available()) {
+        std::vector<float> du_gpu(N, 0.0f), dk_gpu(2, 0.0f);
+        std::string gpu_err;
+        if (run_gpu(k_vjp, GridShape(N),
+                    {KernelArg::store(u), N, 1.0f, KernelArg::store(du_gpu), KernelArg::store(dk_gpu)},
+                    &gpu_err)) {
+            float gpu_diff = 0.0f;
+            for (int i = 0; i < N; ++i) gpu_diff = std::max(gpu_diff, std::fabs(du_gpu[i] - du_cpu[i]));
+            gpu_diff = std::max(gpu_diff, std::fabs(dk_gpu[0] - dk_cpu[0]));
+            gpu_diff = std::max(gpu_diff, std::fabs(dk_gpu[1] - dk_cpu[1]));
+            std::printf("test_1d_stencil_and_knobs GPU parity diff=%.6g\n", gpu_diff);
+            CHECK(gpu_diff < 1e-4f);
+        }
+    }
+}
+
+void test_2d_loop_and_vectors() {
+    const char* src = R"(
+        pub fn field_loss_2d(g: grid<2>, h: read_store<f32, 2>, w: i32, hh: i32) -> f32 {
+            let x: i32 = g.x();
+            let y: i32 = g.y();
+            if (x <= 0 || y <= 0 || x >= w - 1 || y >= hh - 1) { return 0.0; }
+            var acc: f32 = 0.0;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let v: f32 = h[x + dx, y + dy];
+                    acc += v * 0.11111111;
+                }
+            }
+            let gx: f32 = h[x + 1, y] - h[x - 1, y];
+            let gy: f32 = h[x, y + 1] - h[x, y - 1];
+            let grad_v: vec2<f32> = vec2<f32>(gx, gy);
+            let nrm: f32 = length(grad_v + vec2<f32>(0.01, 0.02));
+            return 0.5 * acc * acc + 0.35 * nrm;
+        }
+
+        @kernel @grid(2)
+        pub fn sum_2d(g: grid<2>, h: read_store<f32, 2>, w: i32, hh: i32, out_l: rw_store<f32, 1>) {
+            out_l.atomic_add(0, field_loss_2d(g, h, w, hh));
+        }
+    )";
+
+    CompileOptions opts;
+    opts.runtime_knobs = true;
+    auto res = compile_source(src, "vjp_2d.bk", opts);
+    if (!res.ok) std::fprintf(stderr, "compile 2d failed: %s\n", res.error_message().c_str());
+    CHECK(res.ok);
+
+    CompileResult::VjpOptions vopts;
+    vopts.store_params = {"h"};
+    auto vjp = res.compile_vjp("field_loss_2d", vopts);
+    if (!vjp.ok) std::fprintf(stderr, "compile_vjp 2d failed: %s\n", vjp.error_message().c_str());
+    CHECK(vjp.ok);
+
+    const CompiledKernel* k_sum = res.find_kernel("sum_2d");
+    const CompiledKernel* k_vjp = vjp.find_kernel("vjp_field_loss_2d");
+    CHECK(k_sum && k_vjp);
+
+    const int W = 8, H = 8;
+    std::vector<float> h(W * H);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            h[y * W + x] = 0.4f * std::sin(x * 0.7f + y * 0.5f) + 0.2f * std::cos(y * 0.9f);
+
+    auto eval_total = [&](const std::vector<float>& grid) {
+        std::vector<float> out_l(1, 0.0f);
+        CHECK(run_cpu(k_sum, GridShape(W, H), {KernelArg::store(grid), W, H, KernelArg::store(out_l)}));
+        return out_l[0];
+    };
+
+    std::vector<float> dh(W * H, 0.0f);
+    CHECK(run_cpu(k_vjp, GridShape(W, H), {KernelArg::store(h), W, H, 1.0f, KernelArg::store(dh)}));
+
+    const float eps = 1e-3f;
+    float max_err = 0.0f;
+    for (int idx = 0; idx < W * H; ++idx) {
+        std::vector<float> hp = h, hm = h;
+        hp[idx] += eps;
+        hm[idx] -= eps;
+        float fd = (eval_total(hp) - eval_total(hm)) / (2.0f * eps);
+        max_err = std::max(max_err, std::fabs(dh[idx] - fd));
+    }
+    std::printf("test_2d_loop_and_vectors CPU: max_err=%.6g\n", max_err);
+    CHECK(max_err < 1e-3f);
+}
+
+void test_multistep_chained_pde_trajectory() {
+    const char* src = R"(
+        @knob const DIFF: f32 = 0.18;
+        @knob const DECAY: f32 = 0.06;
+
+        @kernel @grid(1)
+        pub fn step_pde(g: grid<1>, u_in: read_store<f32, 1>, n: i32, u_out: write_store<f32, 1>) {
+            let i: i32 = g.x();
+            if (i >= n) { return; }
+            let il: i32 = i > 0 ? i - 1 : 0;
+            let ir: i32 = i + 1 < n ? i + 1 : n - 1;
+            let uc: f32 = u_in[i];
+            let lap: f32 = u_in[il] - 2.0 * uc + u_in[ir];
+            u_out[i] = uc + DIFF * lap - DECAY * uc * uc;
+        }
+
+        pub fn mse_loss(g: grid<1>, u: read_store<f32, 1>, target: read_store<f32, 1>) -> f32 {
+            let i: i32 = g.x();
+            let d: f32 = u[i] - target[i];
+            return 0.5 * d * d;
+        }
+
+        @kernel @grid(1)
+        pub fn sum_mse(g: grid<1>, u: read_store<f32, 1>, target: read_store<f32, 1>, out_l: rw_store<f32, 1>) {
+            out_l.atomic_add(0, mse_loss(g, u, target));
+        }
+    )";
+
+    CompileOptions opts;
+    opts.runtime_knobs = true;
+    auto res = compile_source(src, "vjp_pde.bk", opts);
+    if (!res.ok) std::fprintf(stderr, "compile pde failed: %s\n", res.error_message().c_str());
+    CHECK(res.ok);
+
+    auto vjp_step_res = res.compile_vjp("step_pde", {{"u_in"}, {"DIFF", "DECAY"}, 1});
+    if (!vjp_step_res.ok) std::fprintf(stderr, "vjp step failed: %s\n", vjp_step_res.error_message().c_str());
+    CHECK(vjp_step_res.ok);
+
+    auto vjp_loss_res = res.compile_vjp("mse_loss", {{"u"}, {}, 1});
+    if (!vjp_loss_res.ok) std::fprintf(stderr, "vjp loss failed: %s\n", vjp_loss_res.error_message().c_str());
+    CHECK(vjp_loss_res.ok);
+
+    const CompiledKernel* k_step = res.find_kernel("step_pde");
+    const CompiledKernel* k_sum = res.find_kernel("sum_mse");
+    const CompiledKernel* k_vjp_step = vjp_step_res.find_kernel("vjp_step_pde");
+    const CompiledKernel* k_vjp_loss = vjp_loss_res.find_kernel("vjp_mse_loss");
+    CHECK(k_step && k_sum && k_vjp_step && k_vjp_loss);
+
+    const int N = 12;
+    std::vector<float> u0(N), target(N);
+    for (int i = 0; i < N; ++i) {
+        u0[i] = 0.5f + 0.35f * std::sin(i * 0.55f);
+        target[i] = 0.3f + 0.25f * std::cos(i * 0.45f);
+    }
+
+    auto rollout_loss = [&](const std::vector<float>& init_u, float diff_k, float decay_k) {
+        k_step->set_knobs({{"DIFF", ConstValue::from_f32(diff_k)}, {"DECAY", ConstValue::from_f32(decay_k)}});
+        std::vector<float> u1(N, 0.0f), u2(N, 0.0f), out_l(1, 0.0f);
+        CHECK(run_cpu(k_step, GridShape(N), {KernelArg::store(init_u), N, KernelArg::store(u1)}));
+        CHECK(run_cpu(k_step, GridShape(N), {KernelArg::store(u1), N, KernelArg::store(u2)}));
+        CHECK(run_cpu(k_sum, GridShape(N), {KernelArg::store(u2), KernelArg::store(target), KernelArg::store(out_l)}));
+        return out_l[0];
+    };
+
+    const float diff0 = 0.20f, decay0 = 0.08f;
+    k_step->set_knobs({{"DIFF", ConstValue::from_f32(diff0)}, {"DECAY", ConstValue::from_f32(decay0)}});
+    k_vjp_step->set_knobs({{"DIFF", ConstValue::from_f32(diff0)}, {"DECAY", ConstValue::from_f32(decay0)}});
+
+    std::vector<float> u1(N, 0.0f), u2(N, 0.0f);
+    CHECK(run_cpu(k_step, GridShape(N), {KernelArg::store(u0), N, KernelArg::store(u1)}));
+    CHECK(run_cpu(k_step, GridShape(N), {KernelArg::store(u1), N, KernelArg::store(u2)}));
+
+    std::vector<float> du2(N, 0.0f), du1(N, 0.0f), du0(N, 0.0f), dk(2, 0.0f);
+    CHECK(run_cpu(k_vjp_loss, GridShape(N), {KernelArg::store(u2), KernelArg::store(target), 1.0f, KernelArg::store(du2)}));
+    CHECK(run_cpu(k_vjp_step, GridShape(N), {KernelArg::store(u1), N, KernelArg::store(du2), KernelArg::store(du1), KernelArg::store(dk)}));
+    CHECK(run_cpu(k_vjp_step, GridShape(N), {KernelArg::store(u0), N, KernelArg::store(du1), KernelArg::store(du0), KernelArg::store(dk)}));
+
+    const float eps = 1e-3f;
+    float max_u0_err = 0.0f;
+    for (int i = 0; i < N; ++i) {
+        std::vector<float> up = u0, um = u0;
+        up[i] += eps;
+        um[i] -= eps;
+        float fd = (rollout_loss(up, diff0, decay0) - rollout_loss(um, diff0, decay0)) / (2.0f * eps);
+        max_u0_err = std::max(max_u0_err, std::fabs(du0[i] - fd));
+    }
+    float fd_diff = (rollout_loss(u0, diff0 + eps, decay0) - rollout_loss(u0, diff0 - eps, decay0)) / (2.0f * eps);
+    float fd_decay = (rollout_loss(u0, diff0, decay0 + eps) - rollout_loss(u0, diff0, decay0 - eps)) / (2.0f * eps);
+    float max_k_err = std::max(std::fabs(dk[0] - fd_diff), std::fabs(dk[1] - fd_decay));
+    std::printf("test_multistep_chained_pde_trajectory CPU: max_u0_err=%.6g max_k_err=%.6g\n", max_u0_err, max_k_err);
+    CHECK(max_u0_err < 1e-3f);
+    CHECK(max_k_err < 1e-3f);
+}
+
+} // namespace
+
+int main() {
+    test_1d_stencil_and_knobs();
+    test_2d_loop_and_vectors();
+    test_multistep_chained_pde_trajectory();
+    std::printf("PASS: test_vjp_ad\n");
+    return 0;
+}

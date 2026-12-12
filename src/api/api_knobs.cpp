@@ -153,6 +153,65 @@ Value js_moduleKnobGradGrid(Value self, std::span<const Value> args) {
     return makeKernelValue(gradCell, gradCell->result->kernels[0].name, "KernelModule.knobGradGrid");
 }
 
+Value js_moduleVjp(Value self, std::span<const Value> args) {
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(self));
+    if (!h || !h->cell || !h->cell->result) {
+        return ev::throwTypeError("KernelModule.vjp: invalid receiver");
+    }
+    if (args.size() < 2 || !ev::isString(args[0]) || !ev::isObject(args[1])) {
+        return ev::throwTypeError("KernelModule.vjp: expects (fnName, { stores?, knobs?, gridDim? })");
+    }
+    const std::string fnName = ev::toUtf8(args[0]);
+    ev::Persistent optsObj(args[1]);
+    CompileResult::VjpOptions vjpOpts;
+
+    auto readStrList = [&](const char* prop, std::vector<std::string>& dst) -> bool {
+        Value v = ev::getProperty(optsObj.get(), prop);
+        if (ev::isUndefined(v) || ev::isNull(v)) return true;
+        if (ev::isString(v)) {
+            dst.push_back(ev::toUtf8(v));
+            return true;
+        }
+        if (!ev::isObject(v)) return false;
+        ev::Persistent arr(v);
+        const uint32_t n = static_cast<uint32_t>(ev::toDouble(ev::getProperty(arr.get(), "length")));
+        for (uint32_t i = 0; i < n; ++i) {
+            const Value el = ev::getElement(arr.get(), i);
+            if (!ev::isString(el)) return false;
+            dst.push_back(ev::toUtf8(el));
+        }
+        return true;
+    };
+
+    if (!readStrList("stores", vjpOpts.store_params)) {
+        return ev::throwTypeError("KernelModule.vjp: 'stores' must be a string or array of strings");
+    }
+    if (!readStrList("knobs", vjpOpts.knob_names)) {
+        return ev::throwTypeError("KernelModule.vjp: 'knobs' must be a string or array of strings");
+    }
+    Value gdVal = ev::getProperty(optsObj.get(), "gridDim");
+    if (!ev::isUndefined(gdVal) && !ev::isNull(gdVal)) {
+        if (!ev::isNumber(gdVal)) {
+            return ev::throwTypeError("KernelModule.vjp: 'gridDim' must be a number in 1..3");
+        }
+        const double d = ev::toDouble(gdVal);
+        if (d < 1.0 || d > 3.0) {
+            return ev::throwRangeError("KernelModule.vjp: 'gridDim' must be 1, 2, or 3");
+        }
+        vjpOpts.grid_dim = static_cast<uint32_t>(d);
+    }
+
+    auto vjpRes = compileOff([&] {
+        return h->cell->result->compile_vjp(fnName, vjpOpts);
+    });
+    if (!vjpRes->ok) throwCompileError(*vjpRes);
+    if (vjpRes->kernels.empty()) {
+        return ev::throwError("KernelModule.vjp: no VJP kernel generated");
+    }
+    auto vjpCell = makeModuleCell(std::move(vjpRes));
+    return makeKernelValue(vjpCell, vjpCell->result->kernels[0].name, "KernelModule.vjp");
+}
+
 Value js_kernelVerify(Value self, std::span<const Value>) {
     KernelHandle* h = kernelHandle(self);
     if (!h || !h->kernel) {

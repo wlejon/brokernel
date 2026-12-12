@@ -506,6 +506,7 @@ Value js_kernelSetKnobs(Value self, std::span<const Value> args);
 Value js_moduleSetKnobs(Value self, std::span<const Value> args);
 Value js_moduleKnobGrad(Value self, std::span<const Value> args);
 Value js_moduleKnobGradGrid(Value self, std::span<const Value> args);
+Value js_moduleVjp(Value self, std::span<const Value> args);
 void syncKernelTelemetry(KernelHandle& h, bool gpu);
 void finishKernelTelemetry(KernelHandle& h, bool gpu);
 void decorateKernelTargetExtras(ev::ObjectBuilder& b);
