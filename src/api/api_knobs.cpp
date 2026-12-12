@@ -706,4 +706,88 @@ bool getModuleFloatKnob(bronze::Value moduleVal, std::string_view knobName, floa
     return false;
 }
 
+bool setModuleKnobFloats(bronze::Value moduleVal,
+                         std::span<const FloatKnobOverride> overrides,
+                         std::string* err) {
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(moduleVal));
+    if (!h || !h->cell || !h->cell->result) {
+        if (err) *err = "invalid KernelModule";
+        return false;
+    }
+    std::unordered_map<std::string, ConstValue> map;
+    map.reserve(overrides.size());
+    for (const auto& ov : overrides) {
+        if (ov.dim == 1u) {
+            map.emplace(ov.name, ConstValue::from_f32(ov.vals[0]));
+        } else if (ov.dim >= 2u && ov.dim <= 4u) {
+            ConstValue cv;
+            cv.type = Type::vec(ScalarKind::F32, ov.dim);
+            cv.elements.reserve(ov.dim);
+            for (uint32_t i = 0; i < ov.dim; ++i) {
+                cv.elements.push_back(ConstValue::from_f32(ov.vals[i]));
+            }
+            map.emplace(ov.name, std::move(cv));
+        } else {
+            if (err) *err = "unsupported float @knob dimension for '" + ov.name + "'";
+            return false;
+        }
+    }
+    return applyModuleKnobOverrides(*h->cell, map, err);
+}
+
+bool getModuleKnobFloats(bronze::Value moduleVal,
+                         std::string_view knobName,
+                         float outVals[4],
+                         uint32_t& outDim) {
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(moduleVal));
+    if (!h || !h->cell || !h->cell->result) return false;
+    auto extractConst = [&](const ConstValue& cv) -> bool {
+        if (cv.type.is_float_scalar()) {
+            outDim = 1u;
+            outVals[0] = static_cast<float>(cv.float_val);
+            return true;
+        }
+        if (cv.type.is_vector() && cv.type.scalar == ScalarKind::F32 &&
+            cv.elements.size() >= 2u && cv.elements.size() <= 4u) {
+            outDim = static_cast<uint32_t>(cv.elements.size());
+            for (uint32_t i = 0; i < outDim; ++i) {
+                outVals[i] = static_cast<float>(cv.elements[i].float_val);
+            }
+            return true;
+        }
+        return false;
+    };
+
+    const std::string key(knobName);
+    if (auto it = h->cell->knobOverrides.find(key); it != h->cell->knobOverrides.end()) {
+        if (extractConst(it->second)) return true;
+    }
+    for (const auto& k : h->cell->result->kernels) {
+        const auto* data = static_cast<const uint8_t*>(k.runtime_knob_data());
+        if (!data) continue;
+        for (const auto& rk : k.runtime_knobs) {
+            if (rk.name != knobName && rk.key != knobName) continue;
+            if (rk.type.is_f32() && rk.byte_size >= 4u) {
+                outDim = 1u;
+                std::memcpy(&outVals[0], data + rk.byte_offset, sizeof(float));
+                return true;
+            }
+            if (rk.type.is_vector() && rk.type.scalar == ScalarKind::F32 &&
+                rk.type.dimension >= 2u && rk.type.dimension <= 4u &&
+                rk.byte_size >= rk.type.dimension * sizeof(float)) {
+                outDim = rk.type.dimension;
+                std::memcpy(outVals, data + rk.byte_offset, outDim * sizeof(float));
+                return true;
+            }
+        }
+    }
+    for (const auto& c : h->cell->result->constants) {
+        if (!c.is_knob) continue;
+        if (c.name == knobName || (c.module + "::" + c.name) == knobName) {
+            if (extractConst(c.value)) return true;
+        }
+    }
+    return false;
+}
+
 } // namespace brokernel::api

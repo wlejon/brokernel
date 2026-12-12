@@ -271,6 +271,25 @@ bool setModuleFloatKnobs(bronze::Value moduleVal,
 /// Reads the current float value of a runtime `@knob` on a `KernelModule`.
 bool getModuleFloatKnob(bronze::Value moduleVal, std::string_view knobName, float& outVal);
 
+/// Multi-component `f32` or `vec{2,3,4}<f32>` runtime `@knob` override.
+struct FloatKnobOverride {
+    std::string name;
+    uint32_t dim = 1;
+    float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+};
+
+/// Applies scalar or vector (`f32`/`vec{2,3,4}<f32>`) runtime `@knob` overrides onto a
+/// `KernelModule` and all its derived kernels.
+bool setModuleKnobFloats(bronze::Value moduleVal,
+                         std::span<const FloatKnobOverride> overrides,
+                         std::string* err = nullptr);
+
+/// Reads a scalar or vector (`f32`/`vec{2,3,4}<f32>`) runtime `@knob` from a `KernelModule`.
+bool getModuleKnobFloats(bronze::Value moduleVal,
+                         std::string_view knobName,
+                         float outVals[4],
+                         uint32_t& outDim);
+
 /// True when `v` is a `KernelGraph` created by `bro.kernel.record(...)`.
 bool isKernelGraph(bronze::Value v);
 
