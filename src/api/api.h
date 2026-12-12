@@ -46,11 +46,14 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "embed/embed.h"
 
 namespace brokernel {
 class CompiledKernel;
+struct CompileResult;
+struct ConstValue;
 struct GpuLaunch;
 }
 
@@ -251,6 +254,22 @@ std::shared_ptr<GpuBuffer> bufferOf(bronze::Value v);
 /// A `KernelBuffer` object over a buffer the host made (a view into memory
 /// it owns, say), in the current realm; undefined for null.
 bronze::Value bufferValue(std::shared_ptr<GpuBuffer> buffer);
+
+/// Returns the underlying CompileResult of a `KernelModule` JS value (or nullptr).
+std::shared_ptr<const CompileResult> moduleResultOf(bronze::Value moduleVal);
+
+/// Registers a host-synthesized derived CompileResult (e.g. VJP or grid-sum) with a
+/// `KernelModule` so future `setKnobs` calls propagate to it automatically.
+bool registerModuleDerivedResult(bronze::Value moduleVal,
+                                 const std::shared_ptr<const CompileResult>& derived);
+
+/// Applies runtime `@knob` float overrides onto a `KernelModule` and all its derived kernels.
+bool setModuleFloatKnobs(bronze::Value moduleVal,
+                         std::span<const std::pair<std::string, float>> overrides,
+                         std::string* err = nullptr);
+
+/// Reads the current float value of a runtime `@knob` on a `KernelModule`.
+bool getModuleFloatKnob(bronze::Value moduleVal, std::string_view knobName, float& outVal);
 
 /// True when `v` is a `KernelGraph` created by `bro.kernel.record(...)`.
 bool isKernelGraph(bronze::Value v);

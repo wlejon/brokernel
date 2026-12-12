@@ -292,12 +292,79 @@ void test_multistep_chained_pde_trajectory() {
     CHECK(max_k_err < 1e-3f);
 }
 
+void test_knob_propagation_and_grid_sum() {
+    const char* src = R"(
+        @knob const ALPHA: f32 = 0.5;
+        @knob const BETA: f32 = 0.25;
+
+        pub fn quad_loss(g: grid<1>, x: read_store<f32, 1>) -> f32 {
+            let i: i32 = g.x();
+            let v: f32 = x[i];
+            return ALPHA * v * v + BETA * v;
+        }
+
+        @kernel @grid(1)
+        pub fn scale_x(g: grid<1>, x: read_store<f32, 1>, y: write_store<f32, 1>) {
+            let i: i32 = g.x();
+            y[i] = ALPHA * x[i] + BETA;
+        }
+    )";
+
+    CompileOptions opts;
+    opts.runtime_knobs = true;
+    auto res = compile_source(src, "vjp_knob_prop.bk", opts);
+    CHECK(res.ok);
+
+    // Mutate runtime knobs BEFORE synthesizing VJP and grid_sum — both must inherit live values.
+    const CompiledKernel* k_scale = res.find_kernel("scale_x");
+    CHECK(k_scale != nullptr);
+    const float a1 = 1.75f, b1 = -0.60f;
+    CHECK(k_scale->set_knobs({{"ALPHA", ConstValue::from_f32(a1)}, {"BETA", ConstValue::from_f32(b1)}}));
+
+    auto sum_res = res.compile_grid_sum("quad_loss");
+    if (!sum_res.ok) std::fprintf(stderr, "compile_grid_sum failed: %s\n", sum_res.error_message().c_str());
+    CHECK(sum_res.ok);
+    auto vjp_res = res.compile_vjp("quad_loss", {{"x"}, {"ALPHA", "BETA"}, 1});
+    CHECK(vjp_res.ok);
+
+    const CompiledKernel* k_sum = sum_res.find_kernel("__sum_quad_loss");
+    const CompiledKernel* k_vjp = vjp_res.find_kernel("vjp_quad_loss");
+    CHECK(k_sum && k_vjp);
+
+    const int N = 8;
+    std::vector<float> x(N);
+    float expected_sum = 0.0f, expected_da = 0.0f, expected_db = 0.0f;
+    for (int i = 0; i < N; ++i) {
+        x[i] = -0.8f + 0.25f * static_cast<float>(i);
+        expected_sum += a1 * x[i] * x[i] + b1 * x[i];
+        expected_da += x[i] * x[i];
+        expected_db += x[i];
+    }
+
+    std::vector<float> out_sum(1, 0.0f);
+    CHECK(run_cpu(k_sum, GridShape(N), {KernelArg::store(x), KernelArg::store(out_sum)}));
+    CHECK(std::fabs(out_sum[0] - expected_sum) < 1e-4f);
+
+    std::vector<float> dx(N, 0.0f), dk(2, 0.0f);
+    CHECK(run_cpu(k_vjp, GridShape(N), {KernelArg::store(x), 1.0f, KernelArg::store(dx), KernelArg::store(dk)}));
+    float max_x_err = 0.0f;
+    for (int i = 0; i < N; ++i) {
+        float exp_dx = 2.0f * a1 * x[i] + b1;
+        max_x_err = std::max(max_x_err, std::fabs(dx[i] - exp_dx));
+    }
+    CHECK(max_x_err < 1e-4f);
+    CHECK(std::fabs(dk[0] - expected_da) < 1e-4f);
+    CHECK(std::fabs(dk[1] - expected_db) < 1e-4f);
+    std::printf("test_knob_propagation_and_grid_sum: sum=%.6g max_x_err=%.6g\n", out_sum[0], max_x_err);
+}
+
 } // namespace
 
 int main() {
     test_1d_stencil_and_knobs();
     test_2d_loop_and_vectors();
     test_multistep_chained_pde_trajectory();
+    test_knob_propagation_and_grid_sum();
     std::printf("PASS: test_vjp_ad\n");
     return 0;
 }

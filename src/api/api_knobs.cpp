@@ -27,6 +27,115 @@ Value js_kernelSetKnobs(Value self, std::span<const Value> args) {
     return self;
 }
 
+namespace {
+
+void applyFilteredKnobsToResult(const CompileResult& target,
+                                const std::unordered_map<std::string, ConstValue>& overrides) {
+    if (overrides.empty()) return;
+    for (const auto& dk : target.kernels) {
+        if (dk.runtime_knobs.empty()) continue;
+        std::unordered_map<std::string, ConstValue> filtered;
+        for (const auto& [name, val] : overrides) {
+            for (const auto& rk : dk.runtime_knobs) {
+                if (rk.key == name || rk.name == name) {
+                    filtered[name] = val;
+                    break;
+                }
+            }
+        }
+        if (!filtered.empty()) {
+            dk.set_knobs(filtered);
+        }
+    }
+}
+
+void attachDerivedResult(ModuleCell& cell, const std::shared_ptr<const CompileResult>& derived) {
+    if (!derived) return;
+    if (!cell.knobOverrides.empty()) {
+        applyFilteredKnobsToResult(*derived, cell.knobOverrides);
+    }
+    if (cell.result) {
+        for (const auto& src_k : cell.result->kernels) {
+            for (const auto& dst_k : derived->kernels) {
+                dst_k.adopt_knob_values(src_k);
+            }
+        }
+    }
+    cell.derivedResults.erase(
+        std::remove_if(cell.derivedResults.begin(), cell.derivedResults.end(),
+                       [&](const std::weak_ptr<const CompileResult>& w) {
+                           auto sp = w.lock();
+                           return !sp || sp == derived;
+                       }),
+        cell.derivedResults.end());
+    cell.derivedResults.push_back(derived);
+}
+
+bool applyModuleKnobOverrides(ModuleCell& cell,
+                              const std::unordered_map<std::string, ConstValue>& overrides,
+                              std::string* err) {
+    if (!cell.result) {
+        if (err) *err = "invalid module";
+        return false;
+    }
+    const CompileResult& res = *cell.result;
+    if (!res.options.runtime_knobs) {
+        if (err) *err = "module was not compiled with { runtimeKnobs: true }";
+        return false;
+    }
+    if (overrides.empty()) return true;
+
+    bool any_with_knobs = false;
+    for (const auto& k : res.kernels) {
+        if (k.runtime_knobs.empty()) continue;
+        any_with_knobs = true;
+        if (!k.set_knobs(overrides)) {
+            if (err) *err = "unknown knob or incompatible type on kernel '" + k.name + "'";
+            return false;
+        }
+    }
+    if (!any_with_knobs && !res.kernels.empty()) {
+        // Also allow modules whose exported @knobs are only referenced by non-@kernel pub fns.
+        bool matched_all = true;
+        for (const auto& [name, _] : overrides) {
+            bool found = false;
+            for (const auto& c : res.constants) {
+                if (c.is_knob && (c.name == name || (c.module + "::" + c.name) == name)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                matched_all = false;
+                break;
+            }
+        }
+        if (!matched_all) {
+            if (err) *err = "module has no runtime @knob constants matching overrides";
+            return false;
+        }
+    }
+
+    for (const auto& [name, val] : overrides) {
+        cell.knobOverrides[name] = val;
+    }
+
+    // Prune expired weak_ptrs and propagate updates onto all live derived results (VJP, knobGrad, gridSum).
+    auto& derived = cell.derivedResults;
+    derived.erase(
+        std::remove_if(derived.begin(), derived.end(),
+                       [&](const std::weak_ptr<const CompileResult>& w) {
+                           auto sp = w.lock();
+                           if (!sp) return true;
+                           applyFilteredKnobsToResult(*sp, overrides);
+                           return false;
+                       }),
+        derived.end());
+    return true;
+}
+
+} // namespace
+
 Value js_moduleSetKnobs(Value self, std::span<const Value> args) {
     auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(self));
     if (!h || !h->cell || !h->cell->result) {
@@ -35,22 +144,10 @@ Value js_moduleSetKnobs(Value self, std::span<const Value> args) {
     if (args.empty() || !ev::isObject(args[0])) {
         return ev::throwTypeError("KernelModule.setKnobs: expects an object of knob overrides");
     }
-    const CompileResult& res = *h->cell->result;
-    if (!res.options.runtime_knobs) {
-        return ev::throwError("KernelModule.setKnobs: module was not compiled with { runtimeKnobs: true }");
-    }
     auto overrides = parseKnobOverrides(args[0], "KernelModule.setKnobs");
-    if (overrides.empty()) return self;
-    bool any_with_knobs = false;
-    for (const auto& k : res.kernels) {
-        if (k.runtime_knobs.empty()) continue;
-        any_with_knobs = true;
-        if (!k.set_knobs(overrides)) {
-            return ev::throwError("KernelModule.setKnobs: unknown knob or incompatible type on kernel '" + k.name + "'");
-        }
-    }
-    if (!any_with_knobs && !res.kernels.empty()) {
-        return ev::throwError("KernelModule.setKnobs: module has no runtime @knob constants");
+    std::string err;
+    if (!applyModuleKnobOverrides(*h->cell, overrides, &err)) {
+        return ev::throwError("KernelModule.setKnobs: " + err);
     }
     return self;
 }
@@ -88,6 +185,7 @@ Value js_moduleKnobGrad(Value self, std::span<const Value> args) {
     });
     if (!gradRes->ok) throwCompileError(*gradRes);
     std::shared_ptr<const CompileResult> sharedRes = std::move(gradRes);
+    attachDerivedResult(*h->cell, sharedRes);
     auto gradCell = std::make_shared<ModuleCell>();
     gradCell->result = sharedRes;
 
@@ -150,6 +248,7 @@ Value js_moduleKnobGradGrid(Value self, std::span<const Value> args) {
         return ev::throwError("KernelModule.knobGradGrid: no gradient reduction kernel generated");
     }
     auto gradCell = makeModuleCell(std::move(gradRes));
+    attachDerivedResult(*h->cell, gradCell->result);
     return makeKernelValue(gradCell, gradCell->result->kernels[0].name, "KernelModule.knobGradGrid");
 }
 
@@ -209,6 +308,7 @@ Value js_moduleVjp(Value self, std::span<const Value> args) {
         return ev::throwError("KernelModule.vjp: no VJP kernel generated");
     }
     auto vjpCell = makeModuleCell(std::move(vjpRes));
+    attachDerivedResult(*h->cell, vjpCell->result);
     return makeKernelValue(vjpCell, vjpCell->result->kernels[0].name, "KernelModule.vjp");
 }
 
@@ -544,6 +644,66 @@ void decorateKernelTargetExtras(ev::ObjectBuilder& b) {
         KernelHandle* h = kernelHandle(self);
         return h && h->kernel ? ev::fromUtf8(h->kernel->spirv_disassembly) : ev::undefined();
     });
+}
+
+std::shared_ptr<const CompileResult> moduleResultOf(bronze::Value moduleVal) {
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(moduleVal));
+    if (!h || !h->cell) return nullptr;
+    return h->cell->result;
+}
+
+bool registerModuleDerivedResult(bronze::Value moduleVal,
+                                 const std::shared_ptr<const CompileResult>& derived) {
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(moduleVal));
+    if (!h || !h->cell || !derived) return false;
+    attachDerivedResult(*h->cell, derived);
+    return true;
+}
+
+bool setModuleFloatKnobs(bronze::Value moduleVal,
+                         std::span<const std::pair<std::string, float>> overrides,
+                         std::string* err) {
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(moduleVal));
+    if (!h || !h->cell || !h->cell->result) {
+        if (err) *err = "invalid KernelModule";
+        return false;
+    }
+    std::unordered_map<std::string, ConstValue> map;
+    map.reserve(overrides.size());
+    for (const auto& [name, val] : overrides) {
+        map.emplace(name, ConstValue::from_f32(val));
+    }
+    return applyModuleKnobOverrides(*h->cell, map, err);
+}
+
+bool getModuleFloatKnob(bronze::Value moduleVal, std::string_view knobName, float& outVal) {
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(moduleVal));
+    if (!h || !h->cell || !h->cell->result) return false;
+    const std::string key(knobName);
+    if (auto it = h->cell->knobOverrides.find(key); it != h->cell->knobOverrides.end()) {
+        if (it->second.type.is_float_scalar()) {
+            outVal = static_cast<float>(it->second.float_val);
+            return true;
+        }
+    }
+    for (const auto& k : h->cell->result->kernels) {
+        const auto* data = static_cast<const uint8_t*>(k.runtime_knob_data());
+        if (!data) continue;
+        for (const auto& rk : k.runtime_knobs) {
+            if ((rk.name == knobName || rk.key == knobName) && rk.type.is_f32() && rk.byte_size == 4) {
+                std::memcpy(&outVal, data + rk.byte_offset, sizeof(float));
+                return true;
+            }
+        }
+    }
+    for (const auto& c : h->cell->result->constants) {
+        if (!c.is_knob) continue;
+        if ((c.name == knobName || (c.module + "::" + c.name) == knobName) && c.type.is_float_scalar()) {
+            outVal = static_cast<float>(c.value.float_val);
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace brokernel::api

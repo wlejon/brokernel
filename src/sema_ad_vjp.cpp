@@ -951,7 +951,15 @@ CompileResult CompileResult::compile_vjp(std::string_view fn_name, const VjpOpti
     copts.runtime_knobs = true;
     copts.entry_name = synth_name;
     copts.compile_all_functions = false;
-    return synth.compile_source(synth_src.str(), file_name, copts);
+    CompileResult vjp_res = synth.compile_source(synth_src.str(), file_name, copts);
+    if (vjp_res.ok) {
+        for (const auto& src_k : kernels) {
+            for (const auto& dst_k : vjp_res.kernels) {
+                dst_k.adopt_knob_values(src_k);
+            }
+        }
+    }
+    return vjp_res;
 }
 
 } // namespace brokernel

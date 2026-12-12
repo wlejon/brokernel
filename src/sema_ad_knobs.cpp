@@ -363,6 +363,11 @@ CompileResult CompileResult::compile_knob_grads(
         }
     }
     compiled.kernels = std::move(grad_kernels);
+    for (const auto& src_k : kernels) {
+        for (const auto& dst_k : compiled.kernels) {
+            dst_k.adopt_knob_values(src_k);
+        }
+    }
     return compiled;
 }
 
@@ -485,7 +490,98 @@ CompileResult CompileResult::compile_knob_grid_grads(
     copts.runtime_knobs = true;
     copts.entry_name = synth_name;
     copts.compile_all_functions = false;
-    return synth.compile_source(augmented, file_name, copts);
+    CompileResult res = synth.compile_source(augmented, file_name, copts);
+    if (res.ok) {
+        for (const auto& src_k : kernels) {
+            for (const auto& dst_k : res.kernels) {
+                dst_k.adopt_knob_values(src_k);
+            }
+        }
+    }
+    return res;
+}
+
+CompileResult CompileResult::compile_grid_sum(std::string_view fn_name, uint32_t grid_dim) const {
+    CompileResult out;
+    if (grid_dim > 3) {
+        out.diagnostics.error({file_name, 1, 1, 0, 0},
+                              "compile_grid_sum: grid_dim must be 0 (infer) or 1..3");
+        return out;
+    }
+
+    std::shared_ptr<CheckedModule> checked;
+    const CheckedFunction* target_fn = nullptr;
+    if (!inspect_knob_grad_target(*this, fn_name, out.diagnostics, checked, target_fn)) {
+        return out;
+    }
+    if (!target_fn->return_type.is_f32()) {
+        out.diagnostics.error(target_fn->span,
+                              "compile_grid_sum: target function '" + std::string(fn_name) +
+                                  "' must return 'f32', got '" + target_fn->return_type.to_string() + "'");
+        return out;
+    }
+
+    bool has_grid_param = false;
+    uint32_t inferred_dim = 1;
+    for (const auto& p : target_fn->params) {
+        if (p.role == ParamRole::Grid) {
+            has_grid_param = true;
+            inferred_dim = p.type.dimension;
+            if (grid_dim != 0 && p.type.dimension != grid_dim) {
+                out.diagnostics.error(p.span,
+                                      "compile_grid_sum: target function grid dimension (" +
+                                          std::to_string(p.type.dimension) +
+                                          ") does not match requested grid_dim (" +
+                                          std::to_string(grid_dim) + ")");
+                return out;
+            }
+            break;
+        }
+    }
+    const uint32_t gdim = grid_dim != 0 ? grid_dim : inferred_dim;
+    const std::string safe_fn = detail::sanitize_ident(std::string(fn_name));
+    const std::string synth_name = "__sum_" + safe_fn;
+
+    std::string augmented = source;
+    augmented += "\n";
+    if (target_fn->cpu_only) augmented += "@cpu ";
+    augmented += "@kernel @grid(" + std::to_string(gdim) + ") pub fn " + synth_name + "(";
+    bool need_comma = false;
+    if (!has_grid_param) {
+        augmented += "_gg: grid<" + std::to_string(gdim) + ">";
+        need_comma = true;
+    }
+    for (const auto& p : target_fn->params) {
+        if (need_comma) augmented += ", ";
+        augmented += p.name + ": " + p.type.to_string();
+        need_comma = true;
+    }
+    if (need_comma) augmented += ", ";
+    augmented += "__out_sum: rw_store<f32, 1>) {\n    __out_sum.atomic_add(0, " + std::string(fn_name) + "(";
+    for (size_t i = 0; i < target_fn->params.size(); ++i) {
+        if (i > 0) augmented += ", ";
+        augmented += target_fn->params[i].name;
+    }
+    augmented += "));\n}\n";
+
+    Compiler synth;
+    for (const auto& sp : search_paths) synth.add_search_path(sp);
+    for (const auto& [mn, ms] : loaded_modules) synth.register_module(mn, ms);
+    if (module_resolver) synth.set_module_resolver(module_resolver);
+
+    CompileOptions copts = options;
+    copts.runtime_knobs = true;
+    copts.entry_name = synth_name;
+    copts.compile_all_functions = false;
+    CompileResult res = synth.compile_source(augmented, file_name, copts);
+    if (res.ok) {
+        for (const auto& src_k : kernels) {
+            for (const auto& dst_k : res.kernels) {
+                dst_k.adopt_knob_values(src_k);
+            }
+        }
+    }
+    return res;
 }
 
 } // namespace brokernel

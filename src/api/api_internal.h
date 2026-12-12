@@ -51,6 +51,8 @@ struct ModuleCell {
     uint64_t cache_generation = 0;
     std::unordered_map<std::string, std::shared_ptr<GpuProgram>> programs;
     std::unordered_map<std::string, std::shared_ptr<FastEvalPlan>> fast_plans;
+    std::vector<std::weak_ptr<const CompileResult>> derivedResults;
+    std::unordered_map<std::string, ConstValue> knobOverrides;
 
     ~ModuleCell() {
         if (result && result.use_count() == 1) {

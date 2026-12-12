@@ -779,6 +779,10 @@ struct CompileResult {
     /// Supports both grid-to-scalar functions (`-> f32`) and store-to-store kernels (`write_store<f32, D>`).
     CompileResult compile_vjp(std::string_view fn_name, const VjpOptions& opts) const;
 
+    /// Synthesizes a `@kernel @grid(D)` reduction kernel accumulating `fn_name(...) -> f32`
+    /// across all grid cells into `__out_sum: rw_store<f32, 1>` via `atomic_add` (`runtime_knobs = true`).
+    CompileResult compile_grid_sum(std::string_view fn_name, uint32_t grid_dim = 0) const;
+
     /// True when `key` is this module's file or a module it imported.
     bool depends_on(const std::string& key) const;
     /// Recompiles with new sources, keyed by module name or by the root's
