@@ -644,8 +644,56 @@ Value* Ops::build_select(Value* c, Value* t, Value* f) {
 
 // --- Memory ---------------------------------------------------------------------
 
-Value* Ops::build_load(Type t, Value* base, int32_t offset) {
-    return b_.build_load(t, base, offset);
+namespace {
+
+inline Value* tag_load(Value* v, uint16_t alias_class, bool non_trapping = false) {
+    if (v && v->is_instruction()) {
+        if (brass::Instruction* inst = v->defining_instruction()) {
+            if (alias_class != 0) inst->set_alias_class(alias_class);
+            if (non_trapping) inst->set_non_trapping_load(true);
+        }
+    }
+    return v;
+}
+
+inline void tag_store(brass::Instruction* inst, uint16_t alias_class) {
+    if (inst && alias_class != 0) inst->set_alias_class(alias_class);
+}
+
+Value* is_nan_bits_i32(brass::Builder& sb, Value* x) {
+    Value* mag = sb.build_and(sb.build_bitcast_i32_f32(x), sb.build_iconst_i32(0x7fffffff));
+    return sb.build_sgt(mag, sb.build_iconst_i32(0x7f800000));
+}
+
+Value* combine_for_cas(brass::Builder& sb, Ops::AtomicOp op, bool is_u, bool is_f, Value* cur, Value* v) {
+    if (op == Ops::AtomicOp::Add) return sb.build_add(cur, v);
+    if (is_f && (op == Ops::AtomicOp::Min || op == Ops::AtomicOp::Max)) {
+        Value* better = (op == Ops::AtomicOp::Min) ? sb.build_slt(v, cur) : sb.build_sgt(v, cur);
+        Value* take = sb.build_or(better, is_nan_bits_i32(sb, cur));
+        take = sb.build_and(take, sb.build_eq(is_nan_bits_i32(sb, v), sb.build_iconst_i32(0)));
+        return sb.build_select(take, v, cur);
+    }
+    if (op == Ops::AtomicOp::Min) return sb.build_select(is_u ? sb.build_ult(cur, v) : sb.build_slt(cur, v), cur, v);
+    if (op == Ops::AtomicOp::Max) return sb.build_select(is_u ? sb.build_ugt(cur, v) : sb.build_sgt(cur, v), cur, v);
+    return v;
+}
+
+} // namespace
+
+Ops::AtomicOp Ops::parse_atomic_op(std::string_view name) {
+    if (name == "atomic_add") return AtomicOp::Add;
+    if (name == "atomic_min") return AtomicOp::Min;
+    if (name == "atomic_max") return AtomicOp::Max;
+    if (name == "atomic_exchange") return AtomicOp::Exchange;
+    if (name == "atomic_or") return AtomicOp::Or;
+    if (name == "atomic_and") return AtomicOp::And;
+    if (name == "atomic_xor") return AtomicOp::Xor;
+    if (name == "atomic_cas") return AtomicOp::Cas;
+    return AtomicOp::Exchange;
+}
+
+Value* Ops::build_load(Type t, Value* base, int32_t offset, uint16_t alias_class, bool non_trapping) {
+    return tag_load(b_.build_load(t, base, offset), alias_class, non_trapping);
 }
 
 bool Ops::is_contiguous(const Value* index, uint8_t scale, Type t) const {
@@ -684,7 +732,8 @@ BasicBlock* Ops::side_block(std::string_view name) {
     return bb;
 }
 
-Value* Ops::load_lanes(Type t, Value* base, Value* index, uint8_t scale, int32_t offset, const Bound* bound) {
+Value* Ops::load_lanes(Type t, Value* base, Value* index, uint8_t scale, int32_t offset, const Bound* bound,
+                       uint16_t alias_class) {
     check_lanes(t);
     Value* out = b_.build_vzero(vec_type(t));
     for (uint32_t i = 0; i < lanes; ++i) {
@@ -695,20 +744,21 @@ Value* Ops::load_lanes(Type t, Value* base, Value* index, uint8_t scale, int32_t
             on = on ? b_.build_select(in, on, b_.build_iconst_i32(0)) : in;
         }
         if (on) idx = b_.build_select(on, idx, zero_index(b_, idx));
-        Value* v = b_.build_load_indexed(t, base, idx, scale, offset);
+        Value* v = tag_load(b_.build_load_indexed(t, base, idx, scale, offset), alias_class);
         if (bound) v = b_.build_select(on, v, zero_scalar(b_, t));
         out = b_.build_vinsert_lane(out, v, i);
     }
     return out;
 }
 
-Value* Ops::build_load_indexed(Type t, Value* base, Value* index, uint8_t scale, int32_t offset, const Bound* bound) {
+Value* Ops::build_load_indexed(Type t, Value* base, Value* index, uint8_t scale, int32_t offset, const Bound* bound,
+                               uint16_t alias_class) {
     if (is_contiguous(index, scale, t)) {
         // The lanes' elements are consecutive.
         check_lanes(t);
         Value* addr = b_.build_add(base, b_.build_mul(index, b_.build_iconst_i64(scale)));
         Value* ok = bound ? group_in_bounds(*bound) : nullptr;
-        if (!bound) return b_.build_vload(vec_type(t), addr, offset);
+        if (!bound) return tag_load(b_.build_vload(vec_type(t), addr, offset), alias_class);
         if (ok) {
             // One test for the group; only a group running past its store
             // goes lane by lane.
@@ -718,24 +768,24 @@ Value* Ops::build_load_indexed(Type t, Value* base, Value* index, uint8_t scale,
             Value* v = b_.add_block_param(join, vec_type(t));
             b_.build_br_if(ok, fast, slow);
             b_.position_at_end(fast);
-            b_.build_br(join, {b_.build_vload(vec_type(t), addr, offset)});
+            b_.build_br(join, {tag_load(b_.build_vload(vec_type(t), addr, offset), alias_class)});
             b_.position_at_end(slow);
-            b_.build_br(join, {load_lanes(t, base, index, scale, offset, bound)});
+            b_.build_br(join, {load_lanes(t, base, index, scale, offset, bound, alias_class)});
             b_.position_at_end(join);
             return v;
         }
     }
     if (!is_varying(index) && !is_index_marker(index) && !(bound && is_varying(bound->index))) {
-        if (!bound) return b_.build_load_indexed(t, base, index, scale, offset);
+        if (!bound) return tag_load(b_.build_load_indexed(t, base, index, scale, offset), alias_class);
         Value* in = in_bounds(bound->index, *bound);
-        Value* v = b_.build_load_indexed(t, base, b_.build_select(in, index, zero_index(b_, index)), scale, offset);
+        Value* v = tag_load(b_.build_load_indexed(t, base, b_.build_select(in, index, zero_index(b_, index)), scale, offset), alias_class);
         return b_.build_select(in, v, zero_scalar(b_, t));
     }
-    return load_lanes(t, base, index, scale, offset, bound);
+    return load_lanes(t, base, index, scale, offset, bound, alias_class);
 }
 
 void Ops::store_lanes(Type t, Value* base, Value* index, uint8_t scale, int32_t offset, Value* val,
-                      const Bound* bound) {
+                      const Bound* bound, uint16_t alias_class) {
     check_lanes(t);
     for (uint32_t i = 0; i < lanes; ++i) {
         Value* idx = lane_of(index, i);
@@ -749,12 +799,12 @@ void Ops::store_lanes(Type t, Value* base, Value* index, uint8_t scale, int32_t 
             where = b_.build_select(on, base, scratch);
             idx = b_.build_select(on, idx, zero_index(b_, idx));
         }
-        b_.build_store_indexed(t, where, idx, scale, offset, lane_of(val, i));
+        tag_store(b_.build_store_indexed(t, where, idx, scale, offset, lane_of(val, i)), alias_class);
     }
 }
 
 void Ops::build_store_indexed(Type t, Value* base, Value* index, uint8_t scale, int32_t offset, Value* val,
-                              const Bound* bound) {
+                              const Bound* bound, uint16_t alias_class) {
     val = real(val);
     const bool marker = is_index_marker(index);
     if ((mask || bound) && vector_mode() && (offset < 0 || offset > 248)) {
@@ -765,7 +815,7 @@ void Ops::build_store_indexed(Type t, Value* base, Value* index, uint8_t scale, 
         Value* addr = b_.build_add(base, b_.build_mul(index, b_.build_iconst_i64(scale)));
         Value* ok = bound ? group_in_bounds(*bound) : nullptr;
         if (!bound) {
-            b_.build_vstore(vec_type(t), addr, offset, widen(val));
+            tag_store(b_.build_vstore(vec_type(t), addr, offset, widen(val)), alias_class);
             return;
         }
         if (ok) {
@@ -774,10 +824,10 @@ void Ops::build_store_indexed(Type t, Value* base, Value* index, uint8_t scale, 
             BasicBlock* join = side_block("bounded_store_join");
             b_.build_br_if(ok, fast, slow);
             b_.position_at_end(fast);
-            b_.build_vstore(vec_type(t), addr, offset, widen(val));
+            tag_store(b_.build_vstore(vec_type(t), addr, offset, widen(val)), alias_class);
             b_.build_br(join);
             b_.position_at_end(slow);
-            store_lanes(t, base, index, scale, offset, val, bound);
+            store_lanes(t, base, index, scale, offset, val, bound, alias_class);
             b_.build_br(join);
             b_.position_at_end(join);
             return;
@@ -786,7 +836,7 @@ void Ops::build_store_indexed(Type t, Value* base, Value* index, uint8_t scale, 
     const bool uniform = !marker && !is_varying(index) && !is_varying(val) && !(bound && is_varying(bound->index));
     if (uniform && !mask) {
         if (!bound) {
-            b_.build_store_indexed(t, base, index, scale, offset, val);
+            tag_store(b_.build_store_indexed(t, base, index, scale, offset, val), alias_class);
             return;
         }
         // Stored only in bounds: a branch (the GPU has no scratch slot to
@@ -795,7 +845,7 @@ void Ops::build_store_indexed(Type t, Value* base, Value* index, uint8_t scale, 
         BasicBlock* done_bb = side_block("bounded_store_done");
         b_.build_br_if(in_bounds(bound->index, *bound), store_bb, done_bb);
         b_.position_at_end(store_bb);
-        b_.build_store_indexed(t, base, index, scale, offset, val);
+        tag_store(b_.build_store_indexed(t, base, index, scale, offset, val), alias_class);
         b_.build_br(done_bb);
         b_.position_at_end(done_bb);
         return;
@@ -804,29 +854,66 @@ void Ops::build_store_indexed(Type t, Value* base, Value* index, uint8_t scale, 
         // One store, by any active lane.
         Value* on = any(mask);
         if (bound) on = b_.build_select(in_bounds(bound->index, *bound), on, b_.build_iconst_i32(0));
-        b_.build_store_indexed(t, b_.build_select(on, base, scratch), b_.build_select(on, index, zero_index(b_, index)),
-                               scale, offset, val);
+        tag_store(b_.build_store_indexed(t, b_.build_select(on, base, scratch),
+                                         b_.build_select(on, index, zero_index(b_, index)),
+                                         scale, offset, val),
+                  alias_class);
         return;
     }
-    store_lanes(t, base, index, scale, offset, val, bound);
+    store_lanes(t, base, index, scale, offset, val, bound, alias_class);
 }
 
-Value* Ops::build_atomic_rmw(Type t, Value* base, Value* index, uint8_t scale, Value* val, const Bound* bound,
-                             const std::function<Value*(Value*, Value*)>& scalar_op) {
+Value* Ops::emit_scalar_atomic(AtomicOp op, Type t, bool is_unsigned, Value* base, Value* index, uint8_t scale,
+                               Value* val, Value* cmp) {
+    Value* byte_off = (scale == 1) ? index : b_.build_mul(index, b_.build_iconst_i64(scale));
+    Value* addr = b_.build_add(base, byte_off);
+    const bool is_f32 = (t == Type::f32());
+    const Type it = is_f32 ? Type::i32() : t;
+    if (!is_f32) {
+        if (op == AtomicOp::Add) return b_.build_atomic_add(it, addr, val);
+        if (op == AtomicOp::And) return b_.build_atomic_and(it, addr, val);
+        if (op == AtomicOp::Or) return b_.build_atomic_or(it, addr, val);
+        if (op == AtomicOp::Xor) return b_.build_atomic_xor(it, addr, val);
+        if (op == AtomicOp::Exchange) return b_.build_atomic_xchg(it, addr, val);
+        if (op == AtomicOp::Cas) return b_.build_atomic_cmpxchg(it, addr, cmp, val);
+    } else if (op == AtomicOp::Exchange) {
+        Value* bits = b_.build_bitcast_i32_f32(val);
+        return b_.build_bitcast_f32_i32(b_.build_atomic_xchg(Type::i32(), addr, bits));
+    }
+    // CAS loop for integer min/max and f32 add/min/max.
+    Value* init = b_.build_atomic_load(it, addr);
+    BasicBlock* head = side_block("cpu_atomic_cas_head");
+    BasicBlock* done = side_block("cpu_atomic_cas_done");
+    Value* cur = b_.add_block_param(head, it);
+    Value* old_bits = b_.add_block_param(done, it);
+    b_.build_br(head, {init});
+    b_.position_at_end(head);
+    Value* next_bits = nullptr;
+    if (is_f32) {
+        Value* cur_f = b_.build_bitcast_f32_i32(cur);
+        Value* next_f = combine_for_cas(b_, op, false, true, cur_f, val);
+        next_bits = b_.build_bitcast_i32_f32(next_f);
+    } else {
+        next_bits = combine_for_cas(b_, op, is_unsigned, false, cur, val);
+    }
+    Value* prev = b_.build_atomic_cmpxchg(it, addr, cur, next_bits);
+    b_.build_br_if(b_.build_eq(prev, cur), done, {cur}, head, {prev});
+    b_.position_at_end(done);
+    return is_f32 ? b_.build_bitcast_f32_i32(old_bits) : old_bits;
+}
+
+Value* Ops::build_atomic_rmw(AtomicOp op, Type t, bool is_unsigned, Value* base, Value* index, uint8_t scale,
+                             Value* val, Value* cmp, const Bound* bound) {
     val = real(val);
+    if (cmp) cmp = real(cmp);
     if (!vector_mode()) {
-        if (!bound) {
-            Value* old_v = b_.build_load_indexed(t, base, index, scale, 0);
-            b_.build_store_indexed(t, base, index, scale, 0, scalar_op(old_v, val));
-            return old_v;
-        }
+        if (!bound) return emit_scalar_atomic(op, t, is_unsigned, base, index, scale, val, cmp);
         BasicBlock* atom_bb = side_block("bounded_atomic");
         BasicBlock* done_bb = side_block("bounded_atomic_done");
         Value* old = b_.add_block_param(done_bb, t);
         b_.build_br_if(in_bounds(bound->index, *bound), atom_bb, {}, done_bb, {zero_scalar(b_, t)});
         b_.position_at_end(atom_bb);
-        Value* old_v = b_.build_load_indexed(t, base, index, scale, 0);
-        b_.build_store_indexed(t, base, index, scale, 0, scalar_op(old_v, val));
+        Value* old_v = emit_scalar_atomic(op, t, is_unsigned, base, index, scale, val, cmp);
         b_.build_br(done_bb, {old_v});
         b_.position_at_end(done_bb);
         return old;
@@ -836,16 +923,25 @@ Value* Ops::build_atomic_rmw(Type t, Value* base, Value* index, uint8_t scale, V
     for (uint32_t i = 0; i < lanes; ++i) {
         Value* idx = lane_of(index, i);
         Value* v = lane_of(val, i);
+        Value* c = cmp ? lane_of(cmp, i) : nullptr;
         Value* on = mask ? lane_of(mask, i) : nullptr;
         if (bound) {
             Value* in = in_bounds(lane_of(bound->index, i), *bound);
             on = on ? b_.build_select(in, on, b_.build_iconst_i32(0)) : in;
         }
-        Value* where = on ? b_.build_select(on, base, scratch) : base;
-        Value* eff_idx = on ? b_.build_select(on, idx, zero_index(b_, idx)) : idx;
-        Value* old_v = b_.build_load_indexed(t, where, eff_idx, scale, 0);
-        if (on) old_v = b_.build_select(on, old_v, zero_scalar(b_, t));
-        b_.build_store_indexed(t, where, eff_idx, scale, 0, scalar_op(old_v, v));
+        Value* old_v = nullptr;
+        if (!on) {
+            old_v = emit_scalar_atomic(op, t, is_unsigned, base, idx, scale, v, c);
+        } else {
+            BasicBlock* atom_bb = side_block("lane_atomic");
+            BasicBlock* done_bb = side_block("lane_atomic_done");
+            old_v = b_.add_block_param(done_bb, t);
+            b_.build_br_if(b_.build_ne(on, b_.build_iconst_i32(0)), atom_bb, {}, done_bb, {zero_scalar(b_, t)});
+            b_.position_at_end(atom_bb);
+            Value* res = emit_scalar_atomic(op, t, is_unsigned, base, idx, scale, v, c);
+            b_.build_br(done_bb, {res});
+            b_.position_at_end(done_bb);
+        }
         out = b_.build_vinsert_lane(out, old_v, i);
     }
     return out;

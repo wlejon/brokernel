@@ -4,6 +4,7 @@
 #include <brass/codegen/kernel_jit.hpp>
 #include <brass/mir/builder.hpp>
 #include <brass/mir/module.hpp>
+#include <brass/target/host_cpu.hpp>
 
 #include <atomic>
 #include <cstring>
@@ -191,6 +192,7 @@ bool bronzeNativeStoreArrayOf(const TypeRegistry& types,
 
 std::mutex g_exportedMu;
 std::vector<brass::codegen::KernelFunction> g_exportedTrampolines;
+std::vector<std::shared_ptr<RuntimeKnobStorage>> g_exportedKnobRefs;
 
 } // namespace
 
@@ -490,7 +492,7 @@ bool tryFastEval(KernelHandle& h, std::span<const Value> args, Value& out) {
 
 bool exportKernelAsBronzeNative(const CompiledKernel& k, std::string_view jsPath, std::string* err) {
     if (k.uses_grid_coords || k.uses_barriers_or_shared || !k.block_bindings.empty() ||
-        !k.runtime_knobs.empty() || (k.uses_telemetry && k.telemetry_slots > 0) ||
+        (k.uses_telemetry && k.telemetry_slots > 0) ||
         k.cpu_shared_bytes() > 0) {
         if (err) *err = "exportNative only supports stateless non-grid kernels";
         return false;
@@ -580,7 +582,9 @@ bool exportKernelAsBronzeNative(const CompiledKernel& k, std::string_view jsPath
     for (const auto& pt : mirParamTypes) args.push_back(b.add_block_param(entry, pt));
     b.position_at_end(entry);
 
-    const size_t slotBytes = std::max<size_t>(1, totalCpuSlots) * 8;
+    const bool hasKnobs = !k.runtime_knobs.empty() && k.runtime_knob_data() != nullptr;
+    const size_t totalPackedSlots = totalCpuSlots + (hasKnobs ? 1u : 0u);
+    const size_t slotBytes = std::max<size_t>(1, totalPackedSlots) * 8;
     brass::Value* slots = b.build_alloca(static_cast<uint32_t>(slotBytes), 8);
     brass::Value* ctx = b.build_alloca(sizeof(FastCpuContext), 8);
     brass::Value* retSlot = b.build_alloca(16, 8);
@@ -630,6 +634,11 @@ bool exportKernelAsBronzeNative(const CompiledKernel& k, std::string_view jsPath
         }
     }
 
+    if (hasKnobs) {
+        b.build_store(brass::Type::i64(), slots, static_cast<int32_t>(totalCpuSlots * 8),
+                      b.build_iconst_i64(reinterpret_cast<int64_t>(k.runtime_knob_data())));
+    }
+
     b.build_store(brass::Type::i64(), fnPtrSlot, 0,
                   b.build_iconst_i64(reinterpret_cast<int64_t>(k.cpu_point_fn().entry_point())));
     brass::Value* targetFn = b.build_load(brass::Type::ptr(), fnPtrSlot, 0);
@@ -653,7 +662,13 @@ bool exportKernelAsBronzeNative(const CompiledKernel& k, std::string_view jsPath
         b.build_ret(b.build_load(brass::Type::i32(), retSlot, 0));
     }
 
-    brass::codegen::KernelJit jit;
+    brass::codegen::KernelOptions jitOpts;
+    jitOpts.opt_level = 1;
+    jitOpts.enable_superopt = false;
+    jitOpts.enable_smt_guard_elim = false;
+    jitOpts.enable_avx2 = brass::host_has_avx2();
+    jitOpts.enable_fma = brass::host_has_fma();
+    brass::codegen::KernelJit jit(jitOpts);
     brass::codegen::KernelFunction compiled = jit.compile(*fn);
     if (!compiled.is_valid()) {
         if (err) *err = "failed to compile native trampoline";
@@ -663,6 +678,9 @@ bool exportKernelAsBronzeNative(const CompiledKernel& k, std::string_view jsPath
     {
         std::lock_guard<std::mutex> lk(g_exportedMu);
         g_exportedTrampolines.push_back(std::move(compiled));
+        if (hasKnobs && k.runtime_knob_storage) {
+            g_exportedKnobRefs.push_back(k.runtime_knob_storage);
+        }
     }
 
     std::shared_ptr<const brass::Module> directMod;

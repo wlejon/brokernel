@@ -657,6 +657,11 @@ LoweredKernelMir lower_kernel_to_mir(
         }
         for (size_t i = 0; i < out.param_infos.size(); ++i) {
             out.param_infos[i].grid_cover_dim = lowerer.grid_cover[i];
+            out.param_infos[i].atomic_only_writes =
+                (out.param_infos[i].role == ParamRole::Store &&
+                 out.param_infos[i].access == AccessMode::ReadWrite &&
+                 lowerer.store_atomic_access[i] != 0 &&
+                 lowerer.store_nonatomic_access[i] == 0);
         }
         out.uses_barriers_or_shared = fn.uses_barriers_or_shared;
         auto make_block_info = [&](const CheckedParam& cp, size_t idx) {

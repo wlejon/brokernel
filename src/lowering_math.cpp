@@ -426,6 +426,10 @@ brass::Value* MirBodyLowerer::compute_linear_index(uint32_t dim, brass::Value* x
 
 ValueList MirBodyLowerer::load_element_from_buffer(const Type& elem_type, const ValueList& store, brass::Value* linear_idx) {
     brass::Value* base_ptr = store[0];
+    if (auto it = store_param.find(base_ptr); it != store_param.end() && it->second < store_nonatomic_access.size()) {
+        store_nonatomic_access[it->second] = 1;
+    }
+    const uint16_t alias_cls = cpu_store_alias_class(base_ptr);
     brass::Value* idx64 = (linear_idx->type() == brass::Type::i64()) ? linear_idx : b.build_sext_i64(linear_idx);
     const Ops::Bound bound_v{idx64, store.size() > 1 ? store[1] : nullptr};
     const Ops::Bound* bound = bound_v.count ? &bound_v : nullptr;
@@ -434,7 +438,7 @@ ValueList MirBodyLowerer::load_element_from_buffer(const Type& elem_type, const 
     res.reserve(kinds.size());
     if (kinds.size() == 1) {
         brass::Type mt = to_mir_scalar_type(kinds[0]);
-        brass::Value* v = b.build_load_indexed(mt, base_ptr, idx64, static_cast<uint8_t>(mt.size_in_bytes()), 0, bound);
+        brass::Value* v = b.build_load_indexed(mt, base_ptr, idx64, static_cast<uint8_t>(mt.size_in_bytes()), 0, bound, alias_cls);
         if (kinds[0] == ScalarKind::Bool && b.vector_mode()) v = b.build_ne(v, b.build_iconst_i32(0));
         res.push_back(v);
         return res;
@@ -449,7 +453,7 @@ ValueList MirBodyLowerer::load_element_from_buffer(const Type& elem_type, const 
         brass::Value* base_elem = b.build_mul(idx64, b.build_iconst_i64(static_cast<int64_t>(kinds.size())));
         for (size_t i = 0; i < kinds.size(); ++i) {
             brass::Value* idx_i = (i == 0) ? base_elem : b.build_add(base_elem, b.build_iconst_i64(static_cast<int64_t>(i)));
-            brass::Value* v = b.build_load_indexed(mt, base_ptr, idx_i, scale, 0, bound);
+            brass::Value* v = b.build_load_indexed(mt, base_ptr, idx_i, scale, 0, bound, alias_cls);
             if (kinds[i] == ScalarKind::Bool && b.vector_mode()) v = b.build_ne(v, b.build_iconst_i32(0));
             res.push_back(v);
         }
@@ -460,7 +464,7 @@ ValueList MirBodyLowerer::load_element_from_buffer(const Type& elem_type, const 
     uint32_t cur_off = 0;
     for (ScalarKind sk : kinds) {
         brass::Type mt = to_mir_scalar_type(sk);
-        brass::Value* v = b.build_load_indexed(mt, base_ptr, byte_base, 1, static_cast<int32_t>(cur_off), bound);
+        brass::Value* v = b.build_load_indexed(mt, base_ptr, byte_base, 1, static_cast<int32_t>(cur_off), bound, alias_cls);
         if (sk == ScalarKind::Bool && b.vector_mode()) v = b.build_ne(v, b.build_iconst_i32(0));
         res.push_back(v);
         cur_off += static_cast<uint32_t>(mt.size_in_bytes());
@@ -471,6 +475,10 @@ ValueList MirBodyLowerer::load_element_from_buffer(const Type& elem_type, const 
 void MirBodyLowerer::store_element_to_buffer(const Type& elem_type, const ValueList& store, brass::Value* linear_idx,
                                              const ValueList& vals) {
     brass::Value* base_ptr = store[0];
+    if (auto it = store_param.find(base_ptr); it != store_param.end() && it->second < store_nonatomic_access.size()) {
+        store_nonatomic_access[it->second] = 1;
+    }
+    const uint16_t alias_cls = cpu_store_alias_class(base_ptr);
     brass::Value* idx64 = (linear_idx->type() == brass::Type::i64()) ? linear_idx : b.build_sext_i64(linear_idx);
     const Ops::Bound bound_v{idx64, store.size() > 1 ? store[1] : nullptr};
     const Ops::Bound* bound = bound_v.count ? &bound_v : nullptr;
@@ -481,7 +489,7 @@ void MirBodyLowerer::store_element_to_buffer(const Type& elem_type, const ValueL
     };
     if (kinds.size() == 1 && !vals.empty()) {
         brass::Type mt = to_mir_scalar_type(kinds[0]);
-        b.build_store_indexed(mt, base_ptr, idx64, static_cast<uint8_t>(mt.size_in_bytes()), 0, norm_bool(kinds[0], vals[0]), bound);
+        b.build_store_indexed(mt, base_ptr, idx64, static_cast<uint8_t>(mt.size_in_bytes()), 0, norm_bool(kinds[0], vals[0]), bound, alias_cls);
         return;
     }
     bool uniform = true;
@@ -494,7 +502,7 @@ void MirBodyLowerer::store_element_to_buffer(const Type& elem_type, const ValueL
         brass::Value* base_elem = b.build_mul(idx64, b.build_iconst_i64(static_cast<int64_t>(kinds.size())));
         for (size_t i = 0; i < kinds.size() && i < vals.size(); ++i) {
             brass::Value* idx_i = (i == 0) ? base_elem : b.build_add(base_elem, b.build_iconst_i64(static_cast<int64_t>(i)));
-            b.build_store_indexed(mt, base_ptr, idx_i, scale, 0, norm_bool(kinds[i], vals[i]), bound);
+            b.build_store_indexed(mt, base_ptr, idx_i, scale, 0, norm_bool(kinds[i], vals[i]), bound, alias_cls);
         }
         return;
     }
@@ -503,7 +511,7 @@ void MirBodyLowerer::store_element_to_buffer(const Type& elem_type, const ValueL
     uint32_t cur_off = 0;
     for (size_t i = 0; i < kinds.size() && i < vals.size(); ++i) {
         brass::Type mt = to_mir_scalar_type(kinds[i]);
-        b.build_store_indexed(mt, base_ptr, byte_base, 1, static_cast<int32_t>(cur_off), norm_bool(kinds[i], vals[i]), bound);
+        b.build_store_indexed(mt, base_ptr, byte_base, 1, static_cast<int32_t>(cur_off), norm_bool(kinds[i], vals[i]), bound, alias_cls);
         cur_off += static_cast<uint32_t>(mt.size_in_bytes());
     }
 }

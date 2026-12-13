@@ -4,6 +4,7 @@
 #include <brass/codegen/kernel_jit.hpp>
 #include <brass/mir/builder.hpp>
 #include <brass/mir/module.hpp>
+#include <brass/target/host_cpu.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -575,7 +576,13 @@ Value js_structViewExportFieldNative(Value self, std::span<const Value> args) {
     }
     fn->rebuild_cfg_predecessors();
 
-    brass::codegen::KernelJit jit;
+    brass::codegen::KernelOptions jitOpts;
+    jitOpts.opt_level = 1;
+    jitOpts.enable_superopt = false;
+    jitOpts.enable_smt_guard_elim = false;
+    jitOpts.enable_avx2 = brass::host_has_avx2();
+    jitOpts.enable_fma = brass::host_has_fma();
+    brass::codegen::KernelJit jit(jitOpts);
     brass::codegen::KernelFunction compiled = jit.compile(*fn);
     if (!compiled.is_valid()) {
         return ev::throwError("StructView.exportFieldNative: failed to compile field reader");

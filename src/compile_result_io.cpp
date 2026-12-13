@@ -129,6 +129,7 @@ void put(ByteWriter& w, const KernelParamInfo& p) {
     w.u32(p.mir_param_count);
     w.u32(p.element_bytes);
     w.u32(p.grid_cover_dim);
+    w.boolean(p.atomic_only_writes);
     w.u32(p.push_constant_offset);
     w.u32(p.push_constant_size);
     w.u32(p.descriptor_set);
@@ -157,6 +158,7 @@ KernelParamInfo get_param(ByteReader& r) {
     p.mir_param_count = r.u32();
     p.element_bytes = r.u32();
     p.grid_cover_dim = r.u32();
+    p.atomic_only_writes = r.boolean();
     p.push_constant_offset = r.u32();
     p.push_constant_size = r.u32();
     p.descriptor_set = r.u32();

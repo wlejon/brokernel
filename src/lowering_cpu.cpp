@@ -9,6 +9,17 @@ namespace detail {
 
 namespace {
 
+brass::Value* load_frame(brass::Builder& b, brass::Type t, brass::Value* base, int32_t offset) {
+    brass::Value* v = b.build_load(t, base, offset);
+    if (v && v->is_instruction()) {
+        if (brass::Instruction* inst = v->defining_instruction()) {
+            inst->set_alias_class(1);
+            inst->set_non_trapping_load(true);
+        }
+    }
+    return v;
+}
+
 brass::BasicBlock* new_block(brass::Builder& b, std::string_view name) {
     brass::BasicBlock* prev = b.current_block();
     brass::BasicBlock* bb = b.append_block(name);
@@ -131,6 +142,9 @@ brass::Function* build_cpu_grid(brass::Module& m, const CheckedModule& mod, cons
                                 DiagnosticBag& diags, uint32_t lanes, VectorPlan* plan) {
     brass::Function* grid_fn = m.create_function(fn.name + "_cpu_grid", brass::Type::void_type(),
                                                  {brass::Type::ptr(), brass::Type::ptr(), brass::Type::ptr()});
+    grid_fn->set_param_noalias(0);
+    grid_fn->set_param_noalias(1);
+    grid_fn->set_param_noalias(2);
     brass::codegen::KernelBuilder kb(m, grid_fn);
     brass::Builder& b = kb.builder();
     brass::BasicBlock* entry = b.append_block("entry");
@@ -139,22 +153,22 @@ brass::Function* build_cpu_grid(brass::Module& m, const CheckedModule& mod, cons
     brass::Value* shape_ptr = b.add_param(brass::Type::ptr());
     GridFrame f;
     f.out_ret = b.add_param(brass::Type::ptr());
-    f.gw = b.build_load(brass::Type::i32(), shape_ptr, 0);
-    f.gh = b.build_load(brass::Type::i32(), shape_ptr, 4);
-    f.gd = b.build_load(brass::Type::i32(), shape_ptr, 8);
-    f.has_out_i32 = b.build_load(brass::Type::i32(), shape_ptr, 12);
-    f.lsz_x = b.build_load(brass::Type::i32(), shape_ptr, 16);
-    f.lsz_y = b.build_load(brass::Type::i32(), shape_ptr, 20);
-    f.lsz_z = b.build_load(brass::Type::i32(), shape_ptr, 24);
+    f.gw = load_frame(b, brass::Type::i32(), shape_ptr, 0);
+    f.gh = load_frame(b, brass::Type::i32(), shape_ptr, 4);
+    f.gd = load_frame(b, brass::Type::i32(), shape_ptr, 8);
+    f.has_out_i32 = load_frame(b, brass::Type::i32(), shape_ptr, 12);
+    f.lsz_x = load_frame(b, brass::Type::i32(), shape_ptr, 16);
+    f.lsz_y = load_frame(b, brass::Type::i32(), shape_ptr, 20);
+    f.lsz_z = load_frame(b, brass::Type::i32(), shape_ptr, 24);
     // Optional sub-range in shape[7..13] (x0, x1, y0, y1, z0, z1, ranged_flag).
     // runtime_cpu.cpp always passes a 14-int shape buffer.
-    brass::Value* x0_in = b.build_load(brass::Type::i32(), shape_ptr, 28);
-    brass::Value* x1_in = b.build_load(brass::Type::i32(), shape_ptr, 32);
-    brass::Value* y0_in = b.build_load(brass::Type::i32(), shape_ptr, 36);
-    brass::Value* y1_in = b.build_load(brass::Type::i32(), shape_ptr, 40);
-    brass::Value* z0_in = b.build_load(brass::Type::i32(), shape_ptr, 44);
-    brass::Value* z1_in = b.build_load(brass::Type::i32(), shape_ptr, 48);
-    brass::Value* has_range = b.build_ne(b.build_load(brass::Type::i32(), shape_ptr, 52), b.build_iconst_i32(0));
+    brass::Value* x0_in = load_frame(b, brass::Type::i32(), shape_ptr, 28);
+    brass::Value* x1_in = load_frame(b, brass::Type::i32(), shape_ptr, 32);
+    brass::Value* y0_in = load_frame(b, brass::Type::i32(), shape_ptr, 36);
+    brass::Value* y1_in = load_frame(b, brass::Type::i32(), shape_ptr, 40);
+    brass::Value* z0_in = load_frame(b, brass::Type::i32(), shape_ptr, 44);
+    brass::Value* z1_in = load_frame(b, brass::Type::i32(), shape_ptr, 48);
+    brass::Value* has_range = b.build_ne(load_frame(b, brass::Type::i32(), shape_ptr, 52), b.build_iconst_i32(0));
     brass::Value* x_lo = b.build_select(has_range, x0_in, b.build_iconst_i32(0));
     brass::Value* x_hi = b.build_select(has_range, x1_in, f.gw);
     brass::Value* y_lo = b.build_select(has_range, y0_in, b.build_iconst_i32(0));
@@ -177,43 +191,43 @@ brass::Function* build_cpu_grid(brass::Module& m, const CheckedModule& mod, cons
                 b.build_iconst_i32(static_cast<int32_t>((cp.descriptor_set << 16) | cp.descriptor_binding));
             f.params.push_back({placeholder});
         } else if (cp.role == ParamRole::Store || cp.role == ParamRole::Stencil) {
-            f.params.push_back({b.build_load(brass::Type::ptr(), args_pack, slot * 8),
-                                b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8)});
+            f.params.push_back({load_frame(b, brass::Type::ptr(), args_pack, slot * 8),
+                                load_frame(b, brass::Type::i64(), args_pack, slot * 8 + 8)});
             slot += 2;
         } else {
             auto kinds = mod.types.flatten_scalars(cp.type);
             ValueList leaves;
             leaves.reserve(kinds.size());
             for (ScalarKind sk : kinds) {
-                leaves.push_back(b.build_load(to_mir_scalar_type(sk), args_pack, slot * 8));
+                leaves.push_back(load_frame(b, to_mir_scalar_type(sk), args_pack, slot * 8));
                 slot += 1;
             }
             f.params.push_back(std::move(leaves));
         }
     }
     for (const auto& bb : block_bindings) {
-        brass::Value* ptr_v = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        brass::Value* bytes_v = b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8);
+        brass::Value* ptr_v = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
+        brass::Value* bytes_v = load_frame(b, brass::Type::i64(), args_pack, slot * 8 + 8);
         f.block_ptrs[bb.mir_param_index] = {ptr_v, bytes_v};
         slot += 2;
     }
     if (!mod.runtime_knobs.empty()) {
-        f.knobs_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
+        f.knobs_ptr = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
         slot += 1;
     }
     if (mod.telemetry_slots > 0 && fn.uses_telemetry) {
-        f.telemetry_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        f.telemetry_cap = b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8);
+        f.telemetry_ptr = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
+        f.telemetry_cap = load_frame(b, brass::Type::i64(), args_pack, slot * 8 + 8);
         slot += 2;
     }
     if (mod.enable_probes && fn.has_conditional_probes()) {
-        f.probe_if_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        f.probe_if_active = b.build_ne(b.build_load(brass::Type::i64(), args_pack, slot * 8), b.build_iconst_i64(0));
+        f.probe_if_ptr = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
+        f.probe_if_active = b.build_ne(load_frame(b, brass::Type::i64(), args_pack, slot * 8), b.build_iconst_i64(0));
         slot += 1;
     }
     if (mod.enable_checks || mod.trap_non_finite) {
-        f.check_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        f.check_active = b.build_ne(b.build_load(brass::Type::i64(), args_pack, slot * 8), b.build_iconst_i64(0));
+        f.check_ptr = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
+        f.check_active = b.build_ne(load_frame(b, brass::Type::i64(), args_pack, slot * 8), b.build_iconst_i64(0));
         slot += 1;
     }
     brass::BasicBlock* z_head = new_block(b, "grid_z_head");
@@ -310,6 +324,9 @@ void lower_kernel_cpu_to_mir(
     out.cpu_point_function = out.cpu_module->create_function(
         fn.name + "_cpu_point", brass::Type::void_type(),
         {brass::Type::ptr(), brass::Type::ptr(), brass::Type::ptr()});
+    out.cpu_point_function->set_param_noalias(0);
+    out.cpu_point_function->set_param_noalias(1);
+    out.cpu_point_function->set_param_noalias(2);
     {
         brass::codegen::KernelBuilder kb(*out.cpu_module, out.cpu_point_function);
         brass::Builder& b = kb.builder();
@@ -327,31 +344,31 @@ void lower_kernel_cpu_to_mir(
         if (!fn.return_type.is_void()) {
             lowerer.ret_val_var_id = lowerer.alloc_var("__ret_val", lowerer.make_zero_leaves(fn.return_type));
         }
-        lowerer.gx = b.build_load(brass::Type::i32(), coords_shape, 0);
-        lowerer.gy = b.build_load(brass::Type::i32(), coords_shape, 4);
-        lowerer.gz = b.build_load(brass::Type::i32(), coords_shape, 8);
-        lowerer.gw = b.build_load(brass::Type::i32(), coords_shape, 12);
-        lowerer.gh = b.build_load(brass::Type::i32(), coords_shape, 16);
-        lowerer.gd = b.build_load(brass::Type::i32(), coords_shape, 20);
-        lowerer.lid_x = b.build_load(brass::Type::i32(), coords_shape, 24);
-        lowerer.lid_y = b.build_load(brass::Type::i32(), coords_shape, 28);
-        lowerer.lid_z = b.build_load(brass::Type::i32(), coords_shape, 32);
-        lowerer.wgid_x = b.build_load(brass::Type::i32(), coords_shape, 36);
-        lowerer.wgid_y = b.build_load(brass::Type::i32(), coords_shape, 40);
-        lowerer.wgid_z = b.build_load(brass::Type::i32(), coords_shape, 44);
-        lowerer.lsz_x = b.build_load(brass::Type::i32(), coords_shape, 48);
-        lowerer.lsz_y = b.build_load(brass::Type::i32(), coords_shape, 52);
-        lowerer.lsz_z = b.build_load(brass::Type::i32(), coords_shape, 56);
-        lowerer.nwg_x = b.build_load(brass::Type::i32(), coords_shape, 60);
-        lowerer.nwg_y = b.build_load(brass::Type::i32(), coords_shape, 64);
-        lowerer.nwg_z = b.build_load(brass::Type::i32(), coords_shape, 68);
-        lowerer.cpu_shared_base = b.build_load(brass::Type::ptr(), coords_shape, 72);
-        lowerer.cpu_barrier_fn = b.build_load(brass::Type::ptr(), coords_shape, 80);
-        lowerer.cpu_barrier_ctx = b.build_load(brass::Type::ptr(), coords_shape, 88);
+        lowerer.gx = load_frame(b, brass::Type::i32(), coords_shape, 0);
+        lowerer.gy = load_frame(b, brass::Type::i32(), coords_shape, 4);
+        lowerer.gz = load_frame(b, brass::Type::i32(), coords_shape, 8);
+        lowerer.gw = load_frame(b, brass::Type::i32(), coords_shape, 12);
+        lowerer.gh = load_frame(b, brass::Type::i32(), coords_shape, 16);
+        lowerer.gd = load_frame(b, brass::Type::i32(), coords_shape, 20);
+        lowerer.lid_x = load_frame(b, brass::Type::i32(), coords_shape, 24);
+        lowerer.lid_y = load_frame(b, brass::Type::i32(), coords_shape, 28);
+        lowerer.lid_z = load_frame(b, brass::Type::i32(), coords_shape, 32);
+        lowerer.wgid_x = load_frame(b, brass::Type::i32(), coords_shape, 36);
+        lowerer.wgid_y = load_frame(b, brass::Type::i32(), coords_shape, 40);
+        lowerer.wgid_z = load_frame(b, brass::Type::i32(), coords_shape, 44);
+        lowerer.lsz_x = load_frame(b, brass::Type::i32(), coords_shape, 48);
+        lowerer.lsz_y = load_frame(b, brass::Type::i32(), coords_shape, 52);
+        lowerer.lsz_z = load_frame(b, brass::Type::i32(), coords_shape, 56);
+        lowerer.nwg_x = load_frame(b, brass::Type::i32(), coords_shape, 60);
+        lowerer.nwg_y = load_frame(b, brass::Type::i32(), coords_shape, 64);
+        lowerer.nwg_z = load_frame(b, brass::Type::i32(), coords_shape, 68);
+        lowerer.cpu_shared_base = load_frame(b, brass::Type::ptr(), coords_shape, 72);
+        lowerer.cpu_barrier_fn = load_frame(b, brass::Type::ptr(), coords_shape, 80);
+        lowerer.cpu_barrier_ctx = load_frame(b, brass::Type::ptr(), coords_shape, 88);
         if (mod.enable_probes && fn.has_unconditional_probes()) {
-            lowerer.cpu_probe_ptr = b.build_load(brass::Type::ptr(), coords_shape, 96);
+            lowerer.cpu_probe_ptr = load_frame(b, brass::Type::ptr(), coords_shape, 96);
             lowerer.cpu_probe_active =
-                b.build_ne(b.build_load(brass::Type::i64(), coords_shape, 96), b.build_iconst_i64(0));
+                b.build_ne(load_frame(b, brass::Type::i64(), coords_shape, 96), b.build_iconst_i64(0));
         }
         lowerer.init_shared_memory();
         int32_t slot = 0;
@@ -365,8 +382,8 @@ void lower_kernel_cpu_to_mir(
                 }
                 lowerer.alloc_var(cp.name, {placeholder});
             } else if (cp.role == ParamRole::Store || cp.role == ParamRole::Stencil) {
-                brass::Value* ptr_v = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-                brass::Value* count_v = b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8);
+                brass::Value* ptr_v = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
+                brass::Value* count_v = load_frame(b, brass::Type::i64(), args_pack, slot * 8 + 8);
                 lowerer.alloc_var(cp.name, {ptr_v, count_v});
                 lowerer.bind_store_param(i, {ptr_v, count_v});
                 slot += 2;
@@ -375,7 +392,7 @@ void lower_kernel_cpu_to_mir(
                 ValueList leaves;
                 leaves.reserve(kinds.size());
                 for (ScalarKind sk : kinds) {
-                    leaves.push_back(b.build_load(to_mir_scalar_type(sk), args_pack, slot * 8));
+                    leaves.push_back(load_frame(b, to_mir_scalar_type(sk), args_pack, slot * 8));
                     slot += 1;
                 }
                 if ((cp.type.is_array() || cp.type.is_struct()) && lowerer.dyn_indexed_vars.count(cp.name)) {
@@ -386,18 +403,18 @@ void lower_kernel_cpu_to_mir(
             }
         }
         for (const auto& bb : out.block_bindings) {
-            brass::Value* ptr_v = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-            brass::Value* bytes_v = b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8);
+            brass::Value* ptr_v = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
+            brass::Value* bytes_v = load_frame(b, brass::Type::i64(), args_pack, slot * 8 + 8);
             lowerer.cpu_block_ptrs[bb.mir_param_index] = {ptr_v, bytes_v};
             slot += 2;
         }
         if (!mod.runtime_knobs.empty()) {
-            lowerer.cpu_knobs_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
+            lowerer.cpu_knobs_ptr = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
             slot += 1;
         }
         if (mod.telemetry_slots > 0 && fn.uses_telemetry) {
-            lowerer.cpu_telemetry_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-            lowerer.cpu_telemetry_cap = b.build_load(brass::Type::i64(), args_pack, slot * 8 + 8);
+            lowerer.cpu_telemetry_ptr = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
+            lowerer.cpu_telemetry_cap = load_frame(b, brass::Type::i64(), args_pack, slot * 8 + 8);
             slot += 2;
         }
         lowerer.bind_diagnostic_cpu_params(args_pack, slot);

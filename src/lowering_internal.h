@@ -140,9 +140,20 @@ struct MirBodyLowerer {
     bool cell_coords_in_grid = true;
     std::unordered_map<const brass::Value*, size_t> store_param;   // a store parameter's pointer -> its index
     std::vector<uint32_t> grid_cover;                              // per parameter
+    std::vector<uint8_t> store_nonatomic_access;                   // per parameter: any non-atomic read/write
+    std::vector<uint8_t> store_atomic_access;                      // per parameter: any atomic_* access
     std::unordered_set<const brass::Value*> linear_indices;        // values of g.linear_index()
     // A store parameter's leaves, its pointer recorded.
     void bind_store_param(size_t index, const ValueList& store) { store_param[store[0]] = index; }
+    // CPU alias class for store/return accesses (1 = runtime frame/knobs, 2 = read-only store/stencil, 3 = writable).
+    uint16_t cpu_store_alias_class(const brass::Value* base_ptr) const {
+        if (is_gpu) return 0;
+        auto it = store_param.find(base_ptr);
+        if (it == store_param.end() || it->second >= root_fn.params.size()) return 3;
+        const CheckedParam& p = root_fn.params[it->second];
+        if (p.role == ParamRole::Stencil || (p.role == ParamRole::Store && p.access == AccessMode::Read)) return 2;
+        return 3;
+    }
     // A texture parameter's placeholder value -> its parameter index.
     std::unordered_map<const brass::Value*, size_t> texture_param;
     // The bound parameter at an index of texture_param / block_param: the
@@ -306,7 +317,8 @@ struct MirBodyLowerer {
                    brass::codegen::KernelBuilder& kbuilder, bool gpu)
         : mod(m), root_fn(f), diags(d), kb(kbuilder), b(kbuilder.builder()), is_gpu(gpu),
           cell_coords_in_grid(f.stage == Stage::Compute && f.grid_dim > 0 && !f.uses_barriers_or_shared),
-          grid_cover(f.params.size(), 0), active_fn_name(f.name) {}
+          grid_cover(f.params.size(), 0), store_nonatomic_access(f.params.size(), 0),
+          store_atomic_access(f.params.size(), 0), active_fn_name(f.name) {}
 
     void push_scope() { scopes.emplace_back(); }
     void pop_scope() {

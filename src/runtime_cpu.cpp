@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include <brass/gc/fiber.hpp>
+#include <brass/runtime/parallel_runtime.hpp>
 
 #include <functional>
 #include <memory>
@@ -418,108 +419,6 @@ struct WorkgroupLanes {
     }
 };
 
-class CpuGridPool {
-public:
-    uint32_t worker_count() const noexcept { return num_workers_; }
-
-    void run_slices(uint32_t num_slices, const std::function<void(uint32_t)>& fn) {
-        if (num_slices <= 1) {
-            if (num_slices == 1) fn(0);
-            return;
-        }
-        ensure_started();
-        std::unique_lock<std::mutex> lock(run_mu_);
-        {
-            std::lock_guard<std::mutex> qlock(mu_);
-            task_fn_ = &fn;
-            next_slice_.store(1, std::memory_order_relaxed);
-            total_slices_ = num_slices;
-            pending_ = num_slices - 1;
-            ++epoch_;
-        }
-        cv_.notify_all();
-        // Main thread runs slice 0 immediately.
-        fn(0);
-        // Help drain remaining slices if workers haven't picked them all up.
-        for (;;) {
-            uint32_t idx = next_slice_.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= num_slices) break;
-            fn(idx);
-            std::lock_guard<std::mutex> qlock(mu_);
-            if (--pending_ == 0) done_cv_.notify_one();
-        }
-        std::unique_lock<std::mutex> qlock(mu_);
-        done_cv_.wait(qlock, [&] { return pending_ == 0; });
-        task_fn_ = nullptr;
-    }
-
-    ~CpuGridPool() {
-        {
-            std::lock_guard<std::mutex> qlock(mu_);
-            stop_ = true;
-            ++epoch_;
-        }
-        cv_.notify_all();
-        for (auto& t : threads_) {
-            if (t.joinable()) t.join();
-        }
-    }
-
-private:
-    void ensure_started() {
-        std::call_once(start_once_, [&] {
-            uint32_t hw = std::thread::hardware_concurrency();
-            num_workers_ = std::min<uint32_t>(8u, std::max<uint32_t>(1u, hw));
-            for (uint32_t i = 1; i < num_workers_; ++i) {
-                threads_.emplace_back([this] { worker_loop(); });
-            }
-        });
-    }
-
-    void worker_loop() {
-        uint64_t seen = 0;
-        for (;;) {
-            const std::function<void(uint32_t)>* fn = nullptr;
-            uint32_t total = 0;
-            {
-                std::unique_lock<std::mutex> qlock(mu_);
-                cv_.wait(qlock, [&] { return stop_ || epoch_ != seen; });
-                if (stop_) return;
-                seen = epoch_;
-                fn = task_fn_;
-                total = total_slices_;
-            }
-            if (!fn) continue;
-            for (;;) {
-                uint32_t idx = next_slice_.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= total) break;
-                (*fn)(idx);
-                std::lock_guard<std::mutex> qlock(mu_);
-                if (--pending_ == 0) done_cv_.notify_one();
-            }
-        }
-    }
-
-    std::once_flag start_once_;
-    uint32_t num_workers_ = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
-    std::mutex run_mu_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::condition_variable done_cv_;
-    std::vector<std::thread> threads_;
-    const std::function<void(uint32_t)>* task_fn_ = nullptr;
-    std::atomic<uint32_t> next_slice_{0};
-    uint32_t total_slices_ = 0;
-    uint32_t pending_ = 0;
-    uint64_t epoch_ = 0;
-    bool stop_ = false;
-};
-
-CpuGridPool& cpu_grid_pool() {
-    static CpuGridPool pool;
-    return pool;
-}
-
 } // namespace
 
 const brass::codegen::KernelFunction& CompiledKernel::cpu_point_fn() const {
@@ -759,7 +658,9 @@ bool CompiledKernel::dispatch_cpu(
         if (can_parallel) {
             for (const auto& p : params) {
                 if (p.role == ParamRole::Store && p.access != AccessMode::Read) {
-                    if (p.access != AccessMode::Write || p.grid_cover_dim == 0) {
+                    const bool write_grid = (p.access == AccessMode::Write && p.grid_cover_dim > 0);
+                    const bool atomic_rw = (p.access == AccessMode::ReadWrite && p.atomic_only_writes);
+                    if (!write_grid && !atomic_rw) {
                         can_parallel = false;
                         break;
                     }
@@ -767,8 +668,8 @@ bool CompiledKernel::dispatch_cpu(
             }
         }
 
-        CpuGridPool& pool = cpu_grid_pool();
-        const uint32_t workers = can_parallel ? pool.worker_count() : 1u;
+        const uint32_t pool_workers = std::max<uint32_t>(1u, brass::runtime::ParallelRuntime::instance().get_num_workers());
+        const uint32_t workers = can_parallel ? pool_workers : 1u;
         const uint32_t lanes = std::max(1u, cpu_grid_lanes());
         if (workers > 1u) {
             int axis = -1;
@@ -777,21 +678,23 @@ bool CompiledKernel::dispatch_cpu(
             else if (gh >= static_cast<int32_t>(workers)) { axis = 1; axis_len = gh; }
             else if (gw >= static_cast<int32_t>(workers * lanes)) { axis = 0; axis_len = gw; }
             if (axis >= 0) {
-                const uint32_t slices = workers;
+                const int64_t units = (axis == 0)
+                    ? static_cast<int64_t>((gw + static_cast<int32_t>(lanes) - 1) / static_cast<int32_t>(lanes))
+                    : static_cast<int64_t>(axis_len);
+                const uint64_t grain = std::max<uint64_t>(1u, static_cast<uint64_t>(units) / workers);
                 const size_t scratch_words = (std::max<size_t>(return_byte_size, 8) * lanes + 7) / 8;
-                pool.run_slices(slices, [&](uint32_t s) {
+                brass::codegen::parallel_for(0, units, [&](int64_t c0, int64_t c1) {
                     int32_t x0 = 0, x1 = gw, y0 = 0, y1 = gh, z0 = 0, z1 = gd;
                     if (axis == 2) {
-                        z0 = static_cast<int32_t>((int64_t(axis_len) * s) / slices);
-                        z1 = static_cast<int32_t>((int64_t(axis_len) * (s + 1)) / slices);
+                        z0 = static_cast<int32_t>(c0);
+                        z1 = static_cast<int32_t>(c1);
                     } else if (axis == 1) {
-                        y0 = static_cast<int32_t>((int64_t(axis_len) * s) / slices);
-                        y1 = static_cast<int32_t>((int64_t(axis_len) * (s + 1)) / slices);
+                        y0 = static_cast<int32_t>(c0);
+                        y1 = static_cast<int32_t>(c1);
                     } else {
                         const int32_t step = static_cast<int32_t>(lanes);
-                        const int32_t blocks = (gw + step - 1) / step;
-                        x0 = static_cast<int32_t>((int64_t(blocks) * s) / slices) * step;
-                        x1 = std::min(gw, static_cast<int32_t>((int64_t(blocks) * (s + 1)) / slices) * step);
+                        x0 = static_cast<int32_t>(c0) * step;
+                        x1 = std::min(gw, static_cast<int32_t>(c1) * step);
                     }
                     if (x0 >= x1 || y0 >= y1 || z0 >= z1) return;
                     const int32_t shape14[14] = {gw, gh, gd, has_out, lx, ly, lz, x0, x1, y0, y1, z0, z1, 1};
@@ -802,7 +705,7 @@ bool CompiledKernel::dispatch_cpu(
                         ret_ptr = local_scratch.data();
                     }
                     fn_ptr(slots.data(), shape14, ret_ptr);
-                });
+                }, grain);
                 return true;
             }
         }

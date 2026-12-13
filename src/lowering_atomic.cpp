@@ -46,19 +46,12 @@ brass::Value* atomic_combine(brass::Builder& sb, const std::string& op, bool is_
 
 namespace {
 
-brass::Value* cpu_atomic_op(Ops& b, brass::Type mt, bool is_u, bool is_f, brass::Value* base_ptr,
+brass::Value* cpu_atomic_op(Ops& b, brass::Type mt, bool is_u, bool /*is_f*/, brass::Value* base_ptr,
                             brass::Value* index64, uint8_t scale, const std::string& op,
                             const std::vector<ValueList>& args, const Ops::Bound* bound = nullptr) {
     brass::Value* val = (op == "atomic_cas") ? args[1][0] : args[0][0];
     brass::Value* cmp = (op == "atomic_cas") ? args[0][0] : nullptr;
-    if (cmp && b.vector_mode() && Ops::is_varying(cmp)) {
-        throw VectorUnsupported("varying atomic_cas");
-    }
-    brass::Builder& sb = b.builder();
-    return b.build_atomic_rmw(mt, base_ptr, index64, scale, val, bound,
-                              [&](brass::Value* cur, brass::Value* v) -> brass::Value* {
-                                  return atomic_combine(sb, op, is_u, is_f, cur, v, cmp);
-                              });
+    return b.build_atomic_rmw(Ops::parse_atomic_op(op), mt, is_u, base_ptr, index64, scale, val, cmp, bound);
 }
 
 } // namespace

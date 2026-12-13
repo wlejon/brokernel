@@ -423,6 +423,9 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                                          ? lower_expr(e->args[dim + 1].get())
                                          : ValueList{};
                     brass::Value* lin = compute_linear_index(dim, x[0], y[0], z[0]);
+                    if (auto it = store_param.find(base[0]); it != store_param.end() && it->second < store_atomic_access.size()) {
+                        store_atomic_access[it->second] = 1;
+                    }
                     base = store_access(base, dim, x[0], y[0], z[0]);
                     if (is_gpu) {
                         uint32_t esz = elem_t.scalar_size_bytes();
@@ -477,19 +480,12 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                         brass::Value* idx64 = (lin->type() == brass::Type::i64()) ? lin : b.build_sext_i64(lin);
                         const Ops::Bound bound_v{idx64, base.size() > 1 ? base[1] : nullptr};
                         const Ops::Bound* bound = bound_v.count ? &bound_v : nullptr;
-                        brass::Builder& sb = b.builder();
                         const bool is_u = elem_t.is_u32();
-                        const bool is_f = elem_t.is_f32();
                         brass::Value* rmw_val = (m == "atomic_cas") ? val2[0] : val[0];
                         brass::Value* cmp_val = (m == "atomic_cas") ? val[0] : nullptr;
-                        if (cmp_val && b.vector_mode() && Ops::is_varying(cmp_val)) {
-                            throw VectorUnsupported("varying atomic_cas");
-                        }
                         brass::Value* old_v = b.build_atomic_rmw(
-                            mt, base[0], idx64, static_cast<uint8_t>(mt.size_in_bytes()), rmw_val, bound,
-                            [&](brass::Value* cur, brass::Value* v) -> brass::Value* {
-                                return atomic_combine(sb, m, is_u, is_f, cur, v, cmp_val);
-                            });
+                            Ops::parse_atomic_op(m), mt, is_u, base[0], idx64,
+                            static_cast<uint8_t>(mt.size_in_bytes()), rmw_val, cmp_val, bound);
                         return {old_v};
                     }
                 }

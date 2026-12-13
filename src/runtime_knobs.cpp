@@ -120,7 +120,7 @@ bool CompiledKernel::set_knobs(const std::unordered_map<std::string, ConstValue>
         }
         if (!matched) return false;
     }
-    runtime_knob_storage->bytes.swap(staged);
+    std::memcpy(runtime_knob_storage->bytes.data(), staged.data(), staged.size());
     runtime_knob_storage->generation.fetch_add(1, std::memory_order_release);
     return true;
 }
@@ -148,7 +148,7 @@ void CompiledKernel::adopt_knob_values(const CompiledKernel& from) const {
         }
     }
     if (!changed) return;
-    runtime_knob_storage->bytes.swap(staged);
+    std::memcpy(runtime_knob_storage->bytes.data(), staged.data(), staged.size());
     runtime_knob_storage->generation.fetch_add(1, std::memory_order_release);
 }
 
@@ -181,6 +181,12 @@ ValueList MirBodyLowerer::lower_runtime_knob(const Expr* e) {
     for (ScalarKind sk : kinds) {
         brass::Type mt = to_mir_scalar_type(sk);
         brass::Value* v = rb.build_load(mt, cpu_knobs_ptr, static_cast<int32_t>(off));
+        if (v && v->is_instruction()) {
+            if (brass::Instruction* inst = v->defining_instruction()) {
+                inst->set_alias_class(1);
+                inst->set_non_trapping_load(true);
+            }
+        }
         if (sk == ScalarKind::Bool && b.vector_mode()) {
             v = rb.build_ne(v, rb.build_iconst_i32(0));
         }

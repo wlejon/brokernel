@@ -62,13 +62,16 @@ void install_cpu_build(const CompiledKernel& k, CompiledKernel::CpuBuild& cpu, C
         if (diags.has_errors()) b.error = diags.format_all();
     };
 
-    if (!k.uses_barriers_or_shared && !k.uses_grid_coords && !k.uses_telemetry && k.runtime_knobs.empty() &&
+    if (!k.uses_barriers_or_shared && !k.uses_grid_coords && !k.uses_telemetry &&
         !k.checks_compiled && !k.trap_non_finite_compiled && !k.probes_compiled) {
-        cpu.lower_direct_mir = [src](std::shared_ptr<const brass::Module>& out_mod, std::string& out_entry,
-                                     std::string& out_err) {
+        const void* knobs_ptr = k.runtime_knob_data();
+        auto knobs_keepalive = k.runtime_knob_storage;
+        cpu.lower_direct_mir = [src, knobs_ptr, knobs_keepalive = std::move(knobs_keepalive)](
+                                   std::shared_ptr<const brass::Module>& out_mod, std::string& out_entry,
+                                   std::string& out_err) {
             auto s = src(out_err);
             if (!s) return;
-            lower_kernel_direct_cpu_mir(*s->checked, *s->fn, out_mod, out_entry, &out_err);
+            lower_kernel_direct_cpu_mir(*s->checked, *s->fn, out_mod, out_entry, &out_err, knobs_ptr);
         };
     }
 

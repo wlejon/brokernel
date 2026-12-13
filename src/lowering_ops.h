@@ -179,18 +179,23 @@ public:
         brass::Value* index;
         brass::Value* count;
     };
-    brass::Value* build_load(brass::Type t, brass::Value* base, int32_t offset);
+    enum class AtomicOp { Add, Min, Max, Exchange, Or, And, Xor, Cas };
+    static AtomicOp parse_atomic_op(std::string_view name);
+
+    brass::Value* build_load(brass::Type t, brass::Value* base, int32_t offset,
+                             uint16_t alias_class = 0, bool non_trapping = false);
     brass::Value* build_load_indexed(brass::Type t, brass::Value* base, brass::Value* index, uint8_t scale,
-                                     int32_t offset = 0, const Bound* bound = nullptr);
+                                     int32_t offset = 0, const Bound* bound = nullptr, uint16_t alias_class = 0);
     void build_store_indexed(brass::Type t, brass::Value* base, brass::Value* index, uint8_t scale,
-                             int32_t offset, brass::Value* val, const Bound* bound = nullptr);
+                             int32_t offset, brass::Value* val, const Bound* bound = nullptr,
+                             uint16_t alias_class = 0);
     void build_store_indexed(brass::Type t, brass::Value* base, brass::Value* index, uint8_t scale,
                              brass::Value* val) {
         build_store_indexed(t, base, index, scale, 0, val);
     }
-    brass::Value* build_atomic_rmw(brass::Type t, brass::Value* base, brass::Value* index, uint8_t scale,
-                                   brass::Value* val, const Bound* bound,
-                                   const std::function<brass::Value*(brass::Value*, brass::Value*)>& scalar_op);
+    brass::Value* build_atomic_rmw(AtomicOp op, brass::Type t, bool is_unsigned,
+                                   brass::Value* base, brass::Value* index, uint8_t scale,
+                                   brass::Value* val, brass::Value* cmp, const Bound* bound);
 
     // Calls take uniform arguments only.
     brass::Value* build_call(std::string_view callee, brass::Type ret) { return b_.build_call(callee, ret); }
@@ -229,9 +234,12 @@ private:
     // The lane-by-lane forms (also the bounded path of a contiguous access
     // whose group runs past its store).
     brass::Value* load_lanes(brass::Type t, brass::Value* base, brass::Value* index, uint8_t scale,
-                             int32_t offset, const Bound* bound);
+                             int32_t offset, const Bound* bound, uint16_t alias_class);
     void store_lanes(brass::Type t, brass::Value* base, brass::Value* index, uint8_t scale, int32_t offset,
-                     brass::Value* val, const Bound* bound);
+                     brass::Value* val, const Bound* bound, uint16_t alias_class);
+    brass::Value* emit_scalar_atomic(AtomicOp op, brass::Type t, bool is_unsigned,
+                                     brass::Value* base, brass::Value* index, uint8_t scale,
+                                     brass::Value* val, brass::Value* cmp);
 
     enum class Cmp { eq, ne, lt, le, gt, ge };
     brass::Value* compare(Cmp c, bool is_unsigned, brass::Value* a, brass::Value* d);

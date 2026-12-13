@@ -33,12 +33,12 @@ using brass::cache::KeyBuilder;
 
 // The key schemas: a change to what a key holds, or to what an entry's blobs
 // hold (detail::kEntryFormat), is a new domain or format, never a misread.
-constexpr std::string_view kBaseDomain = "brokernel.compile-base/1";
+constexpr std::string_view kBaseDomain = "brokernel.compile-base/2";
 constexpr std::string_view kReadsDomain = "brokernel.compile-reads/1";
 constexpr std::string_view kEntryDomain = "brokernel.compile/4";
 // The lists of module requests kept for one source (the oldest dropped).
 constexpr size_t kMaxReadLists = 8;
-constexpr std::string_view kCpuDomain = "brokernel.cpu/3";
+constexpr std::string_view kCpuDomain = "brokernel.cpu/4";
 constexpr std::string_view kCpuMetaDomain = "brokernel.cpu-meta/1";
 constexpr const char* kUndecodable = "the entry does not decode";
 
@@ -96,7 +96,7 @@ CacheKey base_key(const ActiveCache& c, std::string_view source, const std::stri
     detail::ByteWriter w(options);
     detail::encode_options(opts, w);
     return KeyBuilder(kBaseDomain)
-        .add_brass_codegen()
+        .add_brass_gpu_codegen()
         .add_u64("brokernel.format", detail::kEntryFormat)
         .add("brokernel.version", version())
         .add("brokernel.build", c.build)
@@ -119,6 +119,7 @@ bool storable(const brass::codegen::KernelOptions& o) {
 CacheKey cpu_key(const CacheKey& entry, std::string_view records, size_t index, const CompiledKernel& k,
                  const brass::codegen::KernelOptions& o) {
     return KeyBuilder(kCpuDomain)
+        .add_brass_codegen()
         .add_key("entry", entry)
         .add("modules", records)
         .add_u64("kernel.index", index)

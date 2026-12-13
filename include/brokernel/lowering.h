@@ -38,6 +38,7 @@ struct KernelParamInfo {
     // bounded: outside the store a read is zero and a write does nothing.
     // 0 when no access is at the cells.
     uint32_t grid_cover_dim = 0;
+    bool atomic_only_writes = false;   // ReadWrite store touched only via atomic_* methods
     uint32_t push_constant_offset = 0; // Byte offset in Vulkan push-constant block
     uint32_t push_constant_size = 0;   // Byte size in Vulkan push-constant block
     uint32_t descriptor_set = 0;       // For Image / Sampler
@@ -101,6 +102,7 @@ bool lower_kernel_direct_cpu_mir(
     const CheckedFunction& fn,
     std::shared_ptr<const brass::Module>& out_mod,
     std::string& out_entry,
-    std::string* err = nullptr);
+    std::string* err = nullptr,
+    const void* runtime_knobs_ptr = nullptr);
 
 } // namespace brokernel

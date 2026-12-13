@@ -4,6 +4,8 @@
 #include "compile_internal.h"
 
 #include <brass/target/host_cpu.hpp>
+#include <brass/target/msl_target.hpp>
+#include <brass/target/ptx_target.hpp>
 
 #include <algorithm>
 
@@ -178,10 +180,21 @@ const std::string& CompiledKernel::ensure_ptx(std::string* err) const {
     std::lock_guard<std::mutex> lock(gpu_cache_->mu);
     if (!gpu_cache_->ptx_tried) {
         gpu_cache_->ptx_tried = true;
-        if (build_ptx_variant) {
-            gpu_cache_->ptx_cached = build_ptx_variant(&gpu_cache_->ptx_error);
-        } else {
-            gpu_cache_->ptx_error = "kernel '" + name + "' has no PTX builder";
+        if (gpu_mir_module_ && !gpu_mir_entry_.empty()) {
+            if (const brass::Function* gfn = gpu_mir_module_->get_function(gpu_mir_entry_)) {
+                try {
+                    gpu_cache_->ptx_cached = brass::target::PtxTarget::emit_function(*gfn);
+                } catch (const std::exception& ex) {
+                    gpu_cache_->ptx_error = ex.what();
+                }
+            }
+        }
+        if (gpu_cache_->ptx_cached.empty()) {
+            if (build_ptx_variant) {
+                gpu_cache_->ptx_cached = build_ptx_variant(&gpu_cache_->ptx_error);
+            } else if (gpu_cache_->ptx_error.empty()) {
+                gpu_cache_->ptx_error = "kernel '" + name + "' has no PTX builder";
+            }
         }
     }
     if (gpu_cache_->ptx_cached.empty() && err) {
@@ -206,10 +219,30 @@ const MslArtifact& CompiledKernel::ensure_msl(std::string* err) const {
         if (!msl.empty()) {
             gpu_cache_->msl_cached = MslArtifact{
                 msl, msl_entry, msl_num_buffers, msl_scalar_params_bytes, msl_scalar_param_offsets};
-        } else if (build_msl_variant) {
-            gpu_cache_->msl_cached = build_msl_variant(&gpu_cache_->msl_error);
         } else {
-            gpu_cache_->msl_error = "kernel '" + name + "' has no MSL builder";
+            if (gpu_mir_module_ && !gpu_mir_entry_.empty()) {
+                if (const brass::Function* gfn = gpu_mir_module_->get_function(gpu_mir_entry_)) {
+                    try {
+                        brass::target::MslOptions mopts;
+                        mopts.workgroup_x = std::max(1u, local_size[0]);
+                        mopts.workgroup_y = std::max(1u, local_size[1]);
+                        mopts.workgroup_z = std::max(1u, local_size[2]);
+                        brass::target::MslKernel mk = brass::target::MslTarget::compile(*gfn, mopts);
+                        gpu_cache_->msl_cached = MslArtifact{
+                            std::move(mk.source), std::move(mk.entry_name),
+                            mk.num_buffers, mk.scalar_params_bytes, std::move(mk.scalar_param_offsets)};
+                    } catch (const std::exception& ex) {
+                        gpu_cache_->msl_error = ex.what();
+                    }
+                }
+            }
+            if (gpu_cache_->msl_cached.source.empty()) {
+                if (build_msl_variant) {
+                    gpu_cache_->msl_cached = build_msl_variant(&gpu_cache_->msl_error);
+                } else if (gpu_cache_->msl_error.empty()) {
+                    gpu_cache_->msl_error = "kernel '" + name + "' has no MSL builder";
+                }
+            }
         }
     }
     if (gpu_cache_->msl_cached.source.empty() && err) {

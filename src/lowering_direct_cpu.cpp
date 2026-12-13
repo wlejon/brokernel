@@ -97,7 +97,8 @@ bool lower_kernel_direct_cpu_mir(
     const CheckedFunction& fn,
     std::shared_ptr<const brass::Module>& out_mod,
     std::string& out_entry,
-    std::string* err) {
+    std::string* err,
+    const void* runtime_knobs_ptr) {
     out_mod.reset();
     out_entry.clear();
 
@@ -189,6 +190,13 @@ bool lower_kernel_direct_cpu_mir(
     lowerer.nwg_y = b.build_iconst_i32(1);
     lowerer.nwg_z = b.build_iconst_i32(1);
     lowerer.cell_coords_in_grid = false;
+    if (!mod.runtime_knobs.empty()) {
+        if (!runtime_knobs_ptr) {
+            if (err) *err = "direct CPU MIR requires runtime_knobs_ptr for @knob kernels";
+            return false;
+        }
+        lowerer.cpu_knobs_ptr = b.build_iconst_i64(reinterpret_cast<int64_t>(runtime_knobs_ptr));
+    }
     lowerer.grid_cover.assign(fn.params.size(), 0);
     lowerer.collect_dyn_indexed_vars(fn.body);
     lowerer.active_return_type = fn.return_type;

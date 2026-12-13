@@ -151,6 +151,10 @@ bool MirBodyLowerer::store_place(const Expr* e, StorePlace& p) {
 
 ValueList MirBodyLowerer::store_place_load(const StorePlace& p) {
     brass::Value* base_ptr = p.store[0];
+    if (auto it = store_param.find(base_ptr); it != store_param.end() && it->second < store_nonatomic_access.size()) {
+        store_nonatomic_access[it->second] = 1;
+    }
+    const uint16_t alias_cls = cpu_store_alias_class(base_ptr);
     const Ops::Bound bound_v{p.linear_idx, p.store.size() > 1 ? p.store[1] : nullptr};
     const Ops::Bound* bound = bound_v.count ? &bound_v : nullptr;
     const bool vec_i32 = b.vector_mode();
@@ -183,7 +187,7 @@ ValueList MirBodyLowerer::store_place_load(const StorePlace& p) {
             byte_idx = offs[i] == 0 ? elem_byte_base
                                     : b.build_add(elem_byte_base, b.build_iconst_i64(static_cast<int64_t>(offs[i])));
         }
-        brass::Value* v = b.build_load_indexed(mt, base_ptr, byte_idx, 1, 0, bound);
+        brass::Value* v = b.build_load_indexed(mt, base_ptr, byte_idx, 1, 0, bound, alias_cls);
         if (kinds[i] == ScalarKind::Bool && b.vector_mode()) v = b.build_ne(v, b.build_iconst_i32(0));
         out.push_back(v);
     }
@@ -192,6 +196,10 @@ ValueList MirBodyLowerer::store_place_load(const StorePlace& p) {
 
 void MirBodyLowerer::store_place_store(const StorePlace& p, const ValueList& value) {
     brass::Value* base_ptr = p.store[0];
+    if (auto it = store_param.find(base_ptr); it != store_param.end() && it->second < store_nonatomic_access.size()) {
+        store_nonatomic_access[it->second] = 1;
+    }
+    const uint16_t alias_cls = cpu_store_alias_class(base_ptr);
     const Ops::Bound bound_v{p.linear_idx, p.store.size() > 1 ? p.store[1] : nullptr};
     const Ops::Bound* bound = bound_v.count ? &bound_v : nullptr;
     const bool vec_i32 = b.vector_mode();
@@ -225,7 +233,7 @@ void MirBodyLowerer::store_place_store(const StorePlace& p, const ValueList& val
         brass::Value* val = (kinds[i] == ScalarKind::Bool && b.vector_mode())
                                 ? b.build_and(value[i], b.build_iconst_i32(1))
                                 : value[i];
-        b.build_store_indexed(mt, base_ptr, byte_idx, 1, 0, val, bound);
+        b.build_store_indexed(mt, base_ptr, byte_idx, 1, 0, val, bound, alias_cls);
     }
     if (mod.trap_non_finite && !p.store.empty()) {
         if (auto it = store_param.find(p.store[0]); it != store_param.end() && it->second < root_fn.params.size()) {
