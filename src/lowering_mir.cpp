@@ -166,8 +166,51 @@ void MirBodyLowerer::lower_branch(brass::Value* cond, const std::function<void()
         return;
     }
     brass::BasicBlock* then_bb = new_block(b, "if_then");
-    brass::BasicBlock* else_bb = new_block(b, "if_else");
     brass::BasicBlock* merge_bb = new_block(b, "if_merge");
+    if (!else_arm) {
+        brass::Instruction* br = b.build_br_if(cond, then_bb, merge_bb);
+        b.position_at_end(then_bb);
+        // var_values already equals vars_before on entry to then_arm.
+        then_arm();
+        brass::BasicBlock* then_end = b.current_block();
+        auto vars_then = std::move(var_values);
+        var_values = std::move(vars_before);
+        // A value varying on one side is varying after the merge: the uniform
+        // side is broadcast at the end of its arm.
+        struct Join { int id; size_t k; brass::Value* phi; brass::Value* then_v; brass::Value* else_v; };
+        std::vector<Join> joins;
+        for (int id : live_ids) {
+            const auto& vt = vars_then.at(id);
+            const auto& ve = var_values.at(id);
+            for (size_t k = 0; k < vt.size() && k < ve.size(); ++k) {
+                if (vt[k] != ve[k]) {
+                    brass::Value* phi = b.add_block_param(merge_bb, Ops::merge_type(vt[k], ve[k]));
+                    joins.push_back({id, k, phi, vt[k], ve[k]});
+                    var_values[id][k] = phi;
+                }
+            }
+        }
+        std::vector<brass::Value*> args;
+        args.reserve(joins.size());
+        b.position_at_end(then_end);
+        for (const Join& j : joins) args.push_back(b.coerce(j.then_v, j.phi->type()));
+        b.build_br(merge_bb, args);
+        if (!joins.empty()) {
+            args.clear();
+            for (const Join& j : joins) {
+                brass::Value* ev = j.else_v;
+                if (ev->type() != j.phi->type()) {
+                    b.builder().position_before(br);
+                    ev = b.coerce(ev, j.phi->type());
+                }
+                args.push_back(ev);
+            }
+            br->false_target().args = std::move(args);
+        }
+        b.position_at_end(merge_bb);
+        return;
+    }
+    brass::BasicBlock* else_bb = new_block(b, "if_else");
     b.build_br_if(cond, then_bb, else_bb);
     b.position_at_end(then_bb);
     // var_values already equals vars_before on entry to then_arm.
@@ -175,23 +218,18 @@ void MirBodyLowerer::lower_branch(brass::Value* cond, const std::function<void()
     brass::BasicBlock* then_end = b.current_block();
     auto vars_then = std::move(var_values);
     b.position_at_end(else_bb);
-    std::unordered_map<int, ValueList> vars_else;
-    brass::BasicBlock* else_end = else_bb;
-    if (else_arm) {
-        var_values = vars_before;
-        else_arm();
-        else_end = b.current_block();
-        vars_else = std::move(var_values);
-    }
+    var_values = vars_before;
+    else_arm();
+    brass::BasicBlock* else_end = b.current_block();
+    auto vars_else = std::move(var_values);
     var_values = std::move(vars_before);
-    const auto& else_map = else_arm ? vars_else : var_values;
     // A value varying on one side is varying after the merge: the uniform
     // side is broadcast at the end of its arm.
     struct Join { int id; size_t k; brass::Value* phi; brass::Value* then_v; brass::Value* else_v; };
     std::vector<Join> joins;
     for (int id : live_ids) {
         const auto& vt = vars_then.at(id);
-        const auto& ve = else_map.at(id);
+        const auto& ve = vars_else.at(id);
         for (size_t k = 0; k < vt.size() && k < ve.size(); ++k) {
             if (vt[k] != ve[k]) {
                 brass::Value* phi = b.add_block_param(merge_bb, Ops::merge_type(vt[k], ve[k]));
