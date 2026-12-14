@@ -7,7 +7,16 @@ MirBodyLowerer::LocScope::LocScope(MirBodyLowerer& l, const SourceSpan& sp)
     if (sp.start.line == 0) return;
     brass::Module* m = bld.current_module();
     if (!m) return;
-    const uint32_t file = sp.file.empty() ? saved.file_id : m->debug_context().get_or_add_file(sp.file);
+    uint32_t file = saved.file_id;
+    if (!sp.file.empty()) {
+        if (sp.file == l.last_loc_file && l.last_loc_file_id != 0) {
+            file = l.last_loc_file_id;
+        } else {
+            file = m->debug_context().get_or_add_file(sp.file);
+            l.last_loc_file = sp.file;
+            l.last_loc_file_id = file;
+        }
+    }
     bld.set_current_loc(brass::DebugLoc(file, sp.start.line, sp.start.column, saved.inlined_at_id));
 }
 

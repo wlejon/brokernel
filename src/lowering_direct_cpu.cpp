@@ -63,7 +63,7 @@ bool to_bronze_mir_scalar(ScalarKind sk, brass::Type& out_type) {
     }
 }
 
-brass::Value* unpack_bronze_scalar_leaf(brass::Builder& b, brass::Value* raw, ScalarKind sk, std::vector<brass::Value*>& out) {
+brass::Value* unpack_bronze_scalar_leaf(brass::Builder& b, brass::Value* raw, ScalarKind sk, detail::ValueList& out) {
     switch (sk) {
         case ScalarKind::F32:
             out.push_back(b.build_fptrunc_f32_f64(raw));

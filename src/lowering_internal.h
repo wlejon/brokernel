@@ -16,7 +16,105 @@
 
 namespace brokernel::detail {
 
-using ValueList = std::vector<brass::Value*>;
+// Inline small-vector for SSA leaf values (4 inline = 32 B, covers scalars and
+// vec2/vec3/vec4 without heap allocation; spills to heap only for larger structs/matrices).
+class ValueList {
+public:
+    static constexpr size_t kInline = 4;
+
+    ValueList() = default;
+    ValueList(std::initializer_list<brass::Value*> il) {
+        reserve(il.size());
+        for (brass::Value* v : il) push_back(v);
+    }
+    ValueList(brass::Value* const* first, brass::Value* const* last) {
+        assign(first, last);
+    }
+    operator std::vector<brass::Value*>() const {
+        return std::vector<brass::Value*>(begin(), end());
+    }
+    explicit ValueList(size_t n, brass::Value* v = nullptr) {
+        if (n <= kInline) {
+            for (size_t i = 0; i < n; ++i) inline_[i] = v;
+            count_ = static_cast<uint32_t>(n);
+        } else {
+            heap_.assign(n, v);
+            count_ = static_cast<uint32_t>(n);
+        }
+    }
+
+    size_t size() const noexcept { return count_; }
+    bool empty() const noexcept { return count_ == 0; }
+    brass::Value** data() noexcept { return count_ <= kInline ? inline_ : heap_.data(); }
+    brass::Value* const* data() const noexcept { return count_ <= kInline ? inline_ : heap_.data(); }
+    brass::Value** begin() noexcept { return data(); }
+    brass::Value** end() noexcept { return data() + count_; }
+    brass::Value* const* begin() const noexcept { return data(); }
+    brass::Value* const* end() const noexcept { return data() + count_; }
+    brass::Value*& operator[](size_t i) noexcept { return data()[i]; }
+    brass::Value* operator[](size_t i) const noexcept { return data()[i]; }
+    brass::Value*& front() noexcept { return data()[0]; }
+    brass::Value* front() const noexcept { return data()[0]; }
+    brass::Value*& back() noexcept { return data()[count_ - 1]; }
+    brass::Value* back() const noexcept { return data()[count_ - 1]; }
+
+    void push_back(brass::Value* v) {
+        if (count_ < kInline) {
+            inline_[count_++] = v;
+        } else {
+            if (count_ == kInline) {
+                heap_.reserve(8);
+                heap_.assign(inline_, inline_ + kInline);
+            }
+            heap_.push_back(v);
+            ++count_;
+        }
+    }
+
+    void reserve(size_t n) {
+        if (n > kInline) heap_.reserve(n);
+    }
+
+    void resize(size_t n, brass::Value* v = nullptr) {
+        if (n <= kInline) {
+            if (count_ > kInline) {
+                for (size_t i = 0; i < n; ++i) inline_[i] = heap_[i];
+                heap_.clear();
+            } else {
+                for (size_t i = count_; i < n; ++i) inline_[i] = v;
+            }
+            count_ = static_cast<uint32_t>(n);
+        } else {
+            if (count_ <= kInline) heap_.assign(inline_, inline_ + count_);
+            heap_.resize(n, v);
+            count_ = static_cast<uint32_t>(n);
+        }
+    }
+
+    void clear() noexcept {
+        count_ = 0;
+        heap_.clear();
+    }
+
+    void assign(brass::Value* const* first, brass::Value* const* last) {
+        clear();
+        const size_t n = static_cast<size_t>(last - first);
+        reserve(n);
+        for (size_t i = 0; i < n; ++i) push_back(first[i]);
+    }
+
+    template <typename It>
+    void insert(brass::Value** pos, It first, It last) {
+        // Only used as insert(end(), first, last) in lowering.
+        (void)pos;
+        for (; first != last; ++first) push_back(*first);
+    }
+
+private:
+    brass::Value* inline_[kInline]{};
+    std::vector<brass::Value*> heap_;
+    uint32_t count_ = 0;
+};
 
 brass::Type to_mir_scalar_type(ScalarKind sk);
 uint32_t swizzle_index(char c);
@@ -114,6 +212,18 @@ struct MirBodyLowerer {
     std::unordered_map<int, ValueList> var_values;
     std::vector<std::unordered_map<std::string, int>> scopes;
     std::vector<LoopLoweringCtx> loop_stack;
+
+    // Cached per-callee AST scans (computed once per CheckedFunction* per compile).
+    struct CalleeScanCache {
+        std::set<std::string> assigned;
+        std::set<std::string> dyn_vars;
+    };
+    std::unordered_map<const CheckedFunction*, CalleeScanCache> callee_scan_cache;
+    const CalleeScanCache& scan_callee(const CheckedFunction& callee);
+
+    // Cached last debug file lookup for LocScope.
+    std::string last_loc_file;
+    uint32_t last_loc_file_id = 0;
 
     int has_returned_var_id = -1;
     int ret_val_var_id = -1;

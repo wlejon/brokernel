@@ -24,27 +24,40 @@ uint64_t code_hash(const CompiledKernel& ck) {
 
 std::vector<CompiledKernel::FunctionCost> function_costs(const brass::Function& fn, const brass::DebugContext& dc,
                                                          const std::string& entry) {
+    // Aggregate instruction counts per unique inlined_at_id first (O(N) integer
+    // increments), then walk each unique scope chain once instead of per inst.
+    std::vector<uint32_t> scope_counts;
+    for (const brass::BasicBlock* bb : fn.blocks()) {
+        for (const brass::Instruction* inst : *bb) {
+            const uint32_t id = inst->loc().inlined_at_id;
+            if (id >= scope_counts.size()) scope_counts.resize(static_cast<size_t>(id) + 1, 0);
+            ++scope_counts[id];
+        }
+    }
     std::unordered_map<std::string, CompiledKernel::FunctionCost> by;
     auto at = [&](const std::string& n) -> CompiledKernel::FunctionCost& {
         auto& c = by[n];
-        c.name = n;
+        if (c.name.empty()) c.name = n;
         return c;
     };
-    std::vector<std::string> chain;
-    for (const brass::BasicBlock* bb : fn.blocks()) {
-        for (const brass::Instruction* inst : *bb) {
-            chain.clear();
-            for (uint32_t id = inst->loc().inlined_at_id; id != 0;) {
-                const brass::InlinedScope* s = dc.get_inlined_scope(id);
-                if (!s) break;
-                chain.push_back(s->callee_name);
-                id = s->parent_inlined_at_id;
-            }
-            chain.push_back(entry);
-            at(chain.front()).self += 1;
-            // A function counts once however often it recurs up the chain.
-            for (size_t i = 0; i < chain.size(); ++i) {
-                if (std::find(chain.begin(), chain.begin() + i, chain[i]) == chain.begin() + i) at(chain[i]).total += 1;
+    std::vector<std::string_view> chain;
+    for (uint32_t id0 = 0; id0 < scope_counts.size(); ++id0) {
+        const uint32_t cnt = scope_counts[id0];
+        if (cnt == 0) continue;
+        chain.clear();
+        for (uint32_t id = id0; id != 0;) {
+            const brass::InlinedScope* s = dc.get_inlined_scope(id);
+            if (!s) break;
+            chain.push_back(s->callee_name);
+            id = s->parent_inlined_at_id;
+        }
+        chain.push_back(entry);
+        at(std::string(chain.front())).self += cnt;
+        // A function counts once however often it recurs up the chain.
+        for (size_t i = 0; i < chain.size(); ++i) {
+            if (std::find(chain.begin(), chain.begin() + static_cast<std::ptrdiff_t>(i), chain[i]) ==
+                chain.begin() + static_cast<std::ptrdiff_t>(i)) {
+                at(std::string(chain[i])).total += cnt;
             }
         }
     }

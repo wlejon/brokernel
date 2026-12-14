@@ -73,6 +73,22 @@ bool MirBodyLowerer::resolve_var_leaf_slice(const Expr* e, int& out_var_id, size
     return false;
 }
 
+const MirBodyLowerer::CalleeScanCache& MirBodyLowerer::scan_callee(const CheckedFunction& callee) {
+    auto it = callee_scan_cache.find(&callee);
+    if (it != callee_scan_cache.end()) return it->second;
+    CalleeScanCache c;
+    for (const auto& st : callee.body) collect_assigned_names(st.get(), c.assigned);
+    if (!b.vector_mode()) {
+        auto saved = std::move(dyn_indexed_vars);
+        dyn_indexed_vars.clear();
+        collect_dyn_indexed_vars(callee.body);
+        c.dyn_vars = std::move(dyn_indexed_vars);
+        dyn_indexed_vars = std::move(saved);
+    }
+    auto [ins, _] = callee_scan_cache.emplace(&callee, std::move(c));
+    return ins->second;
+}
+
 ValueList MirBodyLowerer::lower_inlined_call(
     const CheckedFunction& callee,
     const std::vector<ValueList>& arg_vals,
@@ -86,12 +102,15 @@ ValueList MirBodyLowerer::lower_inlined_call(
     auto saved_dyn_vars = std::move(dyn_indexed_vars);
     auto saved_scopes = std::move(scopes);
     auto saved_loops = std::move(loop_stack);
+    // Isolate callee locals from caller locals so lower_branch/lower_loop only
+    // snapshot the callee's own variables, not every enclosing caller's.
+    auto saved_vars = std::move(var_values);
+    var_values.clear();
     scopes.clear();
     loop_stack.clear();
-    dyn_indexed_vars.clear();
-    collect_dyn_indexed_vars(callee.body);
-    std::set<std::string> callee_assigned;
-    for (const auto& st : callee.body) collect_assigned_names(st.get(), callee_assigned);
+    const CalleeScanCache& cscan = scan_callee(callee);
+    dyn_indexed_vars = cscan.dyn_vars;
+    const std::set<std::string>& callee_assigned = cscan.assigned;
     push_scope();
     brass::Builder& bld = kb.builder();
     const brass::DebugLoc saved_loc = bld.current_loc();
@@ -152,29 +171,33 @@ ValueList MirBodyLowerer::lower_inlined_call(
         profile_add(prof_slot, prof_parent, prof_start);
         profile_active = prof_parent;
     }
-    // Commit &mut ref parameter updates back to caller SSA leaves (LocalPlace
-    // aliases already mutated caller storage in place!).
+    // Capture &mut ref updates before tearing down callee's var_values/local_places,
+    // then restore caller's var_values and commit writebacks into it.
+    std::vector<std::pair<RefBinding, ValueList>> pending_writebacks;
+    pending_writebacks.reserve(writebacks.size());
     for (const Writeback& wb : writebacks) {
         if (wb.ref.caller_var_id < 0) continue;
-        auto cit = var_values.find(wb.ref.caller_var_id);
-        if (cit == var_values.end()) continue;
         ValueList updated;
         if (auto lpit = local_places.find(wb.param_id); lpit != local_places.end()) {
             updated = local_load(nullptr, lpit->second);
         } else if (auto pit = var_values.find(wb.param_id); pit != var_values.end()) {
             updated = pit->second;
         }
-        for (size_t k = 0; k < wb.ref.leaf_count && k < updated.size() && (wb.ref.leaf_offset + k) < cit->second.size(); ++k) {
-            cit->second[wb.ref.leaf_offset + k] = updated[k];
-        }
+        pending_writebacks.emplace_back(wb.ref, std::move(updated));
     }
     ValueList result;
     if (ret_val_var_id >= 0) {
-        result = var_values[ret_val_var_id];
+        result = std::move(var_values[ret_val_var_id]);
     }
     pop_scope();
-    var_values.erase(has_returned_var_id);
-    if (ret_val_var_id >= 0) var_values.erase(ret_val_var_id);
+    var_values = std::move(saved_vars);
+    for (const auto& [ref, updated] : pending_writebacks) {
+        auto cit = var_values.find(ref.caller_var_id);
+        if (cit == var_values.end()) continue;
+        for (size_t k = 0; k < ref.leaf_count && k < updated.size() && (ref.leaf_offset + k) < cit->second.size(); ++k) {
+            cit->second[ref.leaf_offset + k] = updated[k];
+        }
+    }
     scopes = std::move(saved_scopes);
     loop_stack = std::move(saved_loops);
     dyn_indexed_vars = std::move(saved_dyn_vars);
@@ -190,8 +213,7 @@ ValueList MirBodyLowerer::lower_call_expr(const Expr* e) {
     const std::string& n = e->name;
     // 1. User / stdlib function call (inlined)
     if (const CheckedFunction* callee = mod.find_function(n)) {
-        std::set<std::string> callee_assigned;
-        for (const auto& st : callee->body) collect_assigned_names(st.get(), callee_assigned);
+        const std::set<std::string>& callee_assigned = scan_callee(*callee).assigned;
         std::vector<ValueList> arg_vals;
         std::vector<std::optional<BlockPlace>> arg_places;
         std::vector<std::optional<LocalPlace>> arg_local_places;
