@@ -28,25 +28,15 @@ void CheckedParam::record_stencil_offset(int32_t dx, int32_t dy, int32_t dz) {
     inferred_radius = std::max({inferred_radius, ax, ay, az});
 }
 
-const CheckedFunction* CheckedModule::find_function(std::string_view name) const noexcept {
-    // Lazily maintain an O(1) lookup index, automatically rebuilt if `functions`
-    // grows or reallocates. Its own name wins over an imported source_name.
-    if (fn_index_size_ != functions.size() || fn_index_base_ != functions.data()) {
-        fn_index_.clear();
-        fn_index_.reserve(functions.size() * 2 + 8);
-        for (size_t i = 0; i < functions.size(); ++i) {
-            if (!functions[i].source_name.empty()) {
-                fn_index_.try_emplace(functions[i].source_name, i);
-            }
-        }
-        for (size_t i = 0; i < functions.size(); ++i) {
-            fn_index_[functions[i].name] = i;
-        }
-        fn_index_size_ = functions.size();
-        fn_index_base_ = functions.data();
+void CheckedModule::rebuild_fn_index() const noexcept {
+    fn_index_.clear();
+    fn_index_.reserve(functions.size() * 2 + 8);
+    for (size_t i = 0; i < functions.size(); ++i) {
+        if (!functions[i].source_name.empty()) fn_index_.try_emplace(functions[i].source_name, i);
     }
-    auto it = fn_index_.find(name);
-    return it == fn_index_.end() ? nullptr : &functions[it->second];
+    for (size_t i = 0; i < functions.size(); ++i) fn_index_[functions[i].name] = i;
+    fn_index_size_ = functions.size();
+    fn_index_base_ = functions.data();
 }
 
 namespace detail {

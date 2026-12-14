@@ -236,9 +236,16 @@ struct CheckedModule {
     std::unordered_map<std::string, size_t> global_index;
     std::vector<CheckedFunction> functions; // Dependency-ordered (callees before callers, plus kernels)
 
-    const CheckedFunction* find_function(std::string_view name) const noexcept;
+    const CheckedFunction* find_function(std::string_view name) const noexcept {
+        if (fn_index_size_ != functions.size() || fn_index_base_ != functions.data()) {
+            rebuild_fn_index();
+        }
+        auto it = fn_index_.find(name);
+        return it == fn_index_.end() ? nullptr : &functions[it->second];
+    }
 
 private:
+    void rebuild_fn_index() const noexcept;
     mutable std::unordered_map<std::string_view, size_t> fn_index_;
     mutable size_t fn_index_size_ = 0;
     mutable const CheckedFunction* fn_index_base_ = nullptr;
