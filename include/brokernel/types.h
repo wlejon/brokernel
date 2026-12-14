@@ -386,9 +386,18 @@ public:
     uint32_t block_field_offset(const StructDef& sdef, std::string_view field, bool std140) const;
 
 private:
+    struct CachedStructLayout {
+        bool valid = false;
+        BlockLayout layout;
+        std::vector<uint32_t> field_offsets;
+    };
+    const CachedStructLayout& cached_struct_layout(uint32_t id, bool std140) const;
+
     std::vector<StructDef> structs_;
     std::vector<NewtypeDef> newtypes_;
     std::vector<EnumDef> enums_;
+    mutable std::vector<CachedStructLayout> layout_cache_std140_;
+    mutable std::vector<CachedStructLayout> layout_cache_std430_;
 };
 
 const char* scalar_name(ScalarKind s) noexcept;

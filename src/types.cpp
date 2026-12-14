@@ -320,6 +320,31 @@ uint32_t round_up(uint32_t v, uint32_t a) { return a ? (v + a - 1) / a * a : v; 
 
 } // namespace
 
+const TypeRegistry::CachedStructLayout& TypeRegistry::cached_struct_layout(uint32_t id, bool std140) const {
+    auto& cache = std140 ? layout_cache_std140_ : layout_cache_std430_;
+    if (cache.size() <= id) cache.resize(static_cast<size_t>(id) + 1);
+    if (!cache[id].valid) {
+        CachedStructLayout entry;
+        entry.valid = true;
+        const StructDef* sdef = find_struct(id);
+        uint32_t offset = 0, align = 4;
+        if (sdef) {
+            entry.field_offsets.reserve(sdef->fields.size());
+            for (const auto& f : sdef->fields) {
+                BlockLayout l = block_layout(f.type, std140);
+                offset = round_up(offset, l.align);
+                entry.field_offsets.push_back(offset);
+                offset += l.size;
+                align = std::max(align, l.align);
+            }
+        }
+        if (std140) align = std::max(align, 16u);
+        entry.layout = {round_up(offset, align), align};
+        cache[id] = std::move(entry);
+    }
+    return cache[id];
+}
+
 TypeRegistry::BlockLayout TypeRegistry::block_layout(const Type& t, bool std140) const {
     if (t.is_scalar()) {
         return t.scalar == ScalarKind::DF32 ? BlockLayout{8, 8} : BlockLayout{4, 4};
@@ -338,17 +363,7 @@ TypeRegistry::BlockLayout TypeRegistry::block_layout(const Type& t, bool std140)
         return {stride * t.dimension, std140 ? std::max(e.align, 16u) : e.align};
     }
     if (t.is_struct()) {
-        const StructDef* sdef = find_struct(t.struct_id);
-        uint32_t offset = 0, align = 4;
-        if (sdef) {
-            for (const auto& f : sdef->fields) {
-                BlockLayout l = block_layout(f.type, std140);
-                offset = round_up(offset, l.align) + l.size;
-                align = std::max(align, l.align);
-            }
-        }
-        if (std140) align = std::max(align, 16u);
-        return {round_up(offset, align), align};
+        return cached_struct_layout(t.struct_id, std140).layout;
     }
     return {4, 4};
 }
@@ -359,6 +374,13 @@ uint32_t TypeRegistry::block_stride(const Type& elem, bool std140) const {
 }
 
 uint32_t TypeRegistry::block_field_offset(const StructDef& sdef, std::string_view field, bool std140) const {
+    const auto& cached = cached_struct_layout(sdef.id, std140);
+    if (cached.field_offsets.size() == sdef.fields.size()) {
+        for (size_t i = 0; i < sdef.fields.size(); ++i) {
+            if (sdef.fields[i].name == field) return cached.field_offsets[i];
+        }
+        return UINT32_MAX;
+    }
     uint32_t offset = 0;
     for (const auto& f : sdef.fields) {
         BlockLayout l = block_layout(f.type, std140);

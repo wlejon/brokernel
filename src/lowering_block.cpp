@@ -880,15 +880,17 @@ bool stmt_has_return(const Stmt* s) {
 int MirBodyLowerer::alloc_var(const std::string& name, ValueList initial_leaves) {
     int id = next_var_id++;
     var_values[id] = std::move(initial_leaves);
-    if (!name.empty() && !scopes.empty()) {
-        scopes.back()[name] = id;
+    if (!name.empty() && !scope_marks.empty()) {
+        scope_bindings.emplace_back(name, id);
     }
     return id;
 }
 int MirBodyLowerer::lookup_var_id(const std::string& name) const {
-    for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
-        auto vit = it->find(name);
-        if (vit != it->end()) return vit->second;
+    const size_t n = name.size();
+    for (size_t i = scope_bindings.size(); i-- > 0;) {
+        if (scope_bindings[i].first.size() == n && scope_bindings[i].first == name) {
+            return scope_bindings[i].second;
+        }
     }
     return -1;
 }

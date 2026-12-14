@@ -170,7 +170,7 @@ bool lower_kernel_direct_cpu_mir(
 
     DiagnosticBag diags;
     detail::MirBodyLowerer lowerer(mod, fn, diags, kb, /*is_gpu=*/false);
-    lowerer.scopes.emplace_back();
+    lowerer.push_scope();
     lowerer.gx = b.build_iconst_i32(0);
     lowerer.gy = b.build_iconst_i32(0);
     lowerer.gz = b.build_iconst_i32(0);

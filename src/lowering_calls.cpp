@@ -100,13 +100,15 @@ ValueList MirBodyLowerer::lower_inlined_call(
     Type saved_ret_type = active_return_type;
     std::string saved_fn_name = active_fn_name;
     auto saved_dyn_vars = std::move(dyn_indexed_vars);
-    auto saved_scopes = std::move(scopes);
+    auto saved_scope_bindings = std::move(scope_bindings);
+    auto saved_scope_marks = std::move(scope_marks);
     auto saved_loops = std::move(loop_stack);
     // Isolate callee locals from caller locals so lower_branch/lower_loop only
     // snapshot the callee's own variables, not every enclosing caller's.
     auto saved_vars = std::move(var_values);
     var_values.clear();
-    scopes.clear();
+    scope_bindings.clear();
+    scope_marks.clear();
     loop_stack.clear();
     const CalleeScanCache& cscan = scan_callee(callee);
     dyn_indexed_vars = cscan.dyn_vars;
@@ -198,7 +200,8 @@ ValueList MirBodyLowerer::lower_inlined_call(
             cit->second[ref.leaf_offset + k] = updated[k];
         }
     }
-    scopes = std::move(saved_scopes);
+    scope_bindings = std::move(saved_scope_bindings);
+    scope_marks = std::move(saved_scope_marks);
     loop_stack = std::move(saved_loops);
     dyn_indexed_vars = std::move(saved_dyn_vars);
     has_returned_var_id = saved_has_ret;

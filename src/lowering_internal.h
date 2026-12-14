@@ -210,7 +210,8 @@ struct MirBodyLowerer {
 
     int next_var_id = 1;
     std::unordered_map<int, ValueList> var_values;
-    std::vector<std::unordered_map<std::string, int>> scopes;
+    std::vector<std::pair<std::string, int>> scope_bindings;
+    std::vector<size_t> scope_marks;
     std::vector<LoopLoweringCtx> loop_stack;
 
     // Cached per-callee AST scans (computed once per CheckedFunction* per compile).
@@ -430,15 +431,21 @@ struct MirBodyLowerer {
           grid_cover(f.params.size(), 0), store_nonatomic_access(f.params.size(), 0),
           store_atomic_access(f.params.size(), 0), active_fn_name(f.name) {}
 
-    void push_scope() { scopes.emplace_back(); }
+    void push_scope() { scope_marks.push_back(scope_bindings.size()); }
     void pop_scope() {
-        for (const auto& [name, id] : scopes.back()) {
+        const size_t mark = scope_marks.back();
+        scope_marks.pop_back();
+        const bool has_bp = !block_places.empty();
+        const bool has_sp = !shared_places.empty();
+        const bool has_lp = !local_places.empty();
+        for (size_t i = mark; i < scope_bindings.size(); ++i) {
+            const int id = scope_bindings[i].second;
             var_values.erase(id);
-            block_places.erase(id);
-            shared_places.erase(id);
-            local_places.erase(id);
+            if (has_bp) block_places.erase(id);
+            if (has_sp) shared_places.erase(id);
+            if (has_lp) local_places.erase(id);
         }
-        scopes.pop_back();
+        scope_bindings.resize(mark);
     }
 
     int alloc_var(const std::string& name, ValueList initial_leaves);

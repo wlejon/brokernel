@@ -237,6 +237,11 @@ struct CheckedModule {
     std::vector<CheckedFunction> functions; // Dependency-ordered (callees before callers, plus kernels)
 
     const CheckedFunction* find_function(std::string_view name) const noexcept;
+
+private:
+    mutable std::unordered_map<std::string_view, size_t> fn_index_;
+    mutable size_t fn_index_size_ = 0;
+    mutable const CheckedFunction* fn_index_base_ = nullptr;
 };
 
 /// Clones an AST expression or statement (used during generic monomorphization and loop unrolling).
