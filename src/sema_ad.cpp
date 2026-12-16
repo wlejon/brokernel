@@ -1,4 +1,4 @@
-#include "sema_internal.h"
+#include "sema_ad_internal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,269 +21,55 @@ bool is_ad_diff_type(const Type& t, const TypeRegistry& types) {
     return false;
 }
 
-namespace {
-
-bool is_diff_type(const Type& t, const TypeRegistry& types) {
-    return is_ad_diff_type(t, types);
-}
-
-ExprPtr make_float_lit(double v, ScalarKind sk, const SourceSpan& sp) {
-    auto e = std::make_unique<Expr>();
-    e->kind = Expr::Kind::FloatLit;
-    e->span = sp;
-    e->float_val = v;
-    e->literal_suffix = sk;
-    e->resolved_type = Type::scalar_type(sk);
-    return e;
-}
-
-ExprPtr make_int_lit(int64_t v, ScalarKind sk, const SourceSpan& sp) {
-    auto e = std::make_unique<Expr>();
-    e->kind = Expr::Kind::IntLit;
-    e->span = sp;
-    e->int_val = v;
-    e->literal_suffix = sk;
-    e->resolved_type = Type::scalar_type(sk);
-    return e;
-}
-
-ExprPtr make_splat_or_scalar(double v, const Type& t, const SourceSpan& sp) {
-    ScalarKind sk = (t.scalar == ScalarKind::F64) ? ScalarKind::F64 : ScalarKind::F32;
-    ExprPtr lit = make_float_lit(v, sk, sp);
-    if (t.is_scalar()) return lit;
-    auto call = std::make_unique<Expr>();
-    call->kind = Expr::Kind::Call;
-    call->span = sp;
-    call->name = "__splat";
-    call->resolved_type = t;
-    call->args.push_back(std::move(lit));
-    return call;
-}
-
-ExprPtr make_zero_expr(const Type& t, const TypeRegistry& types, const SourceSpan& sp) {
-    if (t.is_float()) return make_splat_or_scalar(0.0, t, sp);
-    if (t.is_bool()) {
-        auto e = std::make_unique<Expr>();
-        e->kind = Expr::Kind::BoolLit;
-        e->span = sp;
-        e->bool_val = false;
-        e->resolved_type = t;
-        return e;
-    }
-    if (t.is_integer()) {
-        ExprPtr z = make_int_lit(0, t.scalar, sp);
-        if (t.is_scalar()) return z;
-        auto call = std::make_unique<Expr>();
-        call->kind = Expr::Kind::Call;
-        call->span = sp;
-        call->name = "__splat";
-        call->resolved_type = t;
-        call->args.push_back(std::move(z));
-        return call;
-    }
-    if (t.is_array()) {
-        auto call = std::make_unique<Expr>();
-        call->kind = Expr::Kind::Call;
-        call->span = sp;
-        call->name = "array";
-        call->resolved_type = t;
-        Type elem = t.element_type();
-        for (uint32_t i = 0; i < t.dimension; ++i) {
-            call->args.push_back(make_zero_expr(elem, types, sp));
+// ---- Activity: what depends on the target ----------------------------------
+//
+// A value is active when it depends on what is differentiated: a diff var,
+// the target knob, or a call to a function that reads the knob. A call
+// with nothing active has a zero derivative and is left alone, and a call
+// with some active arguments gets a JVP specialised to them: an inactive
+// parameter has no tangent, so its uses (a hash, an index, a bitcast) are
+// never differentiated.
+bool AdSynthesizer::fn_reads_knob(const std::string& name) {
+    if (target_knob_key.empty()) return false;
+    auto it = reads_knob_memo.find(name);
+    if (it != reads_knob_memo.end()) return it->second;
+    reads_knob_memo[name] = false;  // a cycle adds nothing
+    const CheckedFunction* f = ctx.out->find_function(name);
+    bool r = false;
+    if (f) {
+        for (const auto& s : f->body) {
+            if (stmt_reads_knob(s.get())) { r = true; break; }
         }
-        return call;
     }
-    if (t.is_struct()) {
-        auto sl = std::make_unique<Expr>();
-        sl->kind = Expr::Kind::StructLit;
-        sl->span = sp;
-        sl->name = t.struct_name;
-        sl->resolved_type = t;
-        if (const StructDef* sdef = types.find_struct(t.struct_id)) {
-            for (const auto& f : sdef->fields) {
-                FieldInit fi;
-                fi.span = sp;
-                fi.name = f.name;
-                fi.value = make_zero_expr(f.type, types, sp);
-                sl->fields.push_back(std::move(fi));
-            }
-        }
-        return sl;
-    }
-    return make_float_lit(0.0, ScalarKind::F32, sp);
+    reads_knob_memo[name] = r;
+    return r;
 }
 
-ExprPtr make_ident(const std::string& name, const Type& t, const SourceSpan& sp) {
-    auto e = std::make_unique<Expr>();
-    e->kind = Expr::Kind::Ident;
-    e->span = sp;
-    e->name = name;
-    e->resolved_type = t;
-    return e;
-}
-
-ExprPtr make_unary(UnaryOp op, ExprPtr lhs, const Type& t, const SourceSpan& sp) {
-    auto e = std::make_unique<Expr>();
-    e->kind = Expr::Kind::Unary;
-    e->span = sp;
-    e->unary_op = op;
-    e->lhs = std::move(lhs);
-    e->resolved_type = t;
-    return e;
-}
-
-ExprPtr make_binary(BinaryOp op, ExprPtr lhs, ExprPtr rhs, const Type& t, const SourceSpan& sp) {
-    if (lhs->resolved_type != t && lhs->resolved_type.is_scalar() && t.is_vector()) {
-        auto sp_call = std::make_unique<Expr>();
-        sp_call->kind = Expr::Kind::Call;
-        sp_call->span = sp;
-        sp_call->name = "__splat";
-        sp_call->resolved_type = t;
-        sp_call->args.push_back(std::move(lhs));
-        lhs = std::move(sp_call);
-    }
-    if (rhs->resolved_type != t && rhs->resolved_type.is_scalar() && t.is_vector()) {
-        auto sp_call = std::make_unique<Expr>();
-        sp_call->kind = Expr::Kind::Call;
-        sp_call->span = sp;
-        sp_call->name = "__splat";
-        sp_call->resolved_type = t;
-        sp_call->args.push_back(std::move(rhs));
-        rhs = std::move(sp_call);
-    }
-    auto e = std::make_unique<Expr>();
-    e->kind = Expr::Kind::Binary;
-    e->span = sp;
-    e->binary_op = op;
-    e->lhs = std::move(lhs);
-    e->rhs = std::move(rhs);
-    e->resolved_type = t;
-    return e;
-}
-
-ExprPtr make_call(const std::string& name, std::vector<ExprPtr> args, const Type& ret_t, const SourceSpan& sp) {
-    auto e = std::make_unique<Expr>();
-    e->kind = Expr::Kind::Call;
-    e->span = sp;
-    e->name = name;
-    e->args = std::move(args);
-    e->resolved_type = ret_t;
-    return e;
-}
-
-StmtPtr make_let_stmt(const std::string& name, const Type& t, ExprPtr init, const SourceSpan& sp, bool is_var = false) {
-    auto s = std::make_unique<Stmt>();
-    s->kind = is_var ? Stmt::Kind::Var : Stmt::Kind::Let;
-    s->span = sp;
-    s->var_name = name;
-    s->resolved_var_type = t;
-    s->init_expr = std::move(init);
-    return s;
-}
-
-StmtPtr make_return_stmt(ExprPtr val, const SourceSpan& sp) {
-    auto s = std::make_unique<Stmt>();
-    s->kind = Stmt::Kind::Return;
-    s->span = sp;
-    s->expr = std::move(val);
-    return s;
-}
-
-bool expr_uses_diff_var(const Expr* e, const std::set<std::string>& diff_vars,
-                        const std::string& target_knob_key = {}) {
-    if (!e) return false;
-    if (!target_knob_key.empty() && e->knob_key == target_knob_key) {
-        return true;
-    }
-    // An integer or boolean value carries no tangent, whatever it was
-    // computed from (a lattice cell, a hash, a comparison).
-    const Type& rt = e->resolved_type;
-    if ((rt.is_scalar() || rt.is_vector()) && !rt.is_float()) return false;
-    if (e->kind == Expr::Kind::Ident) {
-        return diff_vars.count(e->name) > 0;
-    }
-    if (expr_uses_diff_var(e->lhs.get(), diff_vars, target_knob_key)) return true;
-    if (expr_uses_diff_var(e->rhs.get(), diff_vars, target_knob_key)) return true;
-    if (expr_uses_diff_var(e->cond.get(), diff_vars, target_knob_key)) return true;
-    for (const auto& a : e->args) {
-        if (expr_uses_diff_var(a.get(), diff_vars, target_knob_key)) return true;
-    }
-    for (const auto& f : e->fields) {
-        if (expr_uses_diff_var(f.value.get(), diff_vars, target_knob_key)) return true;
-    }
+bool AdSynthesizer::expr_reads_knob(const Expr* e) {
+    if (!e || target_knob_key.empty()) return false;
+    if (e->knob_key == target_knob_key) return true;
+    if (e->kind == Expr::Kind::Call && ctx.out->find_function(e->name) && fn_reads_knob(e->name)) return true;
+    if (expr_reads_knob(e->lhs.get()) || expr_reads_knob(e->rhs.get()) || expr_reads_knob(e->cond.get())) return true;
+    for (const auto& a : e->args) if (expr_reads_knob(a.get())) return true;
+    for (const auto& f : e->fields) if (expr_reads_knob(f.value.get())) return true;
     return false;
 }
 
-struct AdSynthesizer {
-    SemaContext& ctx;
-    std::set<std::string> diff_vars;
-    std::string target_knob_key;
-    Type target_knob_type;
-    std::string knob_suffix;
-
-    // The entry's JVP: a tangent parameter after every differentiable one.
-    // Differentiating by a knob, the caller passes zero tangents, so the
-    // parameters are inactive inside (nothing is differentiated that only
-    // they reach, such as a noise's hashed position).
-    std::string ensure_jvp_function(const std::string& fn_name) {
-        return build_jvp_function(fn_name, nullptr);
+bool AdSynthesizer::stmt_reads_knob(const Stmt* s) {
+    if (!s) return false;
+    for (const Expr* e : {s->init_expr.get(), s->assign_target.get(), s->assign_value.get(), s->cond.get(),
+                          s->range_start.get(), s->range_end.get(), s->range_step.get(), s->expr.get()}) {
+        if (expr_reads_knob(e)) return true;
     }
+    for (const auto& b : s->body) if (stmt_reads_knob(b.get())) return true;
+    for (const auto& b : s->else_body) if (stmt_reads_knob(b.get())) return true;
+    return stmt_reads_knob(s->for_init.get()) || stmt_reads_knob(s->for_step.get());
+}
 
-    // ---- Activity: what depends on the target ------------------------------
-    //
-    // A value is active when it depends on what is differentiated: a diff var,
-    // the target knob, or a call to a function that reads the knob. A call
-    // with nothing active has a zero derivative and is left alone, and a call
-    // with some active arguments gets a JVP specialised to them: an inactive
-    // parameter has no tangent, so its uses (a hash, an index, a bitcast) are
-    // never differentiated.
-    std::map<std::string, bool> reads_knob_memo;
-
-    bool fn_reads_knob(const std::string& name) {
-        if (target_knob_key.empty()) return false;
-        auto it = reads_knob_memo.find(name);
-        if (it != reads_knob_memo.end()) return it->second;
-        reads_knob_memo[name] = false;  // a cycle adds nothing
-        const CheckedFunction* f = ctx.out->find_function(name);
-        bool r = false;
-        if (f) {
-            for (const auto& s : f->body) {
-                if (stmt_reads_knob(s.get())) { r = true; break; }
-            }
-        }
-        reads_knob_memo[name] = r;
-        return r;
-    }
-
-    bool expr_reads_knob(const Expr* e) {
-        if (!e || target_knob_key.empty()) return false;
-        if (e->knob_key == target_knob_key) return true;
-        if (e->kind == Expr::Kind::Call && ctx.out->find_function(e->name) && fn_reads_knob(e->name)) return true;
-        if (expr_reads_knob(e->lhs.get()) || expr_reads_knob(e->rhs.get()) || expr_reads_knob(e->cond.get())) return true;
-        for (const auto& a : e->args) if (expr_reads_knob(a.get())) return true;
-        for (const auto& f : e->fields) if (expr_reads_knob(f.value.get())) return true;
-        return false;
-    }
-
-    bool stmt_reads_knob(const Stmt* s) {
-        if (!s) return false;
-        for (const Expr* e : {s->init_expr.get(), s->assign_target.get(), s->assign_value.get(), s->cond.get(),
-                              s->range_start.get(), s->range_end.get(), s->range_step.get(), s->expr.get()}) {
-            if (expr_reads_knob(e)) return true;
-        }
-        for (const auto& b : s->body) if (stmt_reads_knob(b.get())) return true;
-        for (const auto& b : s->else_body) if (stmt_reads_knob(b.get())) return true;
-        return stmt_reads_knob(s->for_init.get()) || stmt_reads_knob(s->for_step.get());
-    }
-
-    bool is_active(const Expr* e) {
-        return expr_uses_diff_var(e, diff_vars, target_knob_key) || expr_reads_knob(e);
-    }
-
-    // active == nullptr: the entry's signature (see ensure_jvp_function).
-    // Otherwise one flag per parameter; the JVP takes tangents for the active
-    // differentiable ones only, and its name says which.
-    std::string build_jvp_function(const std::string& fn_name, const std::vector<bool>* active) {
+// active == nullptr: the entry's signature (see ensure_jvp_function).
+// Otherwise one flag per parameter; the JVP takes tangents for the active
+// differentiable ones only, and its name says which.
+std::string AdSynthesizer::build_jvp_function(const std::string& fn_name, const std::vector<bool>* active) {
         std::string jvp_name = target_knob_key.empty()
                                    ? ("__ad_jvp_" + fn_name)
                                    : ("__ad_jvp_" + fn_name + "_knob_" + knob_suffix);
@@ -347,7 +133,7 @@ struct AdSynthesizer {
         return jvp_name;
     }
 
-    ExprPtr diff_lvalue(const Expr* target) {
+    ExprPtr AdSynthesizer::diff_lvalue(const Expr* target) {
         if (!target) return nullptr;
         if (target->kind == Expr::Kind::Ident) {
             if (diff_vars.count(target->name)) {
@@ -380,7 +166,7 @@ struct AdSynthesizer {
         return nullptr;
     }
 
-    ExprPtr diff_expr(const Expr* e) {
+    ExprPtr AdSynthesizer::diff_expr(const Expr* e) {
         if (!e) return make_float_lit(0.0, ScalarKind::F32, {});
         const Type& t = e->resolved_type;
         const SourceSpan& sp = e->span;
@@ -523,326 +309,7 @@ struct AdSynthesizer {
         return make_zero_expr(t, ctx.out->types, sp);
     }
 
-    ExprPtr diff_call(const Expr* e) {
-        const std::string& n = e->name;
-        const Type& t = e->resolved_type;
-        const SourceSpan& sp = e->span;
-
-        if (const CheckedFunction* callee = ctx.out->find_function(n)) {
-            std::vector<CheckedParam> cparams = callee->params;
-            std::vector<bool> active(cparams.size(), false);
-            bool any = false;
-            for (size_t i = 0; i < e->args.size() && i < cparams.size(); ++i) {
-                active[i] = is_diff_type(cparams[i].type, ctx.out->types) && is_active(e->args[i].get());
-                any = any || active[i];
-            }
-            if (!any && !fn_reads_knob(n)) {
-                return make_zero_expr(t, ctx.out->types, sp);
-            }
-            std::string jvp_name = build_jvp_function(n, &active);
-            std::vector<ExprPtr> jvp_args;
-            for (size_t i = 0; i < e->args.size() && i < cparams.size(); ++i) {
-                jvp_args.push_back(clone_expr(e->args[i].get()));
-                if (active[i]) {
-                    jvp_args.push_back(diff_expr(e->args[i].get()));
-                }
-            }
-            if (!target_knob_key.empty()) {
-                jvp_args.push_back(make_ident("_d_knob", target_knob_type, sp));
-            }
-            return make_call(jvp_name, std::move(jvp_args), t, sp);
-        }
-
-        if ((n == "probe" || n == "__probe") && e->args.size() == 2) {
-            return diff_expr(e->args[1].get());
-        }
-        if ((n == "probe_if" || n == "__probe_if") && e->args.size() == 3) {
-            return diff_expr(e->args[2].get());
-        }
-        if ((n == "check" || n == "__check") && e->args.size() == 2) {
-            return make_zero_expr(t, ctx.out->types, sp);
-        }
-        if (n == "__splat" && e->args.size() == 1) {
-            std::vector<ExprPtr> a;
-            a.push_back(diff_expr(e->args[0].get()));
-            return make_call("__splat", std::move(a), t, sp);
-        }
-        if (n == "vec" || n == "vec2" || n == "vec3" || n == "vec4" ||
-            n == "vec2f" || n == "vec3f" || n == "vec4f" ||
-            n == "vec2d" || n == "vec3d" || n == "vec4d" || n == "array") {
-            auto c = clone_expr(e);
-            for (size_t i = 0; i < e->args.size(); ++i) {
-                c->args[i] = diff_expr(e->args[i].get());
-            }
-            return c;
-        }
-        if ((n == "f32" || n == "f64") && e->args.size() == 1) {
-            if (e->args[0]->resolved_type.is_float()) {
-                std::vector<ExprPtr> a;
-                a.push_back(diff_expr(e->args[0].get()));
-                return make_call(n, std::move(a), t, sp);
-            }
-            return make_zero_expr(t, ctx.out->types, sp);
-        }
-        if (n == "floor" || n == "ceil" || n == "round" || n == "trunc" || n == "sign" || n == "step") {
-            return make_zero_expr(t, ctx.out->types, sp);
-        }
-        if (n == "fract" && e->args.size() == 1) {
-            return diff_expr(e->args[0].get());
-        }
-
-        // 1-arg math functions
-        if (e->args.size() == 1) {
-            const Expr* x = e->args[0].get();
-            ExprPtr dx = diff_expr(x);
-            auto call1 = [&](const std::string& fn_name, ExprPtr arg) {
-                std::vector<ExprPtr> a;
-                a.push_back(std::move(arg));
-                return make_call(fn_name, std::move(a), t, sp);
-            };
-            if (n == "sin") {
-                return make_binary(BinaryOp::Mul, call1("cos", clone_expr(x)), std::move(dx), t, sp);
-            }
-            if (n == "cos") {
-                return make_unary(UnaryOp::Neg, make_binary(BinaryOp::Mul, call1("sin", clone_expr(x)), std::move(dx), t, sp), t, sp);
-            }
-            if (n == "tan") {
-                ExprPtr cx = call1("cos", clone_expr(x));
-                ExprPtr c2 = make_binary(BinaryOp::Mul, clone_expr(cx.get()), std::move(cx), t, sp);
-                return make_binary(BinaryOp::Div, std::move(dx), std::move(c2), t, sp);
-            }
-            if (n == "asin" || n == "acos") {
-                ExprPtr x2 = make_binary(BinaryOp::Mul, clone_expr(x), clone_expr(x), t, sp);
-                ExprPtr one_minus = make_binary(BinaryOp::Sub, make_splat_or_scalar(1.0, t, sp), std::move(x2), t, sp);
-                ExprPtr d = make_binary(BinaryOp::Div, std::move(dx), call1("sqrt", std::move(one_minus)), t, sp);
-                return (n == "acos") ? make_unary(UnaryOp::Neg, std::move(d), t, sp) : std::move(d);
-            }
-            if (n == "atan") {
-                ExprPtr x2 = make_binary(BinaryOp::Mul, clone_expr(x), clone_expr(x), t, sp);
-                ExprPtr denom = make_binary(BinaryOp::Add, make_splat_or_scalar(1.0, t, sp), std::move(x2), t, sp);
-                return make_binary(BinaryOp::Div, std::move(dx), std::move(denom), t, sp);
-            }
-            if (n == "sinh") {
-                return make_binary(BinaryOp::Mul, call1("cosh", clone_expr(x)), std::move(dx), t, sp);
-            }
-            if (n == "cosh") {
-                return make_binary(BinaryOp::Mul, call1("sinh", clone_expr(x)), std::move(dx), t, sp);
-            }
-            if (n == "tanh") {
-                ExprPtr th = call1("tanh", clone_expr(x));
-                ExprPtr th2 = make_binary(BinaryOp::Mul, clone_expr(th.get()), std::move(th), t, sp);
-                ExprPtr sech2 = make_binary(BinaryOp::Sub, make_splat_or_scalar(1.0, t, sp), std::move(th2), t, sp);
-                return make_binary(BinaryOp::Mul, std::move(sech2), std::move(dx), t, sp);
-            }
-            if (n == "exp") {
-                return make_binary(BinaryOp::Mul, clone_expr(e), std::move(dx), t, sp);
-            }
-            if (n == "exp2") {
-                ExprPtr c = make_splat_or_scalar(0.69314718055994530942, t, sp);
-                return make_binary(BinaryOp::Mul, make_binary(BinaryOp::Mul, clone_expr(e), std::move(c), t, sp), std::move(dx), t, sp);
-            }
-            if (n == "log") {
-                return make_binary(BinaryOp::Div, std::move(dx), clone_expr(x), t, sp);
-            }
-            if (n == "log2") {
-                ExprPtr c = make_splat_or_scalar(1.44269504088896340736, t, sp);
-                return make_binary(BinaryOp::Div, make_binary(BinaryOp::Mul, std::move(dx), std::move(c), t, sp), clone_expr(x), t, sp);
-            }
-            if (n == "sqrt") {
-                ExprPtr two_sqrt = make_binary(BinaryOp::Mul, make_splat_or_scalar(2.0, t, sp), clone_expr(e), t, sp);
-                return make_binary(BinaryOp::Div, std::move(dx), std::move(two_sqrt), t, sp);
-            }
-            if (n == "inversesqrt") {
-                ExprPtr half = make_splat_or_scalar(-0.5, t, sp);
-                ExprPtr num = make_binary(BinaryOp::Mul, make_binary(BinaryOp::Mul, std::move(half), std::move(dx), t, sp), clone_expr(e), t, sp);
-                return make_binary(BinaryOp::Div, std::move(num), clone_expr(x), t, sp);
-            }
-            if (n == "abs") {
-                return make_binary(BinaryOp::Mul, call1("sign", clone_expr(x)), std::move(dx), t, sp);
-            }
-            if (n == "length") {
-                const Type& vt = x->resolved_type;
-                std::vector<ExprPtr> dargs;
-                dargs.push_back(clone_expr(x));
-                dargs.push_back(std::move(dx));
-                ExprPtr d = make_call("dot", std::move(dargs), t, sp);
-                return make_binary(BinaryOp::Div, std::move(d), clone_expr(e), t, sp);
-            }
-            if (n == "normalize") {
-                Type st = Type::scalar_type(t.scalar);
-                std::vector<ExprPtr> vv_args;
-                vv_args.push_back(clone_expr(x));
-                vv_args.push_back(clone_expr(x));
-                ExprPtr vv = make_call("dot", std::move(vv_args), st, sp);
-                std::vector<ExprPtr> vdv_args;
-                vdv_args.push_back(clone_expr(x));
-                vdv_args.push_back(clone_expr(dx.get()));
-                ExprPtr vdv = make_call("dot", std::move(vdv_args), st, sp);
-                ExprPtr term1 = make_binary(BinaryOp::Mul, std::move(dx), std::move(vv), t, sp);
-                ExprPtr term2 = make_binary(BinaryOp::Mul, clone_expr(x), std::move(vdv), t, sp);
-                ExprPtr num = make_binary(BinaryOp::Sub, std::move(term1), std::move(term2), t, sp);
-                std::vector<ExprPtr> l_args;
-                l_args.push_back(clone_expr(x));
-                ExprPtr len = make_call("length", std::move(l_args), st, sp);
-                ExprPtr len3 = make_binary(BinaryOp::Mul, make_binary(BinaryOp::Mul, clone_expr(len.get()), clone_expr(len.get()), st, sp), std::move(len), st, sp);
-                return make_binary(BinaryOp::Div, std::move(num), std::move(len3), t, sp);
-            }
-        }
-
-        // 2-arg math functions
-        if (e->args.size() == 2) {
-            const Expr* a = e->args[0].get();
-            const Expr* b = e->args[1].get();
-            ExprPtr da = diff_expr(a);
-            ExprPtr db = diff_expr(b);
-            auto step_call = [&](ExprPtr edge, ExprPtr val) {
-                std::vector<ExprPtr> sargs;
-                sargs.push_back(std::move(edge));
-                sargs.push_back(std::move(val));
-                return make_call("step", std::move(sargs), t, sp);
-            };
-            auto mix_call = [&](ExprPtr v0, ExprPtr v1, ExprPtr w) {
-                std::vector<ExprPtr> margs;
-                margs.push_back(std::move(v0));
-                margs.push_back(std::move(v1));
-                margs.push_back(std::move(w));
-                return make_call("mix", std::move(margs), t, sp);
-            };
-            if (n == "atan" || n == "atan2") {
-                ExprPtr num = make_binary(BinaryOp::Sub,
-                    make_binary(BinaryOp::Mul, std::move(da), clone_expr(b), t, sp),
-                    make_binary(BinaryOp::Mul, clone_expr(a), std::move(db), t, sp), t, sp);
-                ExprPtr den = make_binary(BinaryOp::Add,
-                    make_binary(BinaryOp::Mul, clone_expr(b), clone_expr(b), t, sp),
-                    make_binary(BinaryOp::Mul, clone_expr(a), clone_expr(a), t, sp), t, sp);
-                return make_binary(BinaryOp::Div, std::move(num), std::move(den), t, sp);
-            }
-            if (n == "pow") {
-                ExprPtr ym1 = make_binary(BinaryOp::Sub, clone_expr(b), make_splat_or_scalar(1.0, t, sp), t, sp);
-                std::vector<ExprPtr> pargs;
-                pargs.push_back(clone_expr(a));
-                pargs.push_back(std::move(ym1));
-                ExprPtr p_ym1 = make_call("pow", std::move(pargs), t, sp);
-                ExprPtr term1 = make_binary(BinaryOp::Mul, make_binary(BinaryOp::Mul, clone_expr(b), std::move( p_ym1), t, sp), std::move(da), t, sp);
-                if (b->kind == Expr::Kind::FloatLit || b->kind == Expr::Kind::IntLit) {
-                    return term1;
-                }
-                std::vector<ExprPtr> largs;
-                largs.push_back(clone_expr(a));
-                ExprPtr lna = make_call("log", std::move(largs), t, sp);
-                ExprPtr term2 = make_binary(BinaryOp::Mul, make_binary(BinaryOp::Mul, clone_expr(e), std::move(lna), t, sp), std::move(db), t, sp);
-                return make_binary(BinaryOp::Add, std::move(term1), std::move(term2), t, sp);
-            }
-            if (n == "min") {
-                return mix_call(std::move(db), std::move(da), step_call(clone_expr(a), clone_expr(b)));
-            }
-            if (n == "max") {
-                return mix_call(std::move(da), std::move(db), step_call(clone_expr(a), clone_expr(b)));
-            }
-            if (n == "dot") {
-                std::vector<ExprPtr> a1, a2;
-                a1.push_back(std::move(da));
-                a1.push_back(clone_expr(b));
-                a2.push_back(clone_expr(a));
-                a2.push_back(std::move(db));
-                return make_binary(BinaryOp::Add, make_call("dot", std::move(a1), t, sp), make_call("dot", std::move(a2), t, sp), t, sp);
-            }
-            if (n == "cross") {
-                std::vector<ExprPtr> a1, a2;
-                a1.push_back(std::move(da));
-                a1.push_back(clone_expr(b));
-                a2.push_back(clone_expr(a));
-                a2.push_back(std::move(db));
-                return make_binary(BinaryOp::Add, make_call("cross", std::move(a1), t, sp), make_call("cross", std::move(a2), t, sp), t, sp);
-            }
-            if (n == "distance") {
-                const Type& vt = a->resolved_type;
-                ExprPtr diff_v = make_binary(BinaryOp::Sub, clone_expr(a), clone_expr(b), vt, sp);
-                ExprPtr d_diff = make_binary(BinaryOp::Sub, std::move(da), std::move(db), vt, sp);
-                std::vector<ExprPtr> dargs;
-                dargs.push_back(std::move(diff_v));
-                dargs.push_back(std::move(d_diff));
-                return make_binary(BinaryOp::Div, make_call("dot", std::move(dargs), t, sp), clone_expr(e), t, sp);
-            }
-        }
-
-        // 3-arg math functions
-        if (e->args.size() == 3) {
-            const Expr* a = e->args[0].get();
-            const Expr* b = e->args[1].get();
-            const Expr* c = e->args[2].get();
-            ExprPtr da = diff_expr(a);
-            ExprPtr db = diff_expr(b);
-            ExprPtr dc = diff_expr(c);
-            auto step_call = [&](ExprPtr edge, ExprPtr val) {
-                std::vector<ExprPtr> sargs;
-                sargs.push_back(std::move(edge));
-                sargs.push_back(std::move(val));
-                return make_call("step", std::move(sargs), t, sp);
-            };
-            auto mix_call = [&](ExprPtr v0, ExprPtr v1, ExprPtr w) {
-                std::vector<ExprPtr> margs;
-                margs.push_back(std::move(v0));
-                margs.push_back(std::move(v1));
-                margs.push_back(std::move(w));
-                return make_call("mix", std::move(margs), t, sp);
-            };
-            if (n == "clamp") {
-                // clamp(x, lo, hi): a=x, b=lo, c=hi
-                ExprPtr inner = mix_call(std::move(dc), std::move(da), step_call(clone_expr(a), clone_expr(c)));
-                return mix_call(std::move(db), std::move(inner), step_call(clone_expr(b), clone_expr(a)));
-            }
-            if (n == "mix") {
-                // mix(a, b, t): da*(1-t) + db*t + (b-a)*dt
-                ExprPtr one_minus_t = make_binary(BinaryOp::Sub, make_splat_or_scalar(1.0, t, sp), clone_expr(c), t, sp);
-                ExprPtr t1 = make_binary(BinaryOp::Mul, std::move(da), std::move(one_minus_t), t, sp);
-                ExprPtr t2 = make_binary(BinaryOp::Mul, std::move(db), clone_expr(c), t, sp);
-                ExprPtr b_minus_a = make_binary(BinaryOp::Sub, clone_expr(b), clone_expr(a), t, sp);
-                ExprPtr t3 = make_binary(BinaryOp::Mul, std::move(b_minus_a), std::move(dc), t, sp);
-                return make_binary(BinaryOp::Add, make_binary(BinaryOp::Add, std::move(t1), std::move(t2), t, sp), std::move(t3), t, sp);
-            }
-            if (n == "smoothstep") {
-                // smoothstep(e0, e1, x): u = clamp((x - e0)/(e1 - e0), 0, 1); d = 6*u*(1-u)*du
-                ExprPtr span_e = make_binary(BinaryOp::Sub, clone_expr(b), clone_expr(a), t, sp);
-                ExprPtr raw_u = make_binary(BinaryOp::Div, make_binary(BinaryOp::Sub, clone_expr(c), clone_expr(a), t, sp), clone_expr(span_e.get()), t, sp);
-                std::vector<ExprPtr> cargs;
-                cargs.push_back(clone_expr(raw_u.get()));
-                cargs.push_back(make_splat_or_scalar(0.0, t, sp));
-                cargs.push_back(make_splat_or_scalar(1.0, t, sp));
-                ExprPtr u = make_call("clamp", std::move(cargs), t, sp);
-                ExprPtr d_num = make_binary(BinaryOp::Sub, std::move(dc), std::move(da), t, sp);
-                ExprPtr d_span = make_binary(BinaryOp::Sub, std::move(db), diff_expr(a), t, sp);
-                ExprPtr du_unclamped = make_binary(BinaryOp::Div,
-                    make_binary(BinaryOp::Sub, std::move(d_num), make_binary(BinaryOp::Mul, clone_expr(u.get()), std::move(d_span), t, sp), t, sp),
-                    std::move(span_e), t, sp);
-                ExprPtr mask = make_binary(BinaryOp::Mul,
-                    step_call(make_splat_or_scalar(0.0, t, sp), clone_expr(raw_u.get())),
-                    step_call( std::move(raw_u), make_splat_or_scalar(1.0, t, sp)), t, sp);
-                ExprPtr du = make_binary(BinaryOp::Mul, std::move(du_unclamped), std::move(mask), t, sp);
-                ExprPtr six_u = make_binary(BinaryOp::Mul, make_splat_or_scalar(6.0, t, sp), clone_expr(u.get()), t, sp);
-                ExprPtr one_m_u = make_binary(BinaryOp::Sub, make_splat_or_scalar(1.0, t, sp), std::move(u), t, sp);
-                return make_binary(BinaryOp::Mul, make_binary(BinaryOp::Mul, std::move(six_u), std::move(one_m_u), t, sp), std::move(du), t, sp);
-            }
-            if (n == "fma") {
-                ExprPtr t1 = make_binary(BinaryOp::Mul, std::move(da), clone_expr(b), t, sp);
-                ExprPtr t2 = make_binary(BinaryOp::Mul, clone_expr(a), std::move(db), t, sp);
-                return make_binary(BinaryOp::Add, make_binary(BinaryOp::Add, std::move(t1), std::move(t2), t, sp), std::move(dc), t, sp);
-            }
-        }
-
-        if (is_diff_type(t, ctx.out->types)) {
-            for (const auto& a : e->args) {
-                if (expr_uses_diff_var(a.get(), diff_vars, target_knob_key)) {
-                    ctx.diags.error(sp, "automatic differentiation does not support call to '" + n +
-                                            "' with differentiated arguments");
-                    break;
-                }
-            }
-        }
-        return make_zero_expr(t, ctx.out->types, sp);
-    }
-
-    std::vector<StmtPtr> diff_stmt_list(const std::vector<StmtPtr>& stmts) {
+    std::vector<StmtPtr> AdSynthesizer::diff_stmt_list(const std::vector<StmtPtr>& stmts) {
         std::vector<StmtPtr> out;
         for (const auto& s : stmts) {
             diff_stmt(s.get(), out);
@@ -850,7 +317,7 @@ struct AdSynthesizer {
         return out;
     }
 
-    void diff_stmt(const Stmt* s, std::vector<StmtPtr>& out) {
+    void AdSynthesizer::diff_stmt(const Stmt* s, std::vector<StmtPtr>& out) {
         if (!s) return;
         const SourceSpan& sp = s->span;
         switch (s->kind) {
@@ -986,9 +453,6 @@ struct AdSynthesizer {
                 break;
         }
     }
-};
-
-} // namespace
 
 std::string synthesize_knob_jvp_function(
     SemaContext& ctx,
@@ -996,7 +460,7 @@ std::string synthesize_knob_jvp_function(
     const std::string& target_knob_key,
     const Type& knob_type,
     const std::string& knob_suffix) {
-    AdSynthesizer ad{ctx, {}, target_knob_key, knob_type, knob_suffix};
+    AdSynthesizer ad{ctx, {}, target_knob_key, knob_type, knob_suffix, {}};
     return ad.ensure_jvp_function(inst_name);
 }
 
@@ -1007,7 +471,7 @@ std::string synthesize_grad_wrapper(
     const Type& x_type,
     const Type& f_ret,
     const SourceSpan& sp) {
-    AdSynthesizer ad{ctx, {}, {}, {}, {}};
+    AdSynthesizer ad{ctx, {}, {}, {}, {}, {}};
     std::string jvp_name = ad.ensure_jvp_function(inst_name);
 
     std::string wrap_name = "__ad_grad_" + inst_name;

@@ -76,6 +76,7 @@ set(BROKERNEL_SOURCES
     src/sema_methods.cpp
     src/sema_rayquery.cpp
     src/sema_ad.cpp
+    src/sema_ad_rules.cpp
     src/sema_ad_knobs.cpp
     src/sema_ad_vjp.cpp
     src/sema_ad_vjp_bwd.cpp

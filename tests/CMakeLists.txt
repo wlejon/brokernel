@@ -17,6 +17,7 @@ brokernel_add_test(test_sema_types)
 brokernel_add_test(test_lang_types)
 brokernel_add_test(test_modules_generics)
 brokernel_add_test(test_spirv_stages)
+target_sources(test_spirv_stages PRIVATE test_spirv_stages_compute.cpp)
 # Every stage's module goes through spirv-val when the Vulkan SDK has it.
 find_program(BROKERNEL_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/bin")
 target_compile_definitions(test_spirv_stages PRIVATE
