@@ -509,9 +509,11 @@ Value js_createBuffer(Value, std::span<const Value> args) {
     }
 
     const bool fromArray = !args.empty() && ev::isTypedArray(args[0]);
+    ev::Persistent srcArrayRoot;
     size_t bytes = 0;
     if (fromArray) {
-        bytes = ev::typedArrayInfo(args[0]).byteLength;
+        srcArrayRoot = ev::Persistent(args[0]);
+        bytes = ev::typedArrayInfo(srcArrayRoot.get()).byteLength;
     } else if (!args.empty() && ev::isNumber(args[0])) {
         const double d = ev::toDouble(args[0]);
         if (!(d >= 0.0) || d != static_cast<double>(static_cast<uint64_t>(d))) {
@@ -536,8 +538,11 @@ Value js_createBuffer(Value, std::span<const Value> args) {
     }
 
     if (fromArray && bytes > 0) {
-        const auto info = ev::typedArrayInfo(args[0]);
-        if (!buffer->write(0, info.data, info.byteLength, &err)) {
+        const auto info = ev::typedArrayInfo(srcArrayRoot.get());
+        if (!info.data || info.byteLength < bytes) {
+            return ev::throwError("bro.kernel.createBuffer: source typed array was detached");
+        }
+        if (!buffer->write(0, info.data, bytes, &err)) {
             return ev::throwError("bro.kernel.createBuffer: " + err);
         }
     }
