@@ -612,24 +612,47 @@ static bool run_vulkan_rt_hardware_test() {
                     let disc = b * b - c;
                     if disc >= 0.0 {
                         let t_hit = -b - sqrt(disc);
-                        if t_hit >= 0.001 && t_hit < rq.committed_t() {
+                        // Within the ray's [tmin, tmax]; generate() itself keeps
+                        // the nearer of this and anything committed. (The
+                        // committed T is not defined before a commit.)
+                        if t_hit >= 0.001 && t_hit <= 100.0 {
                             rq.generate(t_hit);
                         }
                     }
                 }
             }
+            // The committed intersection's values are defined only when
+            // there is one, and barycentrics and the face only for a
+            // triangle (llvmpipe crashes reading them on a miss).
             let ctype = rq.committed_type();
-            let bary = rq.committed_barycentrics();
-            let ff: u32 = rq.committed_front_face() ? 1u : 0u;
+            var t: f32 = 0.0;
+            var bary_u: f32 = 0.0;
+            var bary_v: f32 = 0.0;
+            var custom_idx: u32 = 0u;
+            var prim_idx: u32 = 0u;
+            var ff: u32 = 0u;
+            var inst_id: u32 = 0u;
+            if ctype != 0u {
+                t = rq.committed_t();
+                custom_idx = rq.committed_instance_custom_index();
+                prim_idx = rq.committed_primitive_index();
+                inst_id = rq.committed_instance_id();
+            }
+            if ctype == 1u {
+                let bary = rq.committed_barycentrics();
+                bary_u = bary.x;
+                bary_v = bary.y;
+                ff = rq.committed_front_face() ? 1u : 0u;
+            }
             out_hits[gid] = HitOut {
                 committed_type: ctype,
-                t: rq.committed_t(),
-                bary_u: bary.x,
-                bary_v: bary.y,
-                custom_idx: rq.committed_instance_custom_index(),
-                prim_idx: rq.committed_primitive_index(),
+                t: t,
+                bary_u: bary_u,
+                bary_v: bary_v,
+                custom_idx: custom_idx,
+                prim_idx: prim_idx,
                 front_face: ff,
-                inst_id: rq.committed_instance_id(),
+                inst_id: inst_id,
             };
         }
     )";
