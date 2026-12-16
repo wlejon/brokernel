@@ -430,7 +430,9 @@ void MirBodyLowerer::emit_probe(uint32_t probe_idx, const Type& val_type, const 
         };
         brass::Value* tx = decode_coord(w0);
         brass::Value* ty = decode_coord(w1);
-        brass::Value* match = b.build_and(b.build_eq(fx, tx), b.build_eq(fy, ty));
+        brass::Value* mx = b.build_eq(fx, tx);
+        brass::Value* my = b.build_eq(fy, ty);
+        brass::Value* match = b.build_and(mx, my);
         lower_branch(match, [&] {
             int32_t base_off = static_cast<int32_t>(8 + probe_idx * 20);
             kb.buffer_store(4, 23, b.build_iconst_i32(base_off + 0), one_f);
@@ -447,8 +449,10 @@ void MirBodyLowerer::emit_probe(uint32_t probe_idx, const Type& val_type, const 
         brass::Value* tgx = b.build_load(brass::Type::i32(), gpu_probe_ptr, 0);
         brass::Value* tgy = b.build_load(brass::Type::i32(), gpu_probe_ptr, 4);
         brass::Value* tgz = b.build_load(brass::Type::i32(), gpu_probe_ptr, 8);
-        brass::Value* match = b.build_and(b.build_eq(gx, tgx),
-                                          b.build_and(b.build_eq(gy, tgy), b.build_eq(gz, tgz)));
+        brass::Value* mx = b.build_eq(gx, tgx);
+        brass::Value* my = b.build_eq(gy, tgy);
+        brass::Value* mz = b.build_eq(gz, tgz);
+        brass::Value* match = b.build_and(mx, b.build_and(my, mz));
         lower_branch(match, [&] {
             int32_t base_off = static_cast<int32_t>(16 + probe_idx * 20);
             brass::Value* zero_idx = b.build_iconst_i64(0);
@@ -524,7 +528,9 @@ void MirBodyLowerer::profile_flush() {
             brass::Value* v = sums[i];
             brass::Value* old = kb.buffer_atomic_add_u32(kSet, kBinding, b.build_iconst_i32(off), v);
             lower_branch(b.build_ult(b.build_add(old, v), old), [&] {
-                kb.buffer_atomic_add_u32(kSet, kBinding, b.build_iconst_i32(off + 4), b.build_iconst_i32(1));
+                brass::Value* hi_off = b.build_iconst_i32(off + 4);
+                brass::Value* one = b.build_iconst_i32(1);
+                kb.buffer_atomic_add_u32(kSet, kBinding, hi_off, one);
             }, {});
         }
     }, {});

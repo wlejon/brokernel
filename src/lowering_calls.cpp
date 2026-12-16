@@ -387,7 +387,9 @@ ValueList MirBodyLowerer::lower_call_expr(const Expr* e) {
     }
     if (n == "grid_uv") {
         auto uv_comp = [&](brass::Value* c, brass::Value* ext) {
-            brass::Value* cf = b.build_add(b.build_sitofp_f32_i32(c), b.build_fconst_f32(0.5f));
+            brass::Value* ci = b.build_sitofp_f32_i32(c);
+            brass::Value* half = b.build_fconst_f32(0.5f);
+            brass::Value* cf = b.build_add(ci, half);
             return b.build_sdiv(cf, b.build_sitofp_f32_i32(ext));
         };
         if (e->resolved_type.is_scalar()) return {uv_comp(gx, gw)};
@@ -396,7 +398,9 @@ ValueList MirBodyLowerer::lower_call_expr(const Expr* e) {
     }
     if (n == "grid_uv_f64") {
         auto uv_comp = [&](brass::Value* c, brass::Value* ext) {
-            brass::Value* cf = b.build_add(b.build_sitofp_f64_i32(c), b.build_fconst_f64(0.5));
+            brass::Value* ci = b.build_sitofp_f64_i32(c);
+            brass::Value* half = b.build_fconst_f64(0.5);
+            brass::Value* cf = b.build_add(ci, half);
             return b.build_sdiv(cf, b.build_sitofp_f64_i32(ext));
         };
         if (e->resolved_type.is_scalar()) return {uv_comp(gx, gw)};
@@ -417,11 +421,23 @@ ValueList MirBodyLowerer::lower_call_expr(const Expr* e) {
     auto get_lsz_z = [&] { return is_gpu ? kb.ntid_z() : (lsz_z ? lsz_z : b.build_iconst_i32(1)); };
     auto get_gid_x = [&] { return gx ? gx : (is_gpu ? kb.global_tid_x() : b.build_iconst_i32(0)); };
     auto get_gid_y = [&] {
-        if (is_gpu && root_fn.grid_dim < 2) return b.build_add(b.build_mul(kb.ctaid_y(), kb.ntid_y()), kb.tid_y());
+        if (is_gpu && root_fn.grid_dim < 2) {
+            brass::Value* cy = kb.ctaid_y();
+            brass::Value* ny = kb.ntid_y();
+            brass::Value* base_y = b.build_mul(cy, ny);
+            brass::Value* ty = kb.tid_y();
+            return b.build_add(base_y, ty);
+        }
         return gy ? gy : b.build_iconst_i32(0);
     };
     auto get_gid_z = [&] {
-        if (is_gpu && root_fn.grid_dim < 3) return b.build_add(b.build_mul(kb.ctaid_z(), kb.ntid_z()), kb.tid_z());
+        if (is_gpu && root_fn.grid_dim < 3) {
+            brass::Value* cz = kb.ctaid_z();
+            brass::Value* nz = kb.ntid_z();
+            brass::Value* base_z = b.build_mul(cz, nz);
+            brass::Value* tz = kb.tid_z();
+            return b.build_add(base_z, tz);
+        }
         return gz ? gz : b.build_iconst_i32(0);
     };
     if (n == "thread_id_x" || n == "local_id_x") return {get_lid_x()};
@@ -447,8 +463,12 @@ ValueList MirBodyLowerer::lower_call_expr(const Expr* e) {
     if (n == "local_invocation_index" || n == "local_index") {
         brass::Value* sx = get_lsz_x();
         brass::Value* sy = get_lsz_y();
-        brass::Value* xy = b.build_add(get_lid_x(), b.build_mul(get_lid_y(), sx));
-        return {b.build_add(xy, b.build_mul(get_lid_z(), b.build_mul(sx, sy)))};
+        brass::Value* lx = get_lid_x();
+        brass::Value* ly_sx = b.build_mul(get_lid_y(), sx);
+        brass::Value* xy = b.build_add(lx, ly_sx);
+        brass::Value* lz = get_lid_z();
+        brass::Value* sxsy = b.build_mul(sx, sy);
+        return {b.build_add(xy, b.build_mul(lz, sxsy))};
     }
     if (n == "subgroup_size") return {is_gpu ? b.build_call("spirv_subgroup_size", brass::Type::i32()) : b.build_iconst_i32(1)};
     if (n == "subgroup_invocation_id") return {is_gpu ? b.build_call("spirv_subgroup_local_id", brass::Type::i32()) : b.build_iconst_i32(0)};
@@ -561,9 +581,16 @@ ValueList MirBodyLowerer::lower_call_expr(const Expr* e) {
     }
     if (n == "cross") {
         ValueList a = lower_expr(e->args[0].get()), c = lower_expr(e->args[1].get());
-        return {b.build_sub(b.build_mul(a[1], c[2]), b.build_mul(a[2], c[1])),
-                b.build_sub(b.build_mul(a[2], c[0]), b.build_mul(a[0], c[2])),
-                b.build_sub(b.build_mul(a[0], c[1]), b.build_mul(a[1], c[0]))};
+        brass::Value* p0 = b.build_mul(a[1], c[2]);
+        brass::Value* q0 = b.build_mul(a[2], c[1]);
+        brass::Value* r0 = b.build_sub(p0, q0);
+        brass::Value* p1 = b.build_mul(a[2], c[0]);
+        brass::Value* q1 = b.build_mul(a[0], c[2]);
+        brass::Value* r1 = b.build_sub(p1, q1);
+        brass::Value* p2 = b.build_mul(a[0], c[1]);
+        brass::Value* q2 = b.build_mul(a[1], c[0]);
+        brass::Value* r2 = b.build_sub(p2, q2);
+        return {r0, r1, r2};
     }
     if (n == "reflect") {
         ValueList iv = lower_expr(e->args[0].get()), nv = lower_expr(e->args[1].get());
@@ -597,12 +624,18 @@ ValueList MirBodyLowerer::lower_call_expr(const Expr* e) {
         brass::Value* one = d ? b.build_fconst_f64(1.0) : b.build_fconst_f32(1.0f);
         brass::Value* dt = b.build_mul(nv[0], iv[0]);
         for (size_t i = 1; i < nv.size(); ++i) dt = b.build_add(dt, b.build_mul(nv[i], iv[i]));
-        brass::Value* k = b.build_sub(one, b.build_mul(b.build_mul(eta, eta), b.build_sub(one, b.build_mul(dt, dt))));
+        brass::Value* eta2 = b.build_mul(eta, eta);
+        brass::Value* one_minus_dt2 = b.build_sub(one, b.build_mul(dt, dt));
+        brass::Value* k = b.build_sub(one, b.build_mul(eta2, one_minus_dt2));
         brass::Value* tir = b.build_slt(k, zero);
-        brass::Value* f = b.build_add(b.build_mul(eta, dt), b.build_sqrt(b.build_fmax(k, zero)));
+        brass::Value* eta_dt = b.build_mul(eta, dt);
+        brass::Value* sq = b.build_sqrt(b.build_fmax(k, zero));
+        brass::Value* f = b.build_add(eta_dt, sq);
         ValueList out;
         for (size_t i = 0; i < iv.size(); ++i) {
-            brass::Value* r = b.build_sub(b.build_mul(eta, iv[i]), b.build_mul(f, nv[i]));
+            brass::Value* eta_i = b.build_mul(eta, iv[i]);
+            brass::Value* f_n = b.build_mul(f, nv[i]);
+            brass::Value* r = b.build_sub(eta_i, f_n);
             out.push_back(b.build_select(tir, zero, r));
         }
         return out;

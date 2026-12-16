@@ -98,7 +98,10 @@ CompileResult Compiler::compile_uncached(
                                  g.descriptor_binding, g.type, g.image_format});
     }
     std::sort(res.resources.begin(), res.resources.end(), [](const ResourceInfo& a, const ResourceInfo& b) {
-        return a.set != b.set ? a.set < b.set : a.binding < b.binding;
+        if (a.set != b.set) return a.set < b.set;
+        if (a.binding != b.binding) return a.binding < b.binding;
+        if (a.module != b.module) return a.module < b.module;
+        return a.name < b.name;
     });
 
     bool any_explicit_kernel = false;

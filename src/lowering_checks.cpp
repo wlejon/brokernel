@@ -100,8 +100,10 @@ void emit_record_probe_if_scalar(
     brass::BasicBlock* done_bb = b.side_block("probe_if_done");
     sb.build_br_if(sb.build_ult(slot, cap), write_bb, done_bb);
     sb.position_at_end(write_bb);
-    brass::Value* base_idx =
-        sb.build_add(sb.build_iconst_i64(2), sb.build_mul(sb.build_zext_i64(slot), sb.build_iconst_i64(9)));
+    brass::Value* two64 = sb.build_iconst_i64(2);
+    brass::Value* slot64 = sb.build_zext_i64(slot);
+    brass::Value* nine64 = sb.build_iconst_i64(9);
+    brass::Value* base_idx = sb.build_add(two64, sb.build_mul(slot64, nine64));
     auto write_w = [&](int32_t off, brass::Value* v) {
         brass::Value* idx = off == 0 ? base_idx : sb.build_add(base_idx, sb.build_iconst_i64(off));
         sb.build_store_indexed(brass::Type::i32(), ptr, idx, 4, 0, v);
@@ -197,9 +199,10 @@ void MirBodyLowerer::emit_check(const std::string& label, brass::Value* cond) {
             brass::BasicBlock* lnext = b.side_block("check_lane_next");
             sb.build_br_if(sb.build_ne(lbad, zero32), lhit, lnext);
             sb.position_at_end(lhit);
-            emit_record_check_scalar(
-                kb, b, is_gpu, ptr, 1u, label_id,
-                b.lane_of(gx, i), b.lane_of(gy, i), b.lane_of(gz, i), zero32, zero32);
+            brass::Value* lgx = b.lane_of(gx, i);
+            brass::Value* lgy = b.lane_of(gy, i);
+            brass::Value* lgz = b.lane_of(gz, i);
+            emit_record_check_scalar(kb, b, is_gpu, ptr, 1u, label_id, lgx, lgy, lgz, zero32, zero32);
             sb.build_br(lnext);
             sb.position_at_end(lnext);
         }
@@ -253,9 +256,11 @@ void MirBodyLowerer::emit_probe_if(uint32_t probe_idx, brass::Value* cond, const
             for (size_t c = 0; c < 4 && c < vals.size(); ++c) {
                 w[c] = encode_probe_if_scalar_u32(sb, b.lane_of(vals[c], i), val_type.scalar);
             }
+            brass::Value* lgx = b.lane_of(gx, i);
+            brass::Value* lgy = b.lane_of(gy, i);
+            brass::Value* lgz = b.lane_of(gz, i);
             emit_record_probe_if_scalar(
-                kb, b, is_gpu, ptr, probe_idx, lanes_count,
-                b.lane_of(gx, i), b.lane_of(gy, i), b.lane_of(gz, i), w[0], w[1], w[2], w[3]);
+                kb, b, is_gpu, ptr, probe_idx, lanes_count, lgx, lgy, lgz, w[0], w[1], w[2], w[3]);
             sb.build_br(lnext);
             sb.position_at_end(lnext);
         }
@@ -322,9 +327,9 @@ void MirBodyLowerer::emit_trap_non_finite(
             brass::BasicBlock* ldone = b.side_block("nf_done");
             sb.build_br_if(cond_s, lhit, ldone);
             sb.position_at_end(lhit);
-            emit_record_check_scalar(
-                kb, b, is_gpu, ptr, 2u, label_id, gx, gy, gz,
-                extract_scalar_bits_lo(sb, v, sk), extract_scalar_bits_hi(sb, v, sk));
+            brass::Value* lo = extract_scalar_bits_lo(sb, v, sk);
+            brass::Value* hi = extract_scalar_bits_hi(sb, v, sk);
+            emit_record_check_scalar(kb, b, is_gpu, ptr, 2u, label_id, gx, gy, gz, lo, hi);
             sb.build_br(ldone);
             sb.position_at_end(ldone);
         } else {
@@ -338,10 +343,12 @@ void MirBodyLowerer::emit_trap_non_finite(
                 sb.build_br_if(lbad, lhit, lnext);
                 sb.position_at_end(lhit);
                 brass::Value* sv = b.lane_of(v, i);
-                emit_record_check_scalar(
-                    kb, b, is_gpu, ptr, 2u, label_id,
-                    b.lane_of(gx, i), b.lane_of(gy, i), b.lane_of(gz, i),
-                    extract_scalar_bits_lo(sb, sv, sk), extract_scalar_bits_hi(sb, sv, sk));
+                brass::Value* lgx = b.lane_of(gx, i);
+                brass::Value* lgy = b.lane_of(gy, i);
+                brass::Value* lgz = b.lane_of(gz, i);
+                brass::Value* lo = extract_scalar_bits_lo(sb, sv, sk);
+                brass::Value* hi = extract_scalar_bits_hi(sb, sv, sk);
+                emit_record_check_scalar(kb, b, is_gpu, ptr, 2u, label_id, lgx, lgy, lgz, lo, hi);
                 sb.build_br(lnext);
                 sb.position_at_end(lnext);
             }

@@ -34,7 +34,10 @@ struct Math {
     brass::Value* sel(brass::Value* cond, brass::Value* t, brass::Value* f) { return b.build_select(cond, t, f); }
     brass::Value* abs(brass::Value* x) { return b.build_fabs(x); }
     brass::Value* floor(brass::Value* x) { return b.build_floor(x); }
-    brass::Value* clamp(brass::Value* x, double lo, double hi) { return b.build_fmin(b.build_fmax(x, c(lo)), c(hi)); }
+    brass::Value* clamp(brass::Value* x, double lo, double hi) {
+        brass::Value* vlo = b.build_fmax(x, c(lo));
+        return b.build_fmin(vlo, c(hi));
+    }
     brass::Value* inf() { return c(std::numeric_limits<double>::infinity()); }
     brass::Value* nan() { return c(std::numeric_limits<double>::quiet_NaN()); }
 
@@ -42,45 +45,59 @@ struct Math {
     brass::Value* horner(brass::Value* x, std::initializer_list<double> coeffs) {
         auto it = coeffs.begin();
         brass::Value* p = c(*it++);
-        for (; it != coeffs.end(); ++it) p = add(mul(p, x), c(*it));
+        for (; it != coeffs.end(); ++it) {
+            brass::Value* px = mul(p, x);
+            p = add(px, c(*it));
+        }
         return p;
     }
 
     // The sign/exponent bits: x's magnitude bits as an integer of x's width.
     brass::Value* magnitude_bits(brass::Value* x) {
-        if (d) return b.build_and(b.build_bitcast_i64_f64(x), b.build_iconst_i64(0x7fffffffffffffffLL));
-        return b.build_and(b.build_bitcast_i32_f32(x), b.build_iconst_i32(0x7fffffff));
+        if (d) {
+            brass::Value* bits = b.build_bitcast_i64_f64(x);
+            return b.build_and(bits, b.build_iconst_i64(0x7fffffffffffffffLL));
+        }
+        brass::Value* bits = b.build_bitcast_i32_f32(x);
+        return b.build_and(bits, b.build_iconst_i32(0x7fffffff));
     }
     brass::Value* is_nan(brass::Value* x) {
-        if (d) return b.build_sgt(magnitude_bits(x), b.build_iconst_i64(0x7ff0000000000000LL));
-        return b.build_sgt(magnitude_bits(x), b.build_iconst_i32(0x7f800000));
+        brass::Value* mag = magnitude_bits(x);
+        if (d) return b.build_sgt(mag, b.build_iconst_i64(0x7ff0000000000000LL));
+        return b.build_sgt(mag, b.build_iconst_i32(0x7f800000));
     }
     brass::Value* is_inf(brass::Value* x) {
-        if (d) return b.build_eq(magnitude_bits(x), b.build_iconst_i64(0x7ff0000000000000LL));
-        return b.build_eq(magnitude_bits(x), b.build_iconst_i32(0x7f800000));
+        brass::Value* mag = magnitude_bits(x);
+        if (d) return b.build_eq(mag, b.build_iconst_i64(0x7ff0000000000000LL));
+        return b.build_eq(mag, b.build_iconst_i32(0x7f800000));
     }
 
     // 2^k for an integral k in the normal exponent range.
     brass::Value* pow2_normal(brass::Value* k) {
         if (d) {
-            brass::Value* e = b.build_add(b.build_fptosi_i64(k), b.build_iconst_i64(1023));
+            brass::Value* ki = b.build_fptosi_i64(k);
+            brass::Value* e = b.build_add(ki, b.build_iconst_i64(1023));
             return b.build_bitcast_f64_i64(b.build_shl(e, b.build_iconst_i64(52)));
         }
-        brass::Value* e = b.build_add(b.build_fptosi_i32_f32(k), b.build_iconst_i32(127));
+        brass::Value* ki = b.build_fptosi_i32_f32(k);
+        brass::Value* e = b.build_add(ki, b.build_iconst_i32(127));
         return b.build_bitcast_f32_i32(b.build_shl(e, b.build_iconst_i32(23)));
     }
     // p * 2^k for |k| up to twice the exponent bias, as two in-range factors
     // (the result underflows gracefully to a subnormal).
     brass::Value* scale(brass::Value* p, brass::Value* k) {
         brass::Value* k1 = floor(mul(k, c(0.5)));
-        return mul(mul(p, pow2_normal(k1)), pow2_normal(sub(k, k1)));
+        brass::Value* p1 = mul(p, pow2_normal(k1));
+        brass::Value* p2 = pow2_normal(sub(k, k1));
+        return mul(p1, p2);
     }
 
     // ---- sin / cos / tan ------------------------------------------------
 
     // x = k pi/2 + r, |r| <= pi/4; q = k mod 4 (an exact float in 0..3).
     void reduce_half_pi(brass::Value* x, brass::Value*& r, brass::Value*& q) {
-        brass::Value* k = floor(add(mul(x, c(0.63661977236758134308)), c(0.5)));
+        brass::Value* scaled = mul(x, c(0.63661977236758134308));
+        brass::Value* k = floor(add(scaled, c(0.5)));
         if (d) {
             r = sub(x, mul(k, c(1.57079632673412561417e+00)));
             r = sub(r, mul(k, c(6.07710050650619224932e-11)));
@@ -90,7 +107,9 @@ struct Math {
             r = sub(r, mul(k, c(4.837512969970703125e-4)));
             r = sub(r, mul(k, c(7.54978995489188216e-8)));
         }
-        q = sub(k, mul(c(4.0), floor(mul(k, c(0.25)))));
+        brass::Value* c4 = c(4.0);
+        brass::Value* k4 = floor(mul(k, c(0.25)));
+        q = sub(k, mul(c4, k4));
     }
     brass::Value* sin_poly(brass::Value* r) {
         brass::Value* z = mul(r, r);
@@ -106,30 +125,45 @@ struct Math {
                                          -2.75573143513906633035e-07, 2.48015872894767294178e-05,
                                          -1.38888888888741095749e-03, 4.16666666666666019037e-02})
                             : horner(z, {2.443315711809948e-5, -1.388731625493765e-3, 4.166664568298827e-2});
-        return add(sub(c(1.0), mul(c(0.5), z)), mul(mul(z, z), p));
+        brass::Value* c1 = c(1.0);
+        brass::Value* half_z = mul(c(0.5), z);
+        brass::Value* base = sub(c1, half_z);
+        brass::Value* tail = mul(mul(z, z), p);
+        return add(base, tail);
     }
     // Picks by quadrant: q0, q1, q2, q3.
     brass::Value* by_quadrant(brass::Value* q, brass::Value* v0, brass::Value* v1, brass::Value* v2, brass::Value* v3) {
-        return sel(lt(q, c(0.5)), v0, sel(lt(q, c(1.5)), v1, sel(lt(q, c(2.5)), v2, v3)));
+        brass::Value* lt0 = lt(q, c(0.5));
+        brass::Value* lt1 = lt(q, c(1.5));
+        brass::Value* lt2 = lt(q, c(2.5));
+        brass::Value* s2 = sel(lt2, v2, v3);
+        brass::Value* s1 = sel(lt1, v1, s2);
+        return sel(lt0, v0, s1);
     }
     brass::Value* sin(brass::Value* x) {
         brass::Value *r, *q;
         reduce_half_pi(x, r, q);
         brass::Value* s = sin_poly(r);
         brass::Value* co = cos_poly(r);
-        return by_quadrant(q, s, co, neg(s), neg(co));
+        brass::Value* ns = neg(s);
+        brass::Value* nco = neg(co);
+        return by_quadrant(q, s, co, ns, nco);
     }
     brass::Value* cos(brass::Value* x) {
         brass::Value *r, *q;
         reduce_half_pi(x, r, q);
         brass::Value* s = sin_poly(r);
         brass::Value* co = cos_poly(r);
-        return by_quadrant(q, co, neg(s), neg(co), s);
+        brass::Value* ns = neg(s);
+        brass::Value* nco = neg(co);
+        return by_quadrant(q, co, ns, nco, s);
     }
     brass::Value* tan(brass::Value* x) {
         brass::Value *r, *q;
         reduce_half_pi(x, r, q);
-        brass::Value* t = div(sin_poly(r), cos_poly(r));
+        brass::Value* sp = sin_poly(r);
+        brass::Value* cp = cos_poly(r);
+        brass::Value* t = div(sp, cp);
         brass::Value* cot = div(c(-1.0), t);
         return by_quadrant(q, t, cot, t, cot);
     }
@@ -147,16 +181,22 @@ struct Math {
     }
     // Overflow to +inf above `hi`, to 0 below `lo`, NaN through.
     brass::Value* exp_edges(brass::Value* x, brass::Value* v, double lo, double hi) {
-        brass::Value* r = sel(gt(x, c(hi)), inf(), sel(lt(x, c(lo)), c(0.0), v));
+        brass::Value* over = gt(x, c(hi));
+        brass::Value* inf_v = inf();
+        brass::Value* under = lt(x, c(lo));
+        brass::Value* zero = c(0.0);
+        brass::Value* r = sel(over, inf_v, sel(under, zero, v));
         return sel(is_nan(x), x, r);
     }
     brass::Value* exp(brass::Value* x) {
         const double lo = d ? -745.2 : -104.0;
         const double hi = d ? 709.782712893384 : 88.72283905206835;
         brass::Value* xc = clamp(x, lo, hi);
-        brass::Value* k = floor(add(mul(xc, c(1.44269504088896340736)), c(0.5)));
-        brass::Value* r = d ? sub(sub(xc, mul(k, c(6.93147180369123816490e-01))), mul(k, c(1.90821492927058770002e-10)))
-                            : sub(sub(xc, mul(k, c(0.693359375))), mul(k, c(-2.12194440e-4)));
+        brass::Value* scaled = mul(xc, c(1.44269504088896340736));
+        brass::Value* k = floor(add(scaled, c(0.5)));
+        brass::Value* r1 = sub(xc, mul(k, c(d ? 6.93147180369123816490e-01 : 0.693359375)));
+        brass::Value* r2 = mul(k, c(d ? 1.90821492927058770002e-10 : -2.12194440e-4));
+        brass::Value* r = sub(r1, r2);
         return exp_edges(x, scale(exp_poly(r), k), lo, hi);
     }
     brass::Value* exp2(brass::Value* x) {
@@ -164,7 +204,8 @@ struct Math {
         const double hi = d ? 1024.0 : 128.0;
         brass::Value* xc = clamp(x, lo, hi);
         brass::Value* k = floor(add(xc, c(0.5)));
-        brass::Value* r = mul(sub(xc, k), c(0.69314718055994530942)); // x - k is exact
+        brass::Value* diff = sub(xc, k);
+        brass::Value* r = mul(diff, c(0.69314718055994530942)); // x - k is exact
         brass::Value* v = scale(exp_poly(r), k);
         // exp2 of exactly hi overflows; of lo underflows: the edges are exclusive.
         return exp_edges(x, v, lo, hi - (d ? 1e-9 : 1e-4));
@@ -180,25 +221,33 @@ struct Math {
         brass::Value* m;
         if (d) {
             brass::Value* bits = b.build_bitcast_i64_f64(xs);
-            brass::Value* ebits = b.build_and(b.build_lshr(bits, b.build_iconst_i64(52)), b.build_iconst_i64(0x7ff));
+            brass::Value* sh = b.build_lshr(bits, b.build_iconst_i64(52));
+            brass::Value* ebits = b.build_and(sh, b.build_iconst_i64(0x7ff));
             e = b.build_sitofp_f64_i64(b.build_sub(ebits, b.build_iconst_i64(1023)));
-            brass::Value* mbits = b.build_or(b.build_and(bits, b.build_iconst_i64(0x000fffffffffffffLL)),
-                                             b.build_iconst_i64(0x3ff0000000000000LL));
+            brass::Value* frac = b.build_and(bits, b.build_iconst_i64(0x000fffffffffffffLL));
+            brass::Value* mbits = b.build_or(frac, b.build_iconst_i64(0x3ff0000000000000LL));
             m = b.build_bitcast_f64_i64(mbits);
         } else {
             brass::Value* bits = b.build_bitcast_i32_f32(xs);
-            brass::Value* ebits = b.build_and(b.build_lshr(bits, b.build_iconst_i32(23)), b.build_iconst_i32(0xff));
+            brass::Value* sh = b.build_lshr(bits, b.build_iconst_i32(23));
+            brass::Value* ebits = b.build_and(sh, b.build_iconst_i32(0xff));
             e = b.build_sitofp_f32_i32(b.build_sub(ebits, b.build_iconst_i32(127)));
-            brass::Value* mbits = b.build_or(b.build_and(bits, b.build_iconst_i32(0x007fffff)),
-                                             b.build_iconst_i32(0x3f800000));
+            brass::Value* frac = b.build_and(bits, b.build_iconst_i32(0x007fffff));
+            brass::Value* mbits = b.build_or(frac, b.build_iconst_i32(0x3f800000));
             m = b.build_bitcast_f32_i32(mbits);
         }
-        e = sub(e, sel(small, c(d ? 54.0 : 24.0), c(0.0)));
+        brass::Value* c_sub = c(d ? 54.0 : 24.0);
+        brass::Value* c_zero = c(0.0);
+        e = sub(e, sel(small, c_sub, c_zero));
         brass::Value* hi = gt(m, c(1.41421356237309504880));
         m = sel(hi, mul(m, c(0.5)), m);
-        e = add(e, sel(hi, c(1.0), c(0.0)));
+        brass::Value* c_one = c(1.0);
+        brass::Value* c_z2 = c(0.0);
+        e = add(e, sel(hi, c_one, c_z2));
         // ln m = 2 atanh(s), s = (m - 1) / (m + 1), |s| <= 0.1716.
-        brass::Value* s = div(sub(m, c(1.0)), add(m, c(1.0)));
+        brass::Value* m_sub = sub(m, c(1.0));
+        brass::Value* m_add = add(m, c(1.0));
+        brass::Value* s = div(m_sub, m_add);
         brass::Value* z = mul(s, s);
         brass::Value* p = d ? horner(z, {2.0 / 21.0, 2.0 / 19.0, 2.0 / 17.0, 2.0 / 15.0, 2.0 / 13.0, 2.0 / 11.0,
                                          2.0 / 9.0, 2.0 / 7.0, 2.0 / 5.0, 2.0 / 3.0, 2.0})
@@ -207,16 +256,23 @@ struct Math {
     }
     // log of 0 is -inf, of +inf +inf, of a negative (-inf too) NaN; NaN through.
     brass::Value* log_edges(brass::Value* x, brass::Value* v) {
-        brass::Value* r = sel(gt(x, c(0.0)), v, neg(inf()));
-        r = sel(is_inf(x), inf(), r);
-        r = sel(lt(x, c(0.0)), nan(), r);
+        brass::Value* pos = gt(x, c(0.0));
+        brass::Value* ninf = neg(inf());
+        brass::Value* r = sel(pos, v, ninf);
+        brass::Value* inf_c = is_inf(x);
+        brass::Value* pinf = inf();
+        r = sel(inf_c, pinf, r);
+        brass::Value* neg_c = lt(x, c(0.0));
+        brass::Value* nan_v = nan();
+        r = sel(neg_c, nan_v, r);
         return sel(is_nan(x), x, r);
     }
     brass::Value* log(brass::Value* x) {
         brass::Value* e;
         brass::Value* lm = log_mantissa(x, e);
-        brass::Value* v = d ? add(mul(e, c(6.93147180369123816490e-01)), add(lm, mul(e, c(1.90821492927058770002e-10))))
-                            : add(mul(e, c(0.693359375)), add(lm, mul(e, c(-2.12194440e-4))));
+        brass::Value* hi_t = mul(e, c(d ? 6.93147180369123816490e-01 : 0.693359375));
+        brass::Value* lo_t = add(lm, mul(e, c(d ? 1.90821492927058770002e-10 : -2.12194440e-4)));
+        brass::Value* v = add(hi_t, lo_t);
         return log_edges(x, v);
     }
     brass::Value* log2(brass::Value* x) {
@@ -231,7 +287,9 @@ struct Math {
     brass::Value* atan01(brass::Value* t) {
         // Above tan(pi/8): atan(t) = pi/4 + atan((t - 1) / (t + 1)).
         brass::Value* big = gt(t, c(0.41421356237309504880));
-        brass::Value* u = sel(big, div(sub(t, c(1.0)), add(t, c(1.0))), t);
+        brass::Value* t_sub = sub(t, c(1.0));
+        brass::Value* t_add = add(t, c(1.0));
+        brass::Value* u = sel(big, div(t_sub, t_add), t);
         brass::Value* z = mul(u, u);
         brass::Value* a;
         if (d) {
@@ -246,15 +304,23 @@ struct Math {
             brass::Value* p = horner(z, {8.05374449538e-2, -1.38776856032e-1, 1.99777106478e-1, -3.33329491539e-1});
             a = add(u, mul(mul(u, z), p));
         }
-        return add(a, sel(big, c(0.78539816339744830962), c(0.0)));
+        brass::Value* qpi = c(0.78539816339744830962);
+        brass::Value* zero = c(0.0);
+        return add(a, sel(big, qpi, zero));
     }
     // The sign bit, so -0 counts as negative.
     brass::Value* sign_bit(brass::Value* x) {
-        if (d) return b.build_slt(b.build_bitcast_i64_f64(x), b.build_iconst_i64(0));
-        return b.build_slt(b.build_bitcast_i32_f32(x), b.build_iconst_i32(0));
+        if (d) {
+            brass::Value* bits = b.build_bitcast_i64_f64(x);
+            return b.build_slt(bits, b.build_iconst_i64(0));
+        }
+        brass::Value* bits = b.build_bitcast_i32_f32(x);
+        return b.build_slt(bits, b.build_iconst_i32(0));
     }
     brass::Value* copysign_of(brass::Value* mag, brass::Value* sign_src) {
-        return sel(sign_bit(sign_src), neg(mag), mag);
+        brass::Value* sb = sign_bit(sign_src);
+        brass::Value* nmag = neg(mag);
+        return sel(sb, nmag, mag);
     }
     brass::Value* atan(brass::Value* x) {
         brass::Value* a = abs(x);
@@ -269,20 +335,38 @@ struct Math {
         brass::Value* ay = abs(y);
         brass::Value* mx = b.build_fmax(ax, ay);
         brass::Value* mn = b.build_fmin(ax, ay);
-        brass::Value* t = sel(gt(mx, c(0.0)), div(mn, mx), c(0.0));
+        brass::Value* mx_pos = gt(mx, c(0.0));
+        brass::Value* ratio = div(mn, mx);
+        brass::Value* zero = c(0.0);
+        brass::Value* t = sel(mx_pos, ratio, zero);
         // Both infinite: the ratio is 1 (a 45-degree multiple).
-        t = sel(b.build_and(is_inf(ax), is_inf(ay)), c(1.0), t);
+        brass::Value* inf_x = is_inf(ax);
+        brass::Value* inf_y = is_inf(ay);
+        brass::Value* both_inf = b.build_and(inf_x, inf_y);
+        t = sel(both_inf, c(1.0), t);
         brass::Value* r = atan01(t);
-        r = sel(gt(ay, ax), sub(c(1.57079632679489661923), r), r);
-        r = sel(sign_bit(x), sub(c(3.14159265358979323846), r), r);
+        brass::Value* gt_yx = gt(ay, ax);
+        brass::Value* hpi_r = sub(c(1.57079632679489661923), r);
+        r = sel(gt_yx, hpi_r, r);
+        brass::Value* neg_x = sign_bit(x);
+        brass::Value* pi_r = sub(c(3.14159265358979323846), r);
+        r = sel(neg_x, pi_r, r);
         r = copysign_of(r, y);
-        return sel(b.build_or(is_nan(x), is_nan(y)), add(x, y), r);
+        brass::Value* nan_x = is_nan(x);
+        brass::Value* nan_y = is_nan(y);
+        brass::Value* any_nan = b.build_or(nan_x, nan_y);
+        brass::Value* sum_xy = add(x, y);
+        return sel(any_nan, sum_xy, r);
     }
     brass::Value* asin(brass::Value* x) {
-        return atan2(x, b.build_sqrt(mul(sub(c(1.0), x), add(c(1.0), x))));
+        brass::Value* omx = sub(c(1.0), x);
+        brass::Value* opx = add(c(1.0), x);
+        return atan2(x, b.build_sqrt(mul(omx, opx)));
     }
     brass::Value* acos(brass::Value* x) {
-        return atan2(b.build_sqrt(mul(sub(c(1.0), x), add(c(1.0), x))), x);
+        brass::Value* omx = sub(c(1.0), x);
+        brass::Value* opx = add(c(1.0), x);
+        return atan2(b.build_sqrt(mul(omx, opx)), x);
     }
 
     // ---- hyperbolic -----------------------------------------------------------
@@ -297,22 +381,38 @@ struct Math {
     }
     brass::Value* sinh(brass::Value* x) {
         brass::Value* ex = exp(x);
-        brass::Value* big = mul(c(0.5), sub(ex, div(c(1.0), ex)));
-        return sel(gt(abs(x), c(0.5)), big, sinh_small(x));
+        brass::Value* half = c(0.5);
+        brass::Value* diff = sub(ex, div(c(1.0), ex));
+        brass::Value* big = mul(half, diff);
+        brass::Value* ax = abs(x);
+        brass::Value* is_big = gt(ax, c(0.5));
+        brass::Value* sm = sinh_small(x);
+        return sel(is_big, big, sm);
     }
     brass::Value* cosh(brass::Value* x) {
         brass::Value* ex = exp(abs(x));
-        return mul(c(0.5), add(ex, div(c(1.0), ex)));
+        brass::Value* half = c(0.5);
+        brass::Value* sum = add(ex, div(c(1.0), ex));
+        return mul(half, sum);
     }
     brass::Value* tanh(brass::Value* x) {
         // Past 22 (f64) / 10 (f32) tanh rounds to +-1.
         const double lim = d ? 22.0 : 10.0;
         brass::Value* xc = clamp(x, -lim, lim);
-        brass::Value* e2 = exp(mul(c(2.0), abs(xc)));
-        brass::Value* big = div(sub(e2, c(1.0)), add(e2, c(1.0)));
+        brass::Value* two = c(2.0);
+        brass::Value* axc = abs(xc);
+        brass::Value* e2 = exp(mul(two, axc));
+        brass::Value* e2_sub = sub(e2, c(1.0));
+        brass::Value* e2_add = add(e2, c(1.0));
+        brass::Value* big = div(e2_sub, e2_add);
         brass::Value* s = sinh_small(xc);
-        brass::Value* small = div(s, b.build_sqrt(add(c(1.0), mul(s, s))));
-        brass::Value* r = sel(gt(abs(xc), c(0.5)), copysign_of(big, xc), small);
+        brass::Value* one = c(1.0);
+        brass::Value* ss = mul(s, s);
+        brass::Value* small = div(s, b.build_sqrt(add(one, ss)));
+        brass::Value* axc2 = abs(xc);
+        brass::Value* is_big = gt(axc2, c(0.5));
+        brass::Value* cs = copysign_of(big, xc);
+        brass::Value* r = sel(is_big, cs, small);
         return sel(is_nan(x), x, r);
     }
 
@@ -321,7 +421,11 @@ struct Math {
     // odd-integer exponent case, as in GLSL).
     brass::Value* pow(brass::Value* x, brass::Value* y) {
         brass::Value* r = exp2(mul(y, log2(x)));
-        return sel(b.build_or(b.build_eq(y, c(0.0)), b.build_eq(x, c(1.0))), c(1.0), r);
+        brass::Value* y0 = b.build_eq(y, c(0.0));
+        brass::Value* x1 = b.build_eq(x, c(1.0));
+        brass::Value* is_one = b.build_or(y0, x1);
+        brass::Value* one = c(1.0);
+        return sel(is_one, one, r);
     }
 };
 
@@ -405,8 +509,9 @@ ValueList MirBodyLowerer::lower_stencil_read(const Expr* stencil, const Type& st
     if (!x_interior) x = clamp_coord(x, gw);
     brass::Value* y = (st.dimension >= 2) ? clamp_coord(b.build_add(gy, offset(1)), gh) : b.build_iconst_i32(0);
     brass::Value* z = (st.dimension >= 3) ? clamp_coord(b.build_add(gz, offset(2)), gd) : b.build_iconst_i32(0);
-    return load_element_from_buffer(st.element_type(), at_cells(base, st.dimension),
-                                    compute_linear_index(st.dimension, x, y, z));
+    ValueList cells = at_cells(base, st.dimension);
+    brass::Value* lin = compute_linear_index(st.dimension, x, y, z);
+    return load_element_from_buffer(st.element_type(), cells, lin);
 }
 
 brass::Value* MirBodyLowerer::compute_linear_index(uint32_t dim, brass::Value* x, brass::Value* y, brass::Value* z) {
@@ -619,11 +724,16 @@ brass::Value* MirBodyLowerer::lower_scalar_math_1(const std::string& name, brass
                                                                            : b.build_iconst_i32(1);
     if (name == "abs") {
         if (is_fp) return b.build_fabs(x);
-        return b.build_select(b.build_slt(x, zero), b.build_neg(x), x);
+        brass::Value* neg_c = b.build_slt(x, zero);
+        brass::Value* nx = b.build_neg(x);
+        return b.build_select(neg_c, nx, x);
     }
     if (name == "sign") {
         brass::Value* neg_one = b.build_neg(one);
-        return b.build_select(b.build_sgt(x, zero), one, b.build_select(b.build_slt(x, zero), neg_one, zero));
+        brass::Value* gt_z = b.build_sgt(x, zero);
+        brass::Value* lt_z = b.build_slt(x, zero);
+        brass::Value* neg_or_z = b.build_select(lt_z, neg_one, zero);
+        return b.build_select(gt_z, one, neg_or_z);
     }
     if (name == "sqrt") return b.build_sqrt(x);
     if (name == "rsqrt" || name == "inversesqrt") {
@@ -633,7 +743,12 @@ brass::Value* MirBodyLowerer::lower_scalar_math_1(const std::string& name, brass
     if (name == "floor") return b.build_floor(x);
     if (name == "ceil") return b.build_ceil(x);
     if (name == "round") return b.build_round(x);
-    if (name == "trunc") return b.build_select(b.build_sge(x, zero), b.build_floor(x), b.build_ceil(x));
+    if (name == "trunc") {
+        brass::Value* ge_z = b.build_sge(x, zero);
+        brass::Value* fl = b.build_floor(x);
+        brass::Value* ce = b.build_ceil(x);
+        return b.build_select(ge_z, fl, ce);
+    }
     if (name == "fract") return b.build_sub(x, b.build_floor(x));
     if (name == "saturate") return b.build_fmin(b.build_fmax(x, zero), one);
     if (name == "degrees") {
@@ -695,7 +810,10 @@ brass::Value* MirBodyLowerer::lower_scalar_math_2(const std::string& name, brass
         if (!is_fp) return is_unsigned ? b.build_umod(a, c) : b.build_smod(a, c);
         brass::Value* zero = (sk == ScalarKind::F64) ? b.build_fconst_f64(0.0) : b.build_fconst_f32(0.0f);
         brass::Value* q = b.build_sdiv(a, c);
-        q = b.build_select(b.build_sge(q, zero), b.build_floor(q), b.build_ceil(q));
+        brass::Value* ge_z = b.build_sge(q, zero);
+        brass::Value* fl = b.build_floor(q);
+        brass::Value* ce = b.build_ceil(q);
+        q = b.build_select(ge_z, fl, ce);
         return b.build_sub(a, b.build_mul(c, q));
     }
     diags.error(SourceSpan{}, "internal: no lowering for builtin '" + name + "'");
@@ -722,7 +840,9 @@ brass::Value* MirBodyLowerer::lower_scalar_math_3(const std::string& name, brass
         brass::Value* one = (sk == ScalarKind::F64) ? b.build_fconst_f64(1.0) : b.build_fconst_f32(1.0f);
         brass::Value* two = (sk == ScalarKind::F64) ? b.build_fconst_f64(2.0) : b.build_fconst_f32(2.0f);
         brass::Value* three = (sk == ScalarKind::F64) ? b.build_fconst_f64(3.0) : b.build_fconst_f32(3.0f);
-        brass::Value* raw = b.build_sdiv(b.build_sub(z, x), b.build_sub(y, x));
+        brass::Value* num = b.build_sub(z, x);
+        brass::Value* den = b.build_sub(y, x);
+        brass::Value* raw = b.build_sdiv(num, den);
         brass::Value* t = b.build_fmin(b.build_fmax(raw, zero), one);
         brass::Value* tt = b.build_mul(t, t);
         return b.build_mul(tt, b.build_sub(three, b.build_mul(two, t)));

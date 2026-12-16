@@ -248,10 +248,12 @@ bool lower_kernel_direct_cpu_mir(
             case ScalarKind::F64:
                 out_val = rvals[0];
                 break;
-            case ScalarKind::DF32:
-                out_val = b.build_add(b.build_fpext_f64_f32(rvals[0]),
-                                      b.build_fpext_f64_f32(rvals[1]));
+            case ScalarKind::DF32: {
+                brass::Value* hi = b.build_fpext_f64_f32(rvals[0]);
+                brass::Value* lo = b.build_fpext_f64_f32(rvals[1]);
+                out_val = b.build_add(hi, lo);
                 break;
+            }
             case ScalarKind::Bool:
                 out_val = b.build_ne(rvals[0], b.build_iconst_i32(0));
                 break;

@@ -168,7 +168,9 @@ brass::Function* build_cpu_grid(brass::Module& m, const CheckedModule& mod, cons
     brass::Value* y1_in = load_frame(b, brass::Type::i32(), shape_ptr, 40);
     brass::Value* z0_in = load_frame(b, brass::Type::i32(), shape_ptr, 44);
     brass::Value* z1_in = load_frame(b, brass::Type::i32(), shape_ptr, 48);
-    brass::Value* has_range = b.build_ne(load_frame(b, brass::Type::i32(), shape_ptr, 52), b.build_iconst_i32(0));
+    brass::Value* ranged_flag = load_frame(b, brass::Type::i32(), shape_ptr, 52);
+    brass::Value* zero32 = b.build_iconst_i32(0);
+    brass::Value* has_range = b.build_ne(ranged_flag, zero32);
     brass::Value* x_lo = b.build_select(has_range, x0_in, b.build_iconst_i32(0));
     brass::Value* x_hi = b.build_select(has_range, x1_in, f.gw);
     brass::Value* y_lo = b.build_select(has_range, y0_in, b.build_iconst_i32(0));
@@ -177,7 +179,9 @@ brass::Function* build_cpu_grid(brass::Module& m, const CheckedModule& mod, cons
     brass::Value* z_hi = b.build_select(has_range, z1_in, f.gd);
 
     auto ceil_div = [&](brass::Value* ext, brass::Value* lsz) {
-        return b.build_udiv(b.build_sub(b.build_add(ext, lsz), b.build_iconst_i32(1)), lsz);
+        brass::Value* sum = b.build_add(ext, lsz);
+        brass::Value* one = b.build_iconst_i32(1);
+        return b.build_udiv(b.build_sub(sum, one), lsz);
     };
     f.nwg_x = ceil_div(f.gw, f.lsz_x);
     f.nwg_y = ceil_div(f.gh, f.lsz_y);
@@ -222,12 +226,16 @@ brass::Function* build_cpu_grid(brass::Module& m, const CheckedModule& mod, cons
     }
     if (mod.enable_probes && fn.has_conditional_probes()) {
         f.probe_if_ptr = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
-        f.probe_if_active = b.build_ne(load_frame(b, brass::Type::i64(), args_pack, slot * 8), b.build_iconst_i64(0));
+        brass::Value* pif_i64 = load_frame(b, brass::Type::i64(), args_pack, slot * 8);
+        brass::Value* zero64 = b.build_iconst_i64(0);
+        f.probe_if_active = b.build_ne(pif_i64, zero64);
         slot += 1;
     }
     if (mod.enable_checks || mod.trap_non_finite) {
         f.check_ptr = load_frame(b, brass::Type::ptr(), args_pack, slot * 8);
-        f.check_active = b.build_ne(load_frame(b, brass::Type::i64(), args_pack, slot * 8), b.build_iconst_i64(0));
+        brass::Value* chk_i64 = load_frame(b, brass::Type::i64(), args_pack, slot * 8);
+        brass::Value* zero64 = b.build_iconst_i64(0);
+        f.check_active = b.build_ne(chk_i64, zero64);
         slot += 1;
     }
     brass::BasicBlock* z_head = new_block(b, "grid_z_head");
@@ -272,7 +280,9 @@ brass::Function* build_cpu_grid(brass::Module& m, const CheckedModule& mod, cons
             brass::BasicBlock* v_inner = new_block(b, "grid_xv_inner");
             brass::BasicBlock* v_edge = new_block(b, "grid_xv_edge");
             brass::Value* hv = b.build_iconst_i32(halo);
-            brass::Value* inner = b.build_and(b.build_sge(xv, hv), b.build_sle(b.build_add(x_next, hv), f.gw));
+            brass::Value* ge_lo = b.build_sge(xv, hv);
+            brass::Value* le_hi = b.build_sle(b.build_add(x_next, hv), f.gw);
+            brass::Value* inner = b.build_and(ge_lo, le_hi);
             b.build_br_if(inner, v_inner, v_edge);
             b.position_at_end(v_inner);
             lower_grid_cells(kb, mod, fn, diags, f, lanes, plan, xv, gy, gz, /*x_interior=*/true);
@@ -367,8 +377,9 @@ void lower_kernel_cpu_to_mir(
         lowerer.cpu_barrier_ctx = load_frame(b, brass::Type::ptr(), coords_shape, 88);
         if (mod.enable_probes && fn.has_unconditional_probes()) {
             lowerer.cpu_probe_ptr = load_frame(b, brass::Type::ptr(), coords_shape, 96);
-            lowerer.cpu_probe_active =
-                b.build_ne(load_frame(b, brass::Type::i64(), coords_shape, 96), b.build_iconst_i64(0));
+            brass::Value* probe_i64 = load_frame(b, brass::Type::i64(), coords_shape, 96);
+            brass::Value* zero64 = b.build_iconst_i64(0);
+            lowerer.cpu_probe_active = b.build_ne(probe_i64, zero64);
         }
         lowerer.init_shared_memory();
         int32_t slot = 0;

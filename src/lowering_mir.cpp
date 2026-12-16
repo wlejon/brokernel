@@ -668,8 +668,24 @@ LoweredKernelMir lower_kernel_to_mir(
         }
         if (fn.stage == Stage::Compute) {
             lowerer.gx = kb.global_tid_x();
-            lowerer.gy = fn.grid_dim >= 2 ? b.build_add(b.build_mul(kb.ctaid_y(), kb.ntid_y()), kb.tid_y()) : b.build_iconst_i32(0);
-            lowerer.gz = fn.grid_dim >= 3 ? b.build_add(b.build_mul(kb.ctaid_z(), kb.ntid_z()), kb.tid_z()) : b.build_iconst_i32(0);
+            if (fn.grid_dim >= 2) {
+                brass::Value* cy = kb.ctaid_y();
+                brass::Value* ny = kb.ntid_y();
+                brass::Value* base_y = b.build_mul(cy, ny);
+                brass::Value* ty = kb.tid_y();
+                lowerer.gy = b.build_add(base_y, ty);
+            } else {
+                lowerer.gy = b.build_iconst_i32(0);
+            }
+            if (fn.grid_dim >= 3) {
+                brass::Value* cz = kb.ctaid_z();
+                brass::Value* nz = kb.ntid_z();
+                brass::Value* base_z = b.build_mul(cz, nz);
+                brass::Value* tz = kb.tid_z();
+                lowerer.gz = b.build_add(base_z, tz);
+            } else {
+                lowerer.gz = b.build_iconst_i32(0);
+            }
         } else {
             lowerer.gx = b.build_iconst_i32(0);
             lowerer.gy = b.build_iconst_i32(0);

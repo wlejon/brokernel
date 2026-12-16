@@ -342,7 +342,9 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                 }
                 if (m == "uv") {
                     auto uv_comp = [&](brass::Value* c, brass::Value* ext) {
-                        brass::Value* cf = b.build_add(b.build_sitofp_f32_i32(c), b.build_fconst_f32(0.5f));
+                        brass::Value* ci = b.build_sitofp_f32_i32(c);
+                        brass::Value* half = b.build_fconst_f32(0.5f);
+                        brass::Value* cf = b.build_add(ci, half);
                         return b.build_sdiv(cf, b.build_sitofp_f32_i32(ext));
                     };
                     if (rt.dimension == 1) return {uv_comp(gx, gw)};
@@ -351,7 +353,9 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                 }
                 if (m == "uv_f64") {
                     auto uv_comp = [&](brass::Value* c, brass::Value* ext) {
-                        brass::Value* cf = b.build_add(b.build_sitofp_f64_i32(c), b.build_fconst_f64(0.5));
+                        brass::Value* ci = b.build_sitofp_f64_i32(c);
+                        brass::Value* half = b.build_fconst_f64(0.5);
+                        brass::Value* cf = b.build_add(ci, half);
                         return b.build_sdiv(cf, b.build_sitofp_f64_i32(ext));
                     };
                     if (rt.dimension == 1) return {uv_comp(gx, gw)};

@@ -95,15 +95,56 @@ ValueList MirBodyLowerer::lower_texture_call(const Expr* e) {
         return {};
     }
     if (m == "sample") return texel(kb.texture_sample(img, arg(0)));
-    if (m == "sample_offset") return texel(kb.texture_sample(img, arg(0), arg(1)));
-    if (m == "sample_lod") return texel(kb.texture_sample_lod(img, arg(0), scalar(1)));
-    if (m == "sample_lod_offset") return texel(kb.texture_sample_lod(img, arg(0), scalar(1), arg(2)));
-    if (m == "sample_grad") return texel(kb.texture_sample_grad(img, arg(0), arg(1), arg(2)));
-    if (m == "sample_grad_offset") return texel(kb.texture_sample_grad(img, arg(0), arg(1), arg(2), arg(3)));
-    if (m == "fetch") return texel(kb.texture_fetch(img, arg(0), scalar(1)));
-    if (m == "gather") return lanes_of(kb.texture_gather(img, arg(0), scalar(1)), 4);
-    if (m == "compare") return {kb.texture_compare(img, arg(0), scalar(1))};
-    if (m == "compare_lod") return {kb.texture_compare(img, arg(0), scalar(1), scalar(2))};
+    if (m == "sample_offset") {
+        ValueList a0 = arg(0);
+        ValueList a1 = arg(1);
+        return texel(kb.texture_sample(img, a0, a1));
+    }
+    if (m == "sample_lod") {
+        ValueList a0 = arg(0);
+        brass::Value* s1 = scalar(1);
+        return texel(kb.texture_sample_lod(img, a0, s1));
+    }
+    if (m == "sample_lod_offset") {
+        ValueList a0 = arg(0);
+        brass::Value* s1 = scalar(1);
+        ValueList a2 = arg(2);
+        return texel(kb.texture_sample_lod(img, a0, s1, a2));
+    }
+    if (m == "sample_grad") {
+        ValueList a0 = arg(0);
+        ValueList a1 = arg(1);
+        ValueList a2 = arg(2);
+        return texel(kb.texture_sample_grad(img, a0, a1, a2));
+    }
+    if (m == "sample_grad_offset") {
+        ValueList a0 = arg(0);
+        ValueList a1 = arg(1);
+        ValueList a2 = arg(2);
+        ValueList a3 = arg(3);
+        return texel(kb.texture_sample_grad(img, a0, a1, a2, a3));
+    }
+    if (m == "fetch") {
+        ValueList a0 = arg(0);
+        brass::Value* s1 = scalar(1);
+        return texel(kb.texture_fetch(img, a0, s1));
+    }
+    if (m == "gather") {
+        ValueList a0 = arg(0);
+        brass::Value* s1 = scalar(1);
+        return lanes_of(kb.texture_gather(img, a0, s1), 4);
+    }
+    if (m == "compare") {
+        ValueList a0 = arg(0);
+        brass::Value* s1 = scalar(1);
+        return {kb.texture_compare(img, a0, s1)};
+    }
+    if (m == "compare_lod") {
+        ValueList a0 = arg(0);
+        brass::Value* s1 = scalar(1);
+        brass::Value* s2 = scalar(2);
+        return {kb.texture_compare(img, a0, s1, s2)};
+    }
     diags.error(e->span, "type '" + rt.to_string() + "' has no method '" + m + "'");
     return make_zero_leaves(e->resolved_type);
 }

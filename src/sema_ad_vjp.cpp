@@ -665,8 +665,13 @@ public:
                 else_env.mask_var = else_mask;
                 for (const auto& b : s->else_body) lower_stmt(b.get(), else_env, false);
 
-                // Phi-merge modified float variables via Select
-                for (auto& [vname, orig_id] : env.diff_vars) {
+                // Phi-merge modified float variables via Select in deterministic name order
+                std::vector<std::string> diff_keys;
+                diff_keys.reserve(env.diff_vars.size());
+                for (const auto& kv : env.diff_vars) diff_keys.push_back(kv.first);
+                std::sort(diff_keys.begin(), diff_keys.end());
+                for (const std::string& vname : diff_keys) {
+                    int& orig_id = env.diff_vars[vname];
                     int tid = then_env.diff_vars.count(vname) ? then_env.diff_vars[vname] : orig_id;
                     int eid = else_env.diff_vars.count(vname) ? else_env.diff_vars[vname] : orig_id;
                     if (tid != orig_id || eid != orig_id) {

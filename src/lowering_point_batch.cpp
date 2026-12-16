@@ -87,7 +87,9 @@ brass::Value* convert_return_to_f64(brass::Builder& b, ScalarKind rk, const Valu
             return b.build_fpext_f64_f32(v0);
         case ScalarKind::DF32: {
             brass::Value* v1 = lane_value(b, ret[1], lane);
-            return b.build_add(b.build_fpext_f64_f32(v0), b.build_fpext_f64_f32(v1));
+            brass::Value* hi = b.build_fpext_f64_f32(v0);
+            brass::Value* lo = b.build_fpext_f64_f32(v1);
+            return b.build_add(hi, lo);
         }
         case ScalarKind::I32:
         case ScalarKind::Bool:
@@ -306,12 +308,16 @@ brass::Function* build_cpu_point_batch(brass::Module& m,
     }
     if (mod.enable_probes && fn.has_conditional_probes()) {
         f.probe_if_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        f.probe_if_active = b.build_ne(b.build_load(brass::Type::i64(), args_pack, slot * 8), b.build_iconst_i64(0));
+        brass::Value* pif_i64 = b.build_load(brass::Type::i64(), args_pack, slot * 8);
+        brass::Value* zero64 = b.build_iconst_i64(0);
+        f.probe_if_active = b.build_ne(pif_i64, zero64);
         slot += 1;
     }
     if (mod.enable_checks || mod.trap_non_finite) {
         f.check_ptr = b.build_load(brass::Type::ptr(), args_pack, slot * 8);
-        f.check_active = b.build_ne(b.build_load(brass::Type::i64(), args_pack, slot * 8), b.build_iconst_i64(0));
+        brass::Value* chk_i64 = b.build_load(brass::Type::i64(), args_pack, slot * 8);
+        brass::Value* zero64 = b.build_iconst_i64(0);
+        f.check_active = b.build_ne(chk_i64, zero64);
         slot += 1;
     }
 

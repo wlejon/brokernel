@@ -20,7 +20,9 @@ namespace {
 // x is NaN, tested on its bits (fast math may assume a float compare never
 // sees one).
 brass::Value* is_nan_bits(brass::Builder& sb, brass::Value* x) {
-    brass::Value* mag = sb.build_and(sb.build_bitcast_i32_f32(x), sb.build_iconst_i32(0x7fffffff));
+    brass::Value* bits = sb.build_bitcast_i32_f32(x);
+    brass::Value* mask = sb.build_iconst_i32(0x7fffffff);
+    brass::Value* mag = sb.build_and(bits, mask);
     return sb.build_sgt(mag, sb.build_iconst_i32(0x7f800000));
 }
 
@@ -32,7 +34,9 @@ brass::Value* atomic_combine(brass::Builder& sb, const std::string& op, bool is_
     if (is_f && (op == "atomic_min" || op == "atomic_max")) {
         brass::Value* better = op == "atomic_min" ? sb.build_slt(v, cur) : sb.build_sgt(v, cur);
         brass::Value* take = sb.build_or(better, is_nan_bits(sb, cur));
-        take = sb.build_and(take, sb.build_eq(is_nan_bits(sb, v), sb.build_iconst_i32(0)));
+        brass::Value* v_nan = is_nan_bits(sb, v);
+        brass::Value* zero = sb.build_iconst_i32(0);
+        take = sb.build_and(take, sb.build_eq(v_nan, zero));
         return sb.build_select(take, v, cur);
     }
     if (op == "atomic_min") return sb.build_select(is_u ? sb.build_ult(cur, v) : sb.build_slt(cur, v), cur, v);
@@ -170,7 +174,9 @@ ValueList MirBodyLowerer::shared_atomic(const Expr* e, const SharedPlace& p, con
             addr = b.build_add(addr, b.build_iconst_i64(static_cast<int64_t>(def->imm_i32()) * 4));
         }
     } else {
-        addr = b.build_add(addr, b.build_mul(b.build_sext_i64(p.word_offset), b.build_iconst_i64(4)));
+        brass::Value* woff = b.build_sext_i64(p.word_offset);
+        brass::Value* four = b.build_iconst_i64(4);
+        addr = b.build_add(addr, b.build_mul(woff, four));
     }
     const bool u = p.type.is_u32();
     const bool f = p.type.is_f32();

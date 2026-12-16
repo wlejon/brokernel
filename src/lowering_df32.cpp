@@ -31,9 +31,9 @@ DfPair quick_two_sum(Ops& b, brass::Value* x, brass::Value* y) {
 DfPair two_sum(Ops& b, brass::Value* x, brass::Value* y) {
     brass::Value* s = exact(b.build_add(x, y));
     brass::Value* v = exact(b.build_sub(s, x));
-    brass::Value* e = exact(b.build_add(
-        exact(b.build_sub(x, exact(b.build_sub(s, v)))),
-        exact(b.build_sub(y, v))));
+    brass::Value* t1 = exact(b.build_sub(x, exact(b.build_sub(s, v))));
+    brass::Value* t2 = exact(b.build_sub(y, v));
+    brass::Value* e = exact(b.build_add(t1, t2));
     return {s, e};
 }
 
@@ -58,7 +58,9 @@ DfPair two_prod(Ops& b, brass::Value* x, brass::Value* y) {
 }
 
 brass::Value* df_to_f64(Ops& b, DfPair a) {
-    return b.build_add(b.build_fpext_f64_f32(a.first), b.build_fpext_f64_f32(a.second));
+    brass::Value* hi = b.build_fpext_f64_f32(a.first);
+    brass::Value* lo = b.build_fpext_f64_f32(a.second);
+    return b.build_add(hi, lo);
 }
 
 DfPair f64_to_df(Ops& b, brass::Value* d) {
@@ -122,19 +124,31 @@ DfPair df_floor_gpu(Ops& b, DfPair x) {
 }
 
 DfPair df_add_pair(Ops& b, bool is_gpu, DfPair x, DfPair y) {
-    return is_gpu ? df_add_gpu(b, x, y) : f64_to_df(b, b.build_add(df_to_f64(b, x), df_to_f64(b, y)));
+    if (is_gpu) return df_add_gpu(b, x, y);
+    brass::Value* dx = df_to_f64(b, x);
+    brass::Value* dy = df_to_f64(b, y);
+    return f64_to_df(b, b.build_add(dx, dy));
 }
 
 DfPair df_sub_pair(Ops& b, bool is_gpu, DfPair x, DfPair y) {
-    return is_gpu ? df_sub_gpu(b, x, y) : f64_to_df(b, b.build_sub(df_to_f64(b, x), df_to_f64(b, y)));
+    if (is_gpu) return df_sub_gpu(b, x, y);
+    brass::Value* dx = df_to_f64(b, x);
+    brass::Value* dy = df_to_f64(b, y);
+    return f64_to_df(b, b.build_sub(dx, dy));
 }
 
 DfPair df_mul_pair(Ops& b, bool is_gpu, DfPair x, DfPair y) {
-    return is_gpu ? df_mul_gpu(b, x, y) : f64_to_df(b, b.build_mul(df_to_f64(b, x), df_to_f64(b, y)));
+    if (is_gpu) return df_mul_gpu(b, x, y);
+    brass::Value* dx = df_to_f64(b, x);
+    brass::Value* dy = df_to_f64(b, y);
+    return f64_to_df(b, b.build_mul(dx, dy));
 }
 
 DfPair df_div_pair(Ops& b, bool is_gpu, DfPair x, DfPair y) {
-    return is_gpu ? df_div_gpu(b, x, y) : f64_to_df(b, b.build_sdiv(df_to_f64(b, x), df_to_f64(b, y)));
+    if (is_gpu) return df_div_gpu(b, x, y);
+    brass::Value* dx = df_to_f64(b, x);
+    brass::Value* dy = df_to_f64(b, y);
+    return f64_to_df(b, b.build_sdiv(dx, dy));
 }
 
 brass::Value* df_cmp_pair(Ops& b, bool is_gpu, BinaryOp op, DfPair x, DfPair y) {
@@ -157,11 +171,31 @@ brass::Value* df_cmp_pair(Ops& b, bool is_gpu, BinaryOp op, DfPair x, DfPair y) 
     brass::Value* lo_z = b.build_eq(d.second, zero);
     switch (op) {
         case BinaryOp::Eq: return b.build_and(hi_z, lo_z);
-        case BinaryOp::Ne: return b.build_ne(b.build_and(hi_z, lo_z), b.build_iconst_i32(1));
-        case BinaryOp::Lt: return b.build_select(hi_z, b.build_slt(d.second, zero), b.build_slt(d.first, zero));
-        case BinaryOp::Le: return b.build_select(hi_z, b.build_sle(d.second, zero), b.build_slt(d.first, zero));
-        case BinaryOp::Gt: return b.build_select(hi_z, b.build_sgt(d.second, zero), b.build_sgt(d.first, zero));
-        case BinaryOp::Ge: return b.build_select(hi_z, b.build_sge(d.second, zero), b.build_sgt(d.first, zero));
+        case BinaryOp::Ne: {
+            brass::Value* both = b.build_and(hi_z, lo_z);
+            brass::Value* one = b.build_iconst_i32(1);
+            return b.build_ne(both, one);
+        }
+        case BinaryOp::Lt: {
+            brass::Value* lo_c = b.build_slt(d.second, zero);
+            brass::Value* hi_c = b.build_slt(d.first, zero);
+            return b.build_select(hi_z, lo_c, hi_c);
+        }
+        case BinaryOp::Le: {
+            brass::Value* lo_c = b.build_sle(d.second, zero);
+            brass::Value* hi_c = b.build_slt(d.first, zero);
+            return b.build_select(hi_z, lo_c, hi_c);
+        }
+        case BinaryOp::Gt: {
+            brass::Value* lo_c = b.build_sgt(d.second, zero);
+            brass::Value* hi_c = b.build_sgt(d.first, zero);
+            return b.build_select(hi_z, lo_c, hi_c);
+        }
+        case BinaryOp::Ge: {
+            brass::Value* lo_c = b.build_sge(d.second, zero);
+            brass::Value* hi_c = b.build_sgt(d.first, zero);
+            return b.build_select(hi_z, lo_c, hi_c);
+        }
         default: return b.build_iconst_i32(0);
     }
 }
@@ -207,7 +241,9 @@ brass::Value* MirBodyLowerer::lower_df32_cast_from(brass::Value* hi, brass::Valu
         return b.build_add(hi, lo);
     }
     if (to_sk == ScalarKind::Bool) {
-        return b.build_ne(b.build_add(hi, lo), b.build_fconst_f32(0.0f));
+        brass::Value* sum = b.build_add(hi, lo);
+        brass::Value* zero = b.build_fconst_f32(0.0f);
+        return b.build_ne(sum, zero);
     }
     return lower_scalar_cast(df_to_f64(b, {hi, lo}), ScalarKind::F64, to_sk);
 }
