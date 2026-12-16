@@ -273,7 +273,21 @@ struct AsyncJob {
     std::string failure;
     bool dropped = false;          // its realm went: its result is discarded
 };
-thread_local std::vector<std::unique_ptr<AsyncJob>> t_jobs;
+// A thread's list that `live` names while it exists, null before and after:
+// the realm-destroy hooks below also run from bronze's thread-exit teardown,
+// which may come after this library's thread-locals are destroyed, and read
+// the list through the (trivially destructible) pointer.
+template <typename T>
+struct LiveList : std::vector<T> {
+    LiveList*& live;
+    explicit LiveList(LiveList*& slot) : live(slot) { live = this; }
+    ~LiveList() { live = nullptr; }
+    LiveList(const LiveList&) = delete;
+    LiveList& operator=(const LiveList&) = delete;
+};
+
+thread_local LiveList<std::unique_ptr<AsyncJob>>* t_jobsLive = nullptr;
+thread_local LiveList<std::unique_ptr<AsyncJob>> t_jobs{t_jobsLive};
 
 void dropJob(AsyncJob& j) {
     j.dropped = true;
@@ -357,7 +371,9 @@ Value js_compileAsync(Value, std::span<const Value> args) {
 }
 
 void onRealmDestroyed(ev::Realm* realm) {
-    for (auto& j : t_jobs) {
+    auto* jobs = t_jobsLive;
+    if (!jobs) return;
+    for (auto& j : *jobs) {
         if (!j->dropped && j->realm == realm) dropJob(*j);
     }
 }
@@ -444,7 +460,8 @@ struct CpuWait {
     ev::Persistent promise;
     CpuBuilds builds;
 };
-thread_local std::vector<std::unique_ptr<CpuWait>> t_cpuWaits;
+thread_local LiveList<std::unique_ptr<CpuWait>>* t_cpuWaitsLive = nullptr;
+thread_local LiveList<std::unique_ptr<CpuWait>> t_cpuWaits{t_cpuWaitsLive};
 
 // The ready ones out of the list, then resolved in their realms (which runs
 // JS); with waitAll, waits (pumped) until none is left.
@@ -615,7 +632,9 @@ void decorateAsync(ev::ObjectBuilder& b) {
 void installAsyncRealmHook() {
     ev::addRealmDestroyHook(onRealmDestroyed);
     ev::addRealmDestroyHook([](ev::Realm* realm) {
-        for (auto& w : t_cpuWaits) {
+        auto* waits = t_cpuWaitsLive;
+        if (!waits) return;
+        for (auto& w : *waits) {
             if (w->realm != realm) continue;
             w->realm = nullptr;
             w->promise.set(ev::undefined());
