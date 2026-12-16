@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 namespace brokernel::detail {
 
@@ -96,7 +97,7 @@ static std::optional<ConstValue> apply_const_unary(UnaryOp op, const ConstValue&
     }
     ConstValue res = sub;
     if (op == UnaryOp::Neg) {
-        res.int_val = -sub.int_val;
+        res.int_val = static_cast<int64_t>(uint64_t{0} - static_cast<uint64_t>(sub.int_val));
         res.float_val = -sub.float_val;
     } else if (op == UnaryOp::Not) {
         res.type = Type::bool_type();
@@ -152,25 +153,38 @@ static std::optional<ConstValue> apply_const_binary(BinaryOp op, const ConstValu
     res.type = is_fp ? (l.type.is_f64() || r.type.is_f64() ? Type::f64() : Type::f32()) : Type::i32();
     switch (op) {
         case BinaryOp::Add:
-            res.int_val = l.int_val + r.int_val;
+            res.int_val = static_cast<int64_t>(static_cast<uint64_t>(l.int_val) + static_cast<uint64_t>(r.int_val));
             res.float_val = l.float_val + r.float_val;
             return res;
         case BinaryOp::Sub:
-            res.int_val = l.int_val - r.int_val;
+            res.int_val = static_cast<int64_t>(static_cast<uint64_t>(l.int_val) - static_cast<uint64_t>(r.int_val));
             res.float_val = l.float_val - r.float_val;
             return res;
         case BinaryOp::Mul:
-            res.int_val = l.int_val * r.int_val;
+            res.int_val = static_cast<int64_t>(static_cast<uint64_t>(l.int_val) * static_cast<uint64_t>(r.int_val));
             res.float_val = l.float_val * r.float_val;
             return res;
         case BinaryOp::Div:
-            if (!is_fp && r.int_val == 0) return std::nullopt;
-            if (!is_fp) res.int_val = l.int_val / r.int_val;
+            if (!is_fp) {
+                if (r.int_val == 0) return std::nullopt;
+                if (l.int_val == std::numeric_limits<int64_t>::min() && r.int_val == -1)
+                    res.int_val = l.int_val;
+                else
+                    res.int_val = l.int_val / r.int_val;
+            }
             res.float_val = l.float_val / r.float_val;
             return res;
         case BinaryOp::Mod:
+            if (is_fp) {
+                if (r.float_val == 0.0) return std::nullopt;
+                res.float_val = std::fmod(l.float_val, r.float_val);
+                return res;
+            }
             if (r.int_val == 0) return std::nullopt;
-            res.int_val = l.int_val % r.int_val;
+            if (l.int_val == std::numeric_limits<int64_t>::min() && r.int_val == -1)
+                res.int_val = 0;
+            else
+                res.int_val = l.int_val % r.int_val;
             return res;
         case BinaryOp::Eq:
             res.type = Type::bool_type();
@@ -225,7 +239,7 @@ static std::optional<ConstValue> apply_const_binary(BinaryOp op, const ConstValu
             res.bool_val = (res.int_val != 0);
             return res;
         case BinaryOp::Shl:
-            res.int_val = l.int_val << (r.int_val & 63);
+            res.int_val = static_cast<int64_t>(static_cast<uint64_t>(l.int_val) << (static_cast<uint64_t>(r.int_val) & 63u));
             res.bool_val = (res.int_val != 0);
             return res;
         case BinaryOp::Shr:

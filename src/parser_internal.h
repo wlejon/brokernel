@@ -17,6 +17,22 @@ private:
     const std::vector<Token>& tokens_;
     DiagnosticBag& diags_;
     size_t pos_ = 0;
+    uint32_t depth_ = 0;
+    static constexpr uint32_t kMaxParseDepth = 256;
+
+    struct DepthGuard {
+        Parser& p;
+        bool ok;
+        explicit DepthGuard(Parser& parser) : p(parser), ok(parser.depth_ < kMaxParseDepth) {
+            ++p.depth_;
+            if (!ok) p.error(p.peek().span, "nesting depth limit exceeded");
+        }
+        ~DepthGuard() { --p.depth_; }
+    };
+
+    static int64_t safe_neg(int64_t v) noexcept {
+        return static_cast<int64_t>(uint64_t{0} - static_cast<uint64_t>(v));
+    }
 
     const Token& peek(size_t offset = 0) const noexcept {
         size_t idx = pos_ + offset;

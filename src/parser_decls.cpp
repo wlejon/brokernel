@@ -97,7 +97,7 @@ std::vector<Attribute> Parser::parse_attributes() {
                 bool neg = match(TokenKind::Minus);
                 if (check(TokenKind::IntLit)) {
                     int64_t v = advance().int_val;
-                    a.int_args.push_back(neg ? -v : v);
+                    a.int_args.push_back(neg ? safe_neg(v) : v);
                 } else if (check(TokenKind::Ident) || check(TokenKind::StringLit)) {
                     a.str_args.push_back(advance().text);
                 } else {
@@ -185,7 +185,7 @@ std::vector<GenericParamDecl> Parser::parse_generic_params() {
             bool neg = match(TokenKind::Minus);
             if (check(TokenKind::IntLit)) {
                 int64_t v = advance().int_val;
-                gp.default_int = neg ? -v : v;
+                gp.default_int = neg ? safe_neg(v) : v;
             } else if (match(TokenKind::KwTrue)) {
                 gp.default_int = 1;
             } else if (match(TokenKind::KwFalse)) {
@@ -208,7 +208,7 @@ GenericArg Parser::parse_generic_arg() {
     if (check(TokenKind::Minus) && check(TokenKind::IntLit, 1)) {
         advance();
         int64_t v = advance().int_val;
-        arg.int_arg = -v;
+        arg.int_arg = safe_neg(v);
         arg.span = SourceSpan::merge(arg.span, previous().span);
         return arg;
     }
@@ -238,6 +238,12 @@ GenericArg Parser::parse_generic_arg() {
 TypeExprPtr Parser::parse_type() {
     auto t = std::make_unique<TypeExpr>();
     t->span = peek().span;
+    DepthGuard dg(*this);
+    if (!dg.ok) {
+        if (!is_at_end()) advance();
+        t->name = "f32";
+        return t;
+    }
     // Fixed array shorthand `[T; N]`
     if (match(TokenKind::LBracket)) {
         t->name = "array";
@@ -304,6 +310,7 @@ EnumDecl Parser::parse_enum(bool is_pub) {
     }
     consume(TokenKind::LBrace, "'{' in enum declaration");
     while (!check(TokenKind::RBrace) && !is_at_end()) {
+        const size_t before = pos_;
         EnumVariantDecl v;
         v.span = peek().span;
         v.name = consume(TokenKind::Ident, "enum variant name").text;
@@ -315,6 +322,7 @@ EnumDecl Parser::parse_enum(bool is_pub) {
         if (!match(TokenKind::Comma)) {
             match(TokenKind::Semi);
         }
+        if (pos_ == before) advance();
     }
     const Token& rb = consume(TokenKind::RBrace, "'}' after enum variants");
     match(TokenKind::Semi);

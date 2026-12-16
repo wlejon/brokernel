@@ -582,7 +582,11 @@ Type SemaContext::resolve_type(
         Type elem = resolve_type(texpr->args[0].type_arg.get(), current_mod, genv);
         validate_ray_query_type_context(elem, "an array element", texpr->span, diags);
         auto len_opt = resolve_generic_int_arg(texpr->args[1], current_mod, genv, *this);
-        if (!len_opt || *len_opt <= 0) { diags.error(texpr->span, "'array<T, N>' length N must be > 0"); return Type::array_of(elem, 1); }
+        constexpr int64_t kMaxFixedArrayLen = 65536;
+        if (!len_opt || *len_opt <= 0 || *len_opt > kMaxFixedArrayLen) {
+            diags.error(texpr->span, "'array<T, N>' length N must be in 1..65536");
+            return Type::array_of(elem, 1);
+        }
         return Type::array_of(elem, static_cast<uint32_t>(*len_opt));
     }
 

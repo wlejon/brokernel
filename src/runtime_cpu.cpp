@@ -248,6 +248,7 @@ bool pack_cpu_args(
                 default: slots_out.push_back(static_cast<uint64_t>(static_cast<uint32_t>(a.as_i32()))); break;
             }
         } else {
+            const size_t before_slots = slots_out.size();
             if (a.kind() == KernelArg::Kind::ScalarsF32) {
                 for (float v : a.f32_values()) slots_out.push_back(pack_f32_bits(v));
             } else if (a.kind() == KernelArg::Kind::ScalarsF64) {
@@ -280,6 +281,13 @@ bool pack_cpu_args(
                     else if (p.type.scalar == ScalarKind::F32) slots_out.push_back(pack_f32_bits(a.as_f32()));
                     else slots_out.push_back(static_cast<uint64_t>(static_cast<uint32_t>(a.as_i32())));
                 }
+            }
+            if (slots_out.size() - before_slots != p.mir_param_count) {
+                if (err) {
+                    *err = "parameter '" + p.name + "' expected " + std::to_string(p.mir_param_count) +
+                           " scalar slots, got " + std::to_string(slots_out.size() - before_slots);
+                }
+                return false;
             }
         }
     }

@@ -20,6 +20,11 @@ std::vector<StmtPtr> Parser::parse_block_stmts() {
 }
 
 StmtPtr Parser::parse_stmt() {
+    DepthGuard dg(*this);
+    if (!dg.ok) {
+        synchronize();
+        return nullptr;
+    }
     std::vector<Attribute> attrs = parse_attributes();
     SourceSpan start_sp = attrs.empty() ? peek().span : attrs.front().span;
     if (check(TokenKind::LBrace)) {
@@ -236,6 +241,14 @@ std::optional<std::optional<BinaryOp>> Parser::match_assign_op() {
 
 // ---- Expressions (Pratt / Precedence Climbing) ----------------------------
 ExprPtr Parser::parse_expr() {
+    DepthGuard dg(*this);
+    if (!dg.ok) {
+        auto dummy = std::make_unique<Expr>();
+        dummy->kind = Expr::Kind::IntLit;
+        dummy->span = peek().span;
+        if (!is_at_end()) advance();
+        return dummy;
+    }
     return parse_ternary();
 }
 
@@ -321,6 +334,14 @@ ExprPtr Parser::parse_cast() {
 }
 
 ExprPtr Parser::parse_unary() {
+    DepthGuard dg(*this);
+    if (!dg.ok) {
+        auto dummy = std::make_unique<Expr>();
+        dummy->kind = Expr::Kind::IntLit;
+        dummy->span = peek().span;
+        if (!is_at_end()) advance();
+        return dummy;
+    }
     if (match(TokenKind::Amp)) {
         Token amp_tok = previous();
         bool is_mut = false;
@@ -365,7 +386,7 @@ bool Parser::try_parse_generic_call_args(std::vector<GenericArg>& out_args) {
         ga.span = peek().span;
         if (check(TokenKind::Minus) && check(TokenKind::IntLit, 1)) {
             advance();
-            ga.int_arg = -advance().int_val;
+            ga.int_arg = safe_neg(advance().int_val);
         } else if (check(TokenKind::IntLit)) {
             ga.int_arg = advance().int_val;
         } else if (match(TokenKind::KwTrue)) {

@@ -1,5 +1,6 @@
 #include "brokernel/types.h"
 
+#include <limits>
 #include <sstream>
 
 namespace brokernel {
@@ -291,7 +292,11 @@ uint32_t TypeRegistry::flat_leaf_count(const Type& t) const {
     if (t.is_void()) return 0;
     if (t.is_scalar()) return t.scalar == ScalarKind::DF32 ? 2 : 1;
     if (t.is_vector()) return t.dimension * (t.scalar == ScalarKind::DF32 ? 2 : 1);
-    if (t.is_array()) return flat_leaf_count(t.element_type()) * t.dimension;
+    if (t.is_array()) {
+        const uint64_t prod = static_cast<uint64_t>(flat_leaf_count(t.element_type())) * t.dimension;
+        return prod > std::numeric_limits<uint32_t>::max() ? std::numeric_limits<uint32_t>::max()
+                                                           : static_cast<uint32_t>(prod);
+    }
     if (t.is_struct()) {
         if (const StructDef* sd = find_struct(t.struct_id)) {
             return sd->flat_leaf_count;
@@ -309,7 +314,9 @@ uint32_t TypeRegistry::byte_size(const Type& t) const {
         return 0;
     }
     if (t.is_array()) {
-        return byte_size(t.element_type()) * t.dimension;
+        const uint64_t prod = static_cast<uint64_t>(byte_size(t.element_type())) * t.dimension;
+        return prod > std::numeric_limits<uint32_t>::max() ? std::numeric_limits<uint32_t>::max()
+                                                           : static_cast<uint32_t>(prod);
     }
     return t.size_in_bytes();
 }
