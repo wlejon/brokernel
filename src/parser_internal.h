@@ -18,17 +18,29 @@ private:
     DiagnosticBag& diags_;
     size_t pos_ = 0;
     uint32_t depth_ = 0;
+    bool depth_exceeded_ = false;
     static constexpr uint32_t kMaxParseDepth = 256;
+    static constexpr size_t kMaxParseErrors = 64;
+    static constexpr size_t kMaxDiagLineBytes = 512;
 
     struct DepthGuard {
         Parser& p;
         bool ok;
-        explicit DepthGuard(Parser& parser) : p(parser), ok(parser.depth_ < kMaxParseDepth) {
+        explicit DepthGuard(Parser& parser)
+            : p(parser), ok(!parser.depth_exceeded_ && parser.depth_ < kMaxParseDepth) {
             ++p.depth_;
-            if (!ok) p.error(p.peek().span, "nesting depth limit exceeded");
+            if (!ok) p.abort_depth_limit();
         }
         ~DepthGuard() { --p.depth_; }
     };
+
+    void abort_depth_limit() {
+        if (!depth_exceeded_) {
+            depth_exceeded_ = true;
+            error(peek().span, "nesting depth limit exceeded");
+        }
+        if (!tokens_.empty()) pos_ = tokens_.size() - 1;  // jump to Eof and unwind
+    }
 
     static int64_t safe_neg(int64_t v) noexcept {
         return static_cast<int64_t>(uint64_t{0} - static_cast<uint64_t>(v));
@@ -58,7 +70,10 @@ private:
         return peek();
     }
     void error(const SourceSpan& sp, std::string msg) {
-        diags_.error(sp, std::move(msg), std::string(src_.line_text(sp.start.line)));
+        if (diags_.error_count() >= kMaxParseErrors) return;
+        std::string_view line = src_.line_text(sp.start.line);
+        std::string line_copy = line.size() <= kMaxDiagLineBytes ? std::string(line) : std::string{};
+        diags_.error(sp, std::move(msg), std::move(line_copy));
     }
     void synchronize() {
         advance();

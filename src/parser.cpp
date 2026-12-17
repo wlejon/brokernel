@@ -146,7 +146,9 @@ StmtPtr Parser::parse_if_stmt(const SourceSpan& start_sp, std::vector<Attribute>
     st->body = parse_stmt_or_block();
     if (match(TokenKind::KwElse)) {
         if (match(TokenKind::KwIf)) {
-            st->else_body.push_back(parse_if_stmt(previous().span, {}));
+            if (StmtPtr sub = parse_if_stmt(previous().span, {})) {
+                st->else_body.push_back(std::move(sub));
+            }
         } else {
             st->else_body = parse_stmt_or_block();
         }
@@ -317,7 +319,7 @@ ExprPtr Parser::parse_binary(int min_prec) {
         }
         if (prec < min_prec) break;
         if (depth_ + ++chain > kMaxParseDepth) {
-            error(peek().span, "nesting depth limit exceeded");
+            abort_depth_limit();
             break;
         }
         advance();
@@ -336,7 +338,12 @@ ExprPtr Parser::parse_binary(int min_prec) {
 
 ExprPtr Parser::parse_cast() {
     ExprPtr e = parse_unary();
+    uint32_t chain = 0;
     while (match(TokenKind::KwAs)) {
+        if (depth_ + ++chain > kMaxParseDepth) {
+            abort_depth_limit();
+            break;
+        }
         TypeExprPtr target = parse_type();
         auto cast = std::make_unique<Expr>();
         cast->kind = Expr::Kind::Cast;
@@ -480,8 +487,11 @@ ExprPtr Parser::parse_postfix() {
     // chains do.
     uint32_t chain = 0;
     while (true) {
+        if (!check(TokenKind::LParen) && !check(TokenKind::Dot) && !check(TokenKind::LBracket)) {
+            break;
+        }
         if (depth_ + ++chain > kMaxParseDepth) {
-            error(peek().span, "nesting depth limit exceeded");
+            abort_depth_limit();
             break;
         }
         if (match(TokenKind::LParen)) {
