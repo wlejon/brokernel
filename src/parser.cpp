@@ -132,6 +132,13 @@ StmtPtr Parser::parse_let_or_var(bool is_var, const SourceSpan& start_sp) {
 }
 
 StmtPtr Parser::parse_if_stmt(const SourceSpan& start_sp, std::vector<Attribute> attrs) {
+    // `else if` recurses here without passing parse_stmt's guard, so a long
+    // chain of them is nesting of its own.
+    DepthGuard dg(*this);
+    if (!dg.ok) {
+        synchronize();
+        return nullptr;
+    }
     auto st = std::make_unique<Stmt>();
     st->kind = Stmt::Kind::If;
     st->attributes = std::move(attrs);
@@ -294,6 +301,10 @@ int Parser::binary_prec(TokenKind k, BinaryOp* out_op) noexcept {
 
 ExprPtr Parser::parse_binary(int min_prec) {
     ExprPtr left = parse_cast();
+    // Each operator folded here deepens the tree by one (a+a+a... is
+    // left-nested), and sema, const-eval and the destructor walk it
+    // recursively: the chain counts against the nesting limit too.
+    uint32_t chain = 0;
     while (true) {
         BinaryOp op{};
         int prec = binary_prec(peek().kind, &op);
@@ -305,6 +316,10 @@ ExprPtr Parser::parse_binary(int min_prec) {
             prec = 8;
         }
         if (prec < min_prec) break;
+        if (depth_ + ++chain > kMaxParseDepth) {
+            error(peek().span, "nesting depth limit exceeded");
+            break;
+        }
         advance();
         if (shr) advance();
         ExprPtr right = parse_binary(prec + 1);
@@ -461,7 +476,14 @@ bool Parser::try_parse_nested_type_args(std::vector<GenericArg>& out_args) {
 
 ExprPtr Parser::parse_postfix() {
     ExprPtr e = parse_primary();
+    // x[0][0]... and f()()... nest one level per suffix, as parse_binary's
+    // chains do.
+    uint32_t chain = 0;
     while (true) {
+        if (depth_ + ++chain > kMaxParseDepth) {
+            error(peek().span, "nesting depth limit exceeded");
+            break;
+        }
         if (match(TokenKind::LParen)) {
             auto call = std::make_unique<Expr>();
             call->kind = Expr::Kind::Call;

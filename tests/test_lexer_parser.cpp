@@ -83,10 +83,49 @@ static void test_parse_syntax_error_diagnostics() {
     assert(formatted.find("error:") != std::string::npos);
 }
 
+// Shapes the per-call depth guard did not see: 100k `else if`s recursed in
+// parse_if_stmt, and 100k-term `a+a+...` or `x[0][0]...` built a tree as deep
+// as it was long. Each is an error now, not a stack overflow (here, or in
+// the passes and destructor that walk the tree).
+static void test_parse_long_chains_are_bounded() {
+    const int n = 100000;
+    auto expect_depth_error = [](const std::string& src) {
+        DiagnosticBag diags;
+        auto ast = parse_source(src, "chain.bk", diags);
+        (void)ast;
+        assert(diags.has_errors());
+        assert(diags.format_all().find("nesting depth limit exceeded") != std::string::npos);
+    };
+    std::string elifs = "fn f(x: i32) -> i32 { if x == 0 { return 0; }";
+    for (int i = 0; i < n; ++i) elifs += " else if x == 1 { return 1; }";
+    elifs += " return 2; }";
+    expect_depth_error(elifs);
+
+    std::string sum = "fn g(a: i32) -> i32 { return a";
+    for (int i = 0; i < n; ++i) sum += " + a";
+    sum += "; }";
+    expect_depth_error(sum);
+
+    std::string idx = "fn h(x: i32) -> i32 { return x";
+    for (int i = 0; i < n; ++i) idx += "[0]";
+    idx += "; }";
+    expect_depth_error(idx);
+
+    // Ordinary lengths still parse.
+    std::string ok = "fn k(a: i32) -> i32 { if a == 0 { return 0; }";
+    for (int i = 0; i < 50; ++i) ok += " else if a == 1 { return a + a + a + a; }";
+    ok += " return a; }";
+    DiagnosticBag diags;
+    auto ast = parse_source(ok, "ok.bk", diags);
+    assert(!diags.has_errors());
+    (void)ast;
+}
+
 int main() {
     test_lex_tokens();
     test_parse_generics_and_expressions();
     test_parse_syntax_error_diagnostics();
+    test_parse_long_chains_are_bounded();
     std::cout << "test_lexer_parser: ALL PASSED\n";
     return 0;
 }
