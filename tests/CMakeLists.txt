@@ -46,6 +46,11 @@ target_compile_definitions(test_df32 PRIVATE
 brokernel_add_test(test_runtime_knobs_ad)
 brokernel_add_test(test_knob_grid_opt)
 brokernel_add_test(test_vjp_ad)
+target_compile_definitions(test_vjp_ad PRIVATE
+    BROKERNEL_SPIRV_VAL="$<$<BOOL:${BROKERNEL_SPIRV_VAL}>:${BROKERNEL_SPIRV_VAL}>")
+brokernel_add_test(test_ad_spirv_diff)
+target_compile_definitions(test_ad_spirv_diff PRIVATE
+    BROKERNEL_SPIRV_VAL="$<$<BOOL:${BROKERNEL_SPIRV_VAL}>:${BROKERNEL_SPIRV_VAL}>")
 brokernel_add_test(test_fuzzy)
 brokernel_add_test(test_knob_activity)
 brokernel_add_test(test_verify_multitarget)

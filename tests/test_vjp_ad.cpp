@@ -4,6 +4,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 using namespace brokernel;
@@ -31,6 +34,38 @@ bool run_cpu(const CompiledKernel* k, GridShape g, std::initializer_list<KernelA
 bool run_gpu(const CompiledKernel* k, GridShape g, std::initializer_list<KernelArg> list, std::string* err = nullptr) {
     std::vector<KernelArg> args(list);
     return k->dispatch_gpu(g, args, nullptr, err);
+}
+
+void require_spirv_valid(const CompileResult& res) {
+#ifdef BROKERNEL_SPIRV_VAL
+    const std::string tool = BROKERNEL_SPIRV_VAL;
+#else
+    const std::string tool;
+#endif
+    if (tool.empty()) return;
+    auto dir = std::filesystem::temp_directory_path();
+    for (const auto& k : res.kernels) {
+        if (k.spirv.words.empty()) continue;
+        auto spv = dir / ("brokernel_vjp_" + k.name + ".spv");
+        auto log = dir / ("brokernel_vjp_" + k.name + ".log");
+        {
+            std::ofstream out(spv, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(k.spirv.words.data()),
+                      static_cast<std::streamsize>(k.spirv.words.size() * sizeof(uint32_t)));
+        }
+        std::string cmd = "\"" + tool + "\" --target-env vulkan1.3 \"" + spv.string() + "\" > \"" + log.string() + "\" 2>&1";
+        const int rc = std::system(cmd.c_str());
+        if (rc != 0) {
+            std::ifstream in(log);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            std::fprintf(stderr, "spirv-val rejected VJP '%s':\n%s\n", k.name.c_str(), ss.str().c_str());
+        }
+        std::error_code ec;
+        std::filesystem::remove(spv, ec);
+        std::filesystem::remove(log, ec);
+        CHECK(rc == 0);
+    }
 }
 
 void test_1d_stencil_and_knobs() {
@@ -74,6 +109,8 @@ void test_1d_stencil_and_knobs() {
     auto vjp = res.compile_vjp("energy", vopts);
     if (!vjp.ok) std::fprintf(stderr, "compile_vjp failed: %s\n", vjp.error_message().c_str());
     CHECK(vjp.ok);
+    require_spirv_valid(res);
+    require_spirv_valid(vjp);
 
     const CompiledKernel* k_sum = res.find_kernel("sum_energy");
     const CompiledKernel* k_vjp = vjp.find_kernel("vjp_energy");
@@ -165,6 +202,8 @@ void test_2d_loop_and_vectors() {
     auto vjp = res.compile_vjp("field_loss_2d", vopts);
     if (!vjp.ok) std::fprintf(stderr, "compile_vjp 2d failed: %s\n", vjp.error_message().c_str());
     CHECK(vjp.ok);
+    require_spirv_valid(res);
+    require_spirv_valid(vjp);
 
     const CompiledKernel* k_sum = res.find_kernel("sum_2d");
     const CompiledKernel* k_vjp = vjp.find_kernel("vjp_field_loss_2d");
@@ -235,10 +274,12 @@ void test_multistep_chained_pde_trajectory() {
     auto vjp_step_res = res.compile_vjp("step_pde", {{"u_in"}, {"DIFF", "DECAY"}, 1});
     if (!vjp_step_res.ok) std::fprintf(stderr, "vjp step failed: %s\n", vjp_step_res.error_message().c_str());
     CHECK(vjp_step_res.ok);
+    require_spirv_valid(vjp_step_res);
 
     auto vjp_loss_res = res.compile_vjp("mse_loss", {{"u"}, {}, 1});
     if (!vjp_loss_res.ok) std::fprintf(stderr, "vjp loss failed: %s\n", vjp_loss_res.error_message().c_str());
     CHECK(vjp_loss_res.ok);
+    require_spirv_valid(vjp_loss_res);
 
     const CompiledKernel* k_step = res.find_kernel("step_pde");
     const CompiledKernel* k_sum = res.find_kernel("sum_mse");
@@ -326,6 +367,8 @@ void test_knob_propagation_and_grid_sum() {
     CHECK(sum_res.ok);
     auto vjp_res = res.compile_vjp("quad_loss", {{"x"}, {"ALPHA", "BETA"}, 1});
     CHECK(vjp_res.ok);
+    require_spirv_valid(sum_res);
+    require_spirv_valid(vjp_res);
 
     const CompiledKernel* k_sum = sum_res.find_kernel("__sum_quad_loss");
     const CompiledKernel* k_vjp = vjp_res.find_kernel("vjp_quad_loss");

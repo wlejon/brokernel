@@ -37,6 +37,12 @@ struct SandboxEntry {
     brokernel::KernelSandboxReport report;
 };
 
+struct SpirvValEntry {
+    std::string kernel;
+    bool ok = false;
+    std::string output;
+};
+
 struct ModuleCheckOutcome {
     std::string file;
     bool ok = false;
@@ -44,7 +50,38 @@ struct ModuleCheckOutcome {
     std::vector<brokernel::Diagnostic> diagnostics;
     std::vector<VerifyEntry> verify;
     std::vector<SandboxEntry> sandbox;
+    std::vector<SpirvValEntry> spirv_val;
 };
+
+SpirvValEntry runSpirvVal(const brokernel::CompiledKernel& k) {
+    SpirvValEntry entry;
+    entry.kernel = k.name;
+    std::string safe = k.name;
+    for (char& c : safe) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') c = '_';
+    }
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto spv = dir / ("brokernel_check_" + safe + ".spv");
+    const auto log = dir / ("brokernel_check_" + safe + ".log");
+    {
+        std::ofstream out(spv, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(k.spirv.words.data()),
+                  static_cast<std::streamsize>(k.spirv.words.size() * sizeof(uint32_t)));
+    }
+    std::string cmd = "spirv-val --target-env vulkan1.3 \"" + spv.string() + "\" > \"" + log.string() + "\" 2>&1";
+    const int rc = std::system(cmd.c_str());
+    entry.ok = (rc == 0);
+    if (!entry.ok) {
+        std::ifstream in(log);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        entry.output = ss.str();
+    }
+    std::error_code ec;
+    std::filesystem::remove(spv, ec);
+    std::filesystem::remove(log, ec);
+    return entry;
+}
 
 void printUsage(std::ostream& os) {
     os << "Usage: brokernel-check [options] <file-or-dir>...\n"
@@ -60,6 +97,7 @@ void printUsage(std::ostream& os) {
        << "  -I <dir>                   Add module search path (repeatable)\n"
        << "  --resolve <prefix>=<dir>   Map <prefix>::name to <dir>/<name>.bk (repeatable)\n"
        << "  --verify                   Verify Compute SPIR-V safety & barrier uniformity\n"
+       << "  --spirv-val                Run Khronos spirv-val (--target-env vulkan1.3) on all emitted SPIR-V\n"
        << "  --sandbox                  Harden Compute sandbox & verify proof receipts\n"
        << "  --no-spirv                 Lex/parse/sema check only (skip SPIR-V & CPU codegen)\n"
        << "  --enable-checks            Compile with runtime check() instrumentation\n"
@@ -311,6 +349,7 @@ int main(int argc, char** argv) {
     std::vector<ResolveMapping> resolvers;
     std::vector<std::string> inputs;
     bool verify = false;
+    bool spirv_val = false;
     bool hints = true;
     bool sandbox = false;
     bool no_spirv = false;
@@ -332,6 +371,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify") {
             verify = true;
+            continue;
+        }
+        if (arg == "--spirv-val") {
+            spirv_val = true;
             continue;
         }
         if (arg == "--no-hints") {
@@ -648,6 +691,16 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (out.ok && spirv_val && !no_spirv) {
+            for (const auto& u : units)
+            for (const auto& k : u.res.kernels) {
+                if (k.spirv.words.empty()) continue;
+                SpirvValEntry sv = runSpirvVal(k);
+                if (!sv.ok) out.ok = false;
+                out.spirv_val.push_back(std::move(sv));
+            }
+        }
+
         if (out.ok && sandbox && !no_spirv) {
             for (const auto& u : units)
             for (const auto& k : u.res.kernels) {
@@ -697,6 +750,12 @@ int main(int argc, char** argv) {
                         for (const auto& v : ve.report.violations) {
                             std::cerr << "  - " << v << "\n";
                         }
+                    }
+                }
+                for (const auto& sv : out.spirv_val) {
+                    if (!sv.ok) {
+                        std::cerr << out.file << ": spirv-val failed for kernel '" << sv.kernel << "':\n"
+                                  << sv.output << "\n";
                     }
                 }
                 for (const auto& se : out.sandbox) {
