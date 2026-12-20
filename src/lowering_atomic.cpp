@@ -118,7 +118,7 @@ ValueList MirBodyLowerer::block_atomic(const Expr* e, const BlockPlace& p, const
         const Ops::Bound bound_v{p.elem_index ? b.build_sext_i64(p.elem_index) : nullptr, p.elem_count};
         auto it = cpu_block_ptrs.find(p.param);
         brass::Value* base_ptr = it != cpu_block_ptrs.end() ? it->second.first : b.build_iconst_i64(0);
-        return {cpu_atomic_op(b, to_mir_scalar_type(p.type.scalar), p.type.is_u32(), p.type.is_f32(), base_ptr,
+        return {cpu_atomic_op(b, to_mir_scalar_type(p.type.scalar), p.type.is_unsigned_int(), p.type.is_f32(), base_ptr,
                               b.build_sext_i64(p.offset), 1, op, args, p.elem_index ? &bound_v : nullptr)};
     }
     return in_block_bounds(p, make_zero_leaves(p.type), [&] { return block_atomic_word(p, op, args); });
@@ -144,6 +144,17 @@ ValueList MirBodyLowerer::block_atomic_word(const BlockPlace& p, const std::stri
     }
     const bool u = p.type.is_u32();
     brass::Value* v0 = args[0][0];
+    if (p.type.is_64bit()) {
+        const bool u64 = p.type.is_u64();
+        if (op == "atomic_add") return {kb.buffer_atomic_add_i64(ds, db, byte_off, v0)};
+        if (op == "atomic_min") return {u64 ? kb.buffer_atomic_min_u64(ds, db, byte_off, v0) : kb.buffer_atomic_min_i64(ds, db, byte_off, v0)};
+        if (op == "atomic_max") return {u64 ? kb.buffer_atomic_max_u64(ds, db, byte_off, v0) : kb.buffer_atomic_max_i64(ds, db, byte_off, v0)};
+        if (op == "atomic_or") return {kb.buffer_atomic_or_i64(ds, db, byte_off, v0)};
+        if (op == "atomic_and") return {kb.buffer_atomic_and_i64(ds, db, byte_off, v0)};
+        if (op == "atomic_xor") return {kb.buffer_atomic_xor_i64(ds, db, byte_off, v0)};
+        if (op == "atomic_cas") return {kb.buffer_atomic_cas_i64(ds, db, byte_off, v0, args[1][0])};
+        return {kb.buffer_atomic_exch_i64(ds, db, byte_off, v0)};
+    }
     if (op == "atomic_add") return {u ? kb.buffer_atomic_add_u32(ds, db, byte_off, v0) : kb.buffer_atomic_add_i32(ds, db, byte_off, v0)};
     if (op == "atomic_min") return {u ? kb.buffer_atomic_min_u32(ds, db, byte_off, v0) : kb.buffer_atomic_min_i32(ds, db, byte_off, v0)};
     if (op == "atomic_max") return {u ? kb.buffer_atomic_max_u32(ds, db, byte_off, v0) : kb.buffer_atomic_max_i32(ds, db, byte_off, v0)};

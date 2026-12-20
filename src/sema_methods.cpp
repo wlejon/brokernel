@@ -154,9 +154,9 @@ Type FnCheckState::check_method_call(Expr* e) {
             }
             bool is_cas = (canonical == "atomic_cas");
             const bool float_ok = canonical == "atomic_add" || canonical == "atomic_min" || canonical == "atomic_max";
-            bool valid_elem = elem.is_i32() || elem.is_u32() || (float_ok && elem.is_f32());
+            bool valid_elem = elem.is_i32() || elem.is_u32() || elem.is_i64() || elem.is_u64() || (float_ok && elem.is_f32());
             if (!valid_elem) {
-                std::string allowed = float_ok ? "'i32', 'u32', or 'f32'" : "'i32' or 'u32'";
+                std::string allowed = float_ok ? "'i32', 'u32', 'i64', 'u64', or 'f32'" : "'i32', 'u32', 'i64' or 'u64'";
                 ctx.diags.error(e->span, canonical + " requires store element type " + allowed + ", got '" + elem.to_string() + "'");
             }
             size_t val_args = is_cas ? 2 : 1;
@@ -249,9 +249,12 @@ Type FnCheckState::check_method_call(Expr* e) {
                 e->lhs = std::move(idx_expr);
             }
             const bool float_ok = canonical == "atomic_add" || canonical == "atomic_min" || canonical == "atomic_max";
-            bool valid_elem = recv_t.is_i32() || recv_t.is_u32() || (float_ok && recv_t.is_f32());
+            // Shared memory is 32-bit words; a buffer's elements may be of 64 bits.
+            const bool wide = is_buf && !is_sh;
+            bool valid_elem = recv_t.is_i32() || recv_t.is_u32() || (float_ok && recv_t.is_f32()) ||
+                              (wide && (recv_t.is_i64() || recv_t.is_u64()));
             if (!valid_elem) {
-                std::string allowed = float_ok ? "'i32', 'u32', or 'f32'" : "'i32' or 'u32'";
+                std::string allowed = std::string("'i32', 'u32'") + (wide ? ", 'i64', 'u64'" : "") + (float_ok ? " or 'f32'" : "");
                 ctx.diags.error(e->span, canonical + " requires scalar place of type " + allowed + ", got '" + recv_t.to_string() + "'");
             }
             if (e->args.size() != val_args) {

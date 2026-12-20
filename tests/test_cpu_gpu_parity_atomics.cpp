@@ -364,7 +364,171 @@ void test_float_atomic_buffer_shared() {
     check(acc, cells, old);
 }
 
+// The nearest of many at each of a few places: a depth's bits above an id, in
+// a u64, and the same in an i64 whose order is the other way for the top bit.
+uint64_t wide_key(uint32_t i) { return (static_cast<uint64_t>((i * 7919u) % 4001u * 1073000u) << 32) | i; }
+
+constexpr const char* kWideKey = R"(
+        fn wide_key(i: u32) -> u64 {
+            return (u64((i * 7919u) % 4001u * 1073000u) << 32u64) | u64(i);
+        }
+)";
+
+// One slot's eight words: max, min, add, or, and, xor, exchange, swap.
+void fold_wide(std::vector<uint64_t>& u, std::vector<int64_t>& s, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint64_t k = wide_key(i);
+        uint64_t* w = &u[(i % 3) * 8];
+        w[0] = std::max(w[0], k);
+        w[1] = std::min(w[1], k);
+        w[2] += k;
+        w[3] |= k;
+        w[4] &= k;
+        w[5] ^= k;
+        s[0] = std::max(s[0], static_cast<int64_t>(k));
+        s[1] = std::min(s[1], static_cast<int64_t>(k));
+    }
+}
+
+const std::vector<uint64_t> kWide0 = [] {
+    std::vector<uint64_t> w(24, 0);
+    for (int j = 0; j < 3; ++j) w[j * 8 + 1] = w[j * 8 + 4] = ~0ull;
+    return w;
+}();
+const std::vector<int64_t> kSigned0 = {std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()};
+
+void check_wide(const std::vector<uint64_t>& u, const std::vector<int64_t>& s, const std::vector<uint64_t>& own, uint32_t n) {
+    std::vector<uint64_t> want(kWide0);
+    std::vector<int64_t> want_s(kSigned0);
+    fold_wide(want, want_s, n);
+    for (size_t j = 0; j < 24; ++j) {
+        if (j % 8 < 6) assert(u[j] == want[j]);
+    }
+    assert(s == want_s);
+    // Each point's own word: exchanged in, then swapped for twice itself.
+    for (uint32_t i = 0; i < n; ++i) assert(own[i] == wide_key(i) * 2u);
+}
+
+void test_wide_atomic_store() {
+    const std::string src = std::string(kWideKey) + R"(
+        @kernel @grid(1)
+        fn k_wide(g: grid<1>, acc: rw_store<u64, 1>, sgn: rw_store<i64, 1>, own: rw_store<u64, 1>) {
+            let k = wide_key(u32(g.x()));
+            let s = (g.x() % 3) * 8;
+            acc.atomic_max(s, k);
+            acc.atomic_min(s + 1, k);
+            acc.atomic_add(s + 2, k);
+            acc.atomic_or(s + 3, k);
+            acc.atomic_and(s + 4, k);
+            acc.atomic_xor(s + 5, k);
+            sgn.atomic_max(0, i64(k));
+            sgn.atomic_min(1, i64(k));
+            own.atomic_exchange(g.x(), k);
+            own.atomic_cas(g.x(), k, k + k);
+            acc.atomic_max(24, k);   // outside: nothing
+        }
+    )";
+    auto res = compile_source(src, "wide_atomics.bk");
+    if (!res.ok) std::cerr << res.error_message() << "\n";
+    assert(res.ok);
+    require_valid_spirv(res);
+    const auto* k = res.find_kernel("k_wide");
+    assert(k != nullptr);
+    const uint32_t W = 4096;
+    {
+        std::vector<uint64_t> acc(kWide0), own(W, 5);
+        std::vector<int64_t> sgn(kSigned0);
+        std::string err;
+        const bool ran = k->dispatch_cpu(GridShape(W), {KernelArg::store(acc), KernelArg::store(sgn), KernelArg::store(own)}, nullptr, &err);
+        if (!ran) std::cerr << "k_wide CPU: " << err << "\n";
+        assert(ran);
+        check_wide(acc, sgn, own, W);
+    }
+    std::vector<uint64_t> acc(kWide0), own(W, 5);
+    std::vector<int64_t> sgn(kSigned0);
+    std::vector<KernelArg> args = {KernelArg::store(acc), KernelArg::store(sgn), KernelArg::store(own)};
+    auto rep = k->compare_cpu_gpu(GridShape(W), args, 0.0, 0.0);
+    if (!rep.ok) std::cerr << "k_wide parity failed: " << rep.message << "\n";
+    assert(rep.ok && rep.ran_gpu);
+    check_wide(acc, sgn, own, W);
+}
+
+void test_wide_atomic_buffer() {
+    const std::string src = R"(
+        @binding(0, 0) var acc: buffer<u64>;
+        @binding(0, 1) var sgn: buffer<i64>;
+        @binding(0, 2) var own: buffer<u64>;
+        @binding(0, 3) var copy: buffer<u64>;
+        @binding(0, 4) var counts: buffer<i32>;
+)" + std::string(kWideKey) + R"(
+        @compute @workgroup_size(64, 1, 1)
+        fn k_wide_buf() {
+            let x = global_id_x();
+            let k = wide_key(u32(x));
+            let s = (x % 3) * 8;
+            acc.atomic_max(s, k);
+            acc.atomic_min(s + 1, k);
+            acc.atomic_add(s + 2, k);
+            acc.atomic_or(s + 3, k);
+            acc.atomic_and(s + 4, k);
+            acc.atomic_xor(s + 5, k);
+            sgn.atomic_max(0, i64(k));
+            sgn.atomic_min(1, i64(k));
+            own.atomic_exchange(x, k);
+            own.atomic_cas(x, k, k + k);
+            acc.atomic_max(24, k);   // outside: nothing
+            copy[x] = own[x] + 1u64;
+            if (x == 0) {
+                counts[0] = acc.len();
+            }
+        }
+    )";
+    auto res = compile_source(src, "wide_atomics_buf.bk");
+    if (!res.ok) std::cerr << res.error_message() << "\n";
+    assert(res.ok);
+    require_valid_spirv(res);
+    const auto* k = res.find_kernel("k_wide_buf");
+    assert(k != nullptr && k->has_cpu_build());
+    const uint32_t N = 1024;
+    std::vector<uint64_t> acc(kWide0), own(N, 5), copy(N, 0);
+    std::vector<int64_t> sgn(kSigned0);
+    std::vector<int32_t> counts(1, 0);
+    auto args = [&] {
+        return std::vector<KernelArg>{
+            KernelArg::buffer(acc.data(), acc.size() * 8),
+            KernelArg::buffer(sgn.data(), sgn.size() * 8),
+            KernelArg::buffer(own.data(), own.size() * 8),
+            KernelArg::buffer(copy.data(), copy.size() * 8),
+            KernelArg::buffer(counts.data(), counts.size() * 4),
+        };
+    };
+    auto check = [&] {
+        check_wide(acc, sgn, own, N);
+        for (uint32_t i = 0; i < N; ++i) assert(copy[i] == own[i] + 1u);
+        assert(counts[0] == 24);
+    };
+    std::string err;
+    const bool ran = k->dispatch_cpu(GridShape(N, 1, 1), args(), nullptr, &err);
+    if (!ran) std::cerr << "k_wide_buf CPU: " << err << "\n";
+    assert(ran);
+    check();
+    acc = kWide0;
+    sgn = kSigned0;
+    own.assign(N, 5);
+    copy.assign(N, 0);
+    counts[0] = 0;
+    auto rep = k->compare_cpu_gpu(GridShape(N, 1, 1), args(), 0.0, 0.0);
+    if (!rep.ok) std::cerr << "k_wide_buf parity failed: " << rep.message << "\n";
+    assert(rep.ok && rep.ran_gpu);
+    check();
+}
+
 } // namespace
+
+void test_wide_atomics_parity() {
+    test_wide_atomic_store();
+    test_wide_atomic_buffer();
+}
 
 void test_float_atomic_min_max_parity() {
     test_float_atomic_store();

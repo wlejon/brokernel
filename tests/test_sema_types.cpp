@@ -238,7 +238,7 @@ static void test_store_access_modes_and_mutability() {
         )";
         auto res = compile_source(src, "bad_atomic_f32_or.bk");
         assert(!res.ok);
-        assert(res.error_message().find("atomic_or requires store element type 'i32' or 'u32'") != std::string::npos);
+        assert(res.error_message().find("atomic_or requires store element type 'i32', 'u32', 'i64' or 'u64'") != std::string::npos);
     }
     {
         const char* src = R"(

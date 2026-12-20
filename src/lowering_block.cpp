@@ -227,11 +227,19 @@ void MirBodyLowerer::block_words(const Type& t, bool std140, brass::Value* base,
     }
 }
 
+// What one leaf of a block is loaded and stored as. Only a whole buffer<i64>
+// or buffer<u64> has 64-bit leaves.
+static brass::Type block_leaf_type(ScalarKind sk) {
+    return sk == ScalarKind::DF32 ? brass::Type::f32() : to_mir_scalar_type(sk);
+}
+
 ValueList MirBodyLowerer::block_load(const Expr* e, const BlockPlace& p) {
-    for (ScalarKind sk : mod.types.flatten_scalars(p.type)) {
-        if (sk == ScalarKind::Bool || sk == ScalarKind::F64 || sk == ScalarKind::I64 || sk == ScalarKind::U64) {
-            diags.error(e->span, "a buffer holds 32-bit scalars, not '" + Type::scalar_type(sk).to_string() + "'");
-            return make_zero_leaves(e->resolved_type);
+    if (!p.type.is_i64() && !p.type.is_u64()) {
+        for (ScalarKind sk : mod.types.flatten_scalars(p.type)) {
+            if (sk == ScalarKind::Bool || sk == ScalarKind::F64 || sk == ScalarKind::I64 || sk == ScalarKind::U64) {
+                diags.error(e->span, "a buffer's structs and vectors hold 32-bit scalars, not '" + Type::scalar_type(sk).to_string() + "'");
+                return make_zero_leaves(e->resolved_type);
+            }
         }
     }
     if (!is_gpu) return block_load_words(p);
@@ -250,8 +258,7 @@ ValueList MirBodyLowerer::block_load_words(const BlockPlace& p) {
         auto it = cpu_block_ptrs.find(p.param);
         brass::Value* base_ptr = it != cpu_block_ptrs.end() ? it->second.first : b.build_iconst_i64(0);
         auto load_cpu_scalar = [&](ScalarKind sk, brass::Value* byte_off) {
-            brass::Type mt = (sk == ScalarKind::F32 || sk == ScalarKind::DF32) ? brass::Type::f32() : brass::Type::i32();
-            return b.build_load_indexed(mt, base_ptr, b.build_sext_i64(byte_off), 1, 0, bound);
+            return b.build_load_indexed(block_leaf_type(sk), base_ptr, b.build_sext_i64(byte_off), 1, 0, bound);
         };
         if (!p.lanes.empty()) {
             const uint32_t lane_stride = (p.type.scalar == ScalarKind::DF32) ? 8u : 4u;
@@ -305,9 +312,7 @@ ValueList MirBodyLowerer::block_load_words(const BlockPlace& p) {
         if (t.is_vector() && t.scalar != ScalarKind::DF32 && t.dimension == 4 && p.aligned16 && (rel % 16 == 0)) {
             load_vec4(t.scalar, add_bytes(b, p.offset, rel), {0, 1, 2, 3});
         } else if (t.is_scalar()) {
-            brass::Type mt = (t.scalar == ScalarKind::F32 || t.scalar == ScalarKind::DF32)
-                                 ? brass::Type::f32()
-                                 : brass::Type::i32();
+            const brass::Type mt = block_leaf_type(t.scalar);
             out.push_back(kb.buffer_load(param->descriptor_set, param->descriptor_binding, ubytes,
                                          add_bytes(b, p.offset, rel), mt));
             if (t.scalar == ScalarKind::DF32) {
@@ -365,8 +370,7 @@ void MirBodyLowerer::block_store(const Expr* e, const BlockPlace& p, const Value
         const Ops::Bound bound_v{p.elem_index ? b.build_sext_i64(p.elem_index) : nullptr, p.elem_count};
         const Ops::Bound* bound = p.elem_index ? &bound_v : nullptr;
         for (size_t i = 0; i < words.size() && i < value.size(); ++i) {
-            brass::Type mt = kinds[i] == ScalarKind::F32 ? brass::Type::f32() : brass::Type::i32();
-            b.build_store_indexed(mt, base_ptr, b.build_sext_i64(words[i]), 1, 0, value[i], bound);
+            b.build_store_indexed(block_leaf_type(kinds[i]), base_ptr, b.build_sext_i64(words[i]), 1, 0, value[i], bound);
         }
         return;
     }

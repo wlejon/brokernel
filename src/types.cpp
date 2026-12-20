@@ -354,7 +354,7 @@ const TypeRegistry::CachedStructLayout& TypeRegistry::cached_struct_layout(uint3
 
 TypeRegistry::BlockLayout TypeRegistry::block_layout(const Type& t, bool std140) const {
     if (t.is_scalar()) {
-        return t.scalar == ScalarKind::DF32 ? BlockLayout{8, 8} : BlockLayout{4, 4};
+        return t.scalar == ScalarKind::DF32 || t.is_64bit() ? BlockLayout{8, 8} : BlockLayout{4, 4};
     }
     if (t.is_vector()) {
         if (t.scalar == ScalarKind::DF32) {

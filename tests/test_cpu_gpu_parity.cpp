@@ -16,6 +16,7 @@ using namespace brokernel;
 // test_cpu_gpu_parity_atomics.cpp
 void test_atomics_parity();
 void test_float_atomic_min_max_parity();
+void test_wide_atomics_parity();
 
 // f64 is the CPU's: a @cpu kernel bakes a tile in f64 and has no GPU build,
 // and the same kernel without @cpu is a compile error at its first f64.
@@ -988,6 +989,7 @@ int main() {
     test_assignment_targets_parity();
     test_atomics_parity();
     test_float_atomic_min_max_parity();
+    test_wide_atomics_parity();
     test_lowering_quirks_parity();
     test_loop_counter_shadowed();
     test_tan_then_branch_update();

@@ -446,6 +446,17 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                         brass::Value* byte_off = b.build_mul(lin64, b.build_iconst_i64(esz));
                         brass::Value* addr = b.build_add(base[0], byte_off);
                         auto atomic = [&]() -> brass::Value* {
+                            if (elem_t.is_64bit()) {
+                                const bool u64 = elem_t.is_u64();
+                                if (m == "atomic_add") return kb.atom_add_i64(addr, val[0]);
+                                if (m == "atomic_min") return u64 ? kb.atom_min_u64(addr, val[0]) : kb.atom_min_i64(addr, val[0]);
+                                if (m == "atomic_max") return u64 ? kb.atom_max_u64(addr, val[0]) : kb.atom_max_i64(addr, val[0]);
+                                if (m == "atomic_or") return kb.atom_or_i64(addr, val[0]);
+                                if (m == "atomic_and") return kb.atom_and_i64(addr, val[0]);
+                                if (m == "atomic_xor") return kb.atom_xor_i64(addr, val[0]);
+                                if (m == "atomic_cas") return kb.atom_cas_i64(addr, val[0], val2[0]);
+                                return kb.atom_exch_i64(addr, val[0]);
+                            }
                             if (m == "atomic_add") {
                                 if (elem_t.is_f32()) return kb.atom_add_f32(addr, val[0]);
                                 return elem_t.is_u32() ? kb.atom_add_u32(addr, val[0]) : kb.atom_add_i32(addr, val[0]);
@@ -482,7 +493,9 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                         brass::BasicBlock* atom_bb = b.side_block("bounded_atomic");
                         brass::BasicBlock* done_bb = b.side_block("bounded_atomic_done");
                         brass::Value* old = b.add_block_param(done_bb, to_mir_scalar_type(elem_t.scalar));
-                        brass::Value* zero = elem_t.is_f32() ? b.build_fconst_f32(0.0f) : b.build_iconst_i32(0);
+                        brass::Value* zero = elem_t.is_f32()     ? b.build_fconst_f32(0.0f)
+                                             : elem_t.is_64bit() ? b.build_iconst_i64(0)
+                                                                 : b.build_iconst_i32(0);
                         b.builder().build_br_if(b.build_ult(lin64, base[1]), atom_bb, {}, done_bb, {zero});
                         b.position_at_end(atom_bb);
                         b.build_br(done_bb, {atomic()});
@@ -493,7 +506,7 @@ ValueList MirBodyLowerer::lower_expr(const Expr* e) {
                         brass::Value* idx64 = (lin->type() == brass::Type::i64()) ? lin : b.build_sext_i64(lin);
                         const Ops::Bound bound_v{idx64, base.size() > 1 ? base[1] : nullptr};
                         const Ops::Bound* bound = bound_v.count ? &bound_v : nullptr;
-                        const bool is_u = elem_t.is_u32();
+                        const bool is_u = elem_t.is_unsigned_int();
                         brass::Value* rmw_val = (m == "atomic_cas") ? val2[0] : val[0];
                         brass::Value* cmp_val = (m == "atomic_cas") ? val[0] : nullptr;
                         brass::Value* old_v = b.build_atomic_rmw(

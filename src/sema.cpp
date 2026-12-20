@@ -713,8 +713,10 @@ Type SemaContext::resolve_type(
         } else {
             diags.error(texpr->span, "'" + n + "<T>' takes one type");
         }
-        if (!(elem.is_scalar() || elem.is_vector() || elem.is_struct()) || elem.is_64bit() || elem.is_bool()) {
-            diags.error(texpr->span, "'" + n + "' holds a struct, or 32-bit scalars or vectors");
+        const bool wide_ok = n != "uniform" && (elem.is_i64() || elem.is_u64());
+        if (!(elem.is_scalar() || elem.is_vector() || elem.is_struct()) || (elem.is_64bit() && !wide_ok) || elem.is_bool()) {
+            diags.error(texpr->span, "'" + n + "' holds a struct, or 32-bit scalars or vectors" +
+                                     (n == "uniform" ? "" : ", or 'i64' or 'u64'"));
         }
         if (n == "uniform") return Type::block(TypeKind::Uniform, elem, AccessMode::Read);
         return Type::block(TypeKind::Buffer, elem, n == "buffer" ? AccessMode::ReadWrite : AccessMode::Read);
