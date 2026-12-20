@@ -324,6 +324,111 @@ Value js_moduleVjp(Value self, std::span<const Value> args) {
     return makeKernelValue(vjpCell, vjpCell->result->kernels[0].name, "KernelModule.vjp");
 }
 
+Value js_moduleVerifyAd(Value self, std::span<const Value> args) {
+    ModuleHandle* h = moduleHandle(self);
+    if (!h || !h->cell || !h->cell->result) {
+        return ev::throwTypeError("KernelModule.verifyAd: invalid receiver");
+    }
+    if (args.empty() || !ev::isString(args[0])) {
+        return ev::throwTypeError("KernelModule.verifyAd: expects (fnName, opts?)");
+    }
+    const std::string fnName = ev::toUtf8(args[0]);
+    CompileResult::VjpOptions vjpOpts;
+    if (args.size() >= 2 && ev::isObject(args[1])) {
+        Value cs = ev::getProperty(args[1], "checkpointSlots");
+        if (ev::isNumber(cs)) vjpOpts.checkpoint_slots = static_cast<uint32_t>(std::max(0.0, ev::toDouble(cs)));
+    }
+    CompileResult::AdVerifyReport rep = h->cell->result->verify_ad(fnName, vjpOpts);
+    ev::ObjectBuilder out;
+    out.set("ok", rep.ok);
+    out.set("dualityProven", rep.duality_proven);
+    out.set("nanSafe", rep.nan_safe);
+    out.set("raceFree", rep.race_free);
+    out.set("queriesProven", static_cast<double>(rep.queries_proven));
+    out.set("dualityMethod", rep.duality_method);
+    out.set("nanMethod", rep.nan_method);
+    out.set("raceDetail", rep.race_detail);
+    out.set("diagnostic", rep.diagnostic);
+    return out.get();
+}
+
+Value js_moduleFuse(Value self, std::span<const Value> args) {
+    ModuleHandle* h = moduleHandle(self);
+    if (!h || !h->cell || !h->cell->result) {
+        return ev::throwTypeError("KernelModule.fuse: invalid receiver");
+    }
+    if (args.size() < 2 || !ev::isString(args[0]) || !ev::isObject(args[1])) {
+        return ev::throwTypeError("KernelModule.fuse: expects (fnName, { fusedName?, prologueStore?, prologueOps?, epilogueStore?, epilogueOps? })");
+    }
+    const std::string fnName = ev::toUtf8(args[0]);
+    ev::Persistent optsObj(args[1]);
+    CompileResult::FusedKernelSpec spec;
+    Value fnVal = ev::getProperty(optsObj.get(), "fusedName");
+    if (ev::isString(fnVal)) spec.fused_name = ev::toUtf8(fnVal);
+    Value psVal = ev::getProperty(optsObj.get(), "prologueStore");
+    if (ev::isString(psVal)) spec.prologue_store = ev::toUtf8(psVal);
+    Value esVal = ev::getProperty(optsObj.get(), "epilogueStore");
+    if (ev::isString(esVal)) spec.epilogue_store = ev::toUtf8(esVal);
+
+    auto readOps = [&](const char* prop, std::vector<CompileResult::FusedElemOp>& dst) {
+        Value arrV = ev::getProperty(optsObj.get(), prop);
+        if (!ev::isObject(arrV)) return;
+        ev::Persistent arr(arrV);
+        const uint32_t n = static_cast<uint32_t>(ev::toDouble(ev::getProperty(arr.get(), "length")));
+        for (uint32_t i = 0; i < n; ++i) {
+            Value item = ev::getElement(arr.get(), i);
+            CompileResult::FusedElemOp op;
+            if (ev::isString(item)) {
+                op.op = ev::toUtf8(item);
+            } else if (ev::isObject(item)) {
+                Value opName = ev::getProperty(item, "op");
+                if (ev::isString(opName)) op.op = ev::toUtf8(opName);
+                Value sc = ev::getProperty(item, "scalar");
+                if (ev::isNumber(sc)) op.scalar = static_cast<float>(ev::toDouble(sc));
+            }
+            if (!op.op.empty()) dst.push_back(std::move(op));
+        }
+    };
+    readOps("prologueOps", spec.prologue_ops);
+    readOps("epilogueOps", spec.epilogue_ops);
+
+    auto fusedRes = compileOff([&] {
+        return h->cell->result->compile_fused(fnName, spec);
+    });
+    if (!fusedRes->ok) throwCompileError(*fusedRes);
+    auto fusedCell = makeModuleCell(std::move(fusedRes));
+    attachDerivedResult(*h->cell, fusedCell->result);
+    return makeModuleValue(fusedCell);
+}
+
+Value js_moduleMirHvp(Value self, std::span<const Value> args) {
+    ModuleHandle* h = moduleHandle(self);
+    if (!h || !h->cell || !h->cell->result) {
+        return ev::throwTypeError("KernelModule.mirHvp: invalid receiver");
+    }
+    if (args.size() < 2 || !ev::isString(args[0]) || !ev::isObject(args[1])) {
+        return ev::throwTypeError("KernelModule.mirHvp: expects (fnName, inputsAndTangentsArray)");
+    }
+    const std::string fnName = ev::toUtf8(args[0]);
+    ev::Persistent arr(args[1]);
+    const uint32_t n = static_cast<uint32_t>(ev::toDouble(ev::getProperty(arr.get(), "length")));
+    std::vector<float> flat;
+    flat.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        flat.push_back(static_cast<float>(ev::toDouble(ev::getElement(arr.get(), i))));
+    }
+    CompileResult::MirAdResult res = h->cell->result->compile_mir_hvp(fnName);
+    if (!res.ok || !res.eval_cpu) {
+        return ev::throwError("KernelModule.mirHvp: " + res.diagnostic);
+    }
+    std::vector<float> hv = res.eval_cpu(flat);
+    ev::Persistent out(ev::makeArray(static_cast<uint32_t>(hv.size())));
+    for (size_t i = 0; i < hv.size(); ++i) {
+        out.set(ev::setElement(out.get(), static_cast<uint32_t>(i), ev::fromDouble(static_cast<double>(hv[i]))));
+    }
+    return out.get();
+}
+
 Value js_kernelVerify(Value self, std::span<const Value>) {
     KernelHandle* h = kernelHandle(self);
     if (!h || !h->kernel) {

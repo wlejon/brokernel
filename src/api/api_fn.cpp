@@ -873,6 +873,9 @@ void decorateModuleExtras(ev::ObjectBuilder& b) {
     b.def("knobGrad", 2, js_moduleKnobGrad);
     b.def("knobGradGrid", 3, js_moduleKnobGradGrid);
     b.def("vjp", 2, js_moduleVjp);
+    b.def("verifyAd", 1, js_moduleVerifyAd);
+    b.def("fuse", 2, js_moduleFuse);
+    b.def("mirHvp", 2, js_moduleMirHvp);
     b.accessor("functions", [](Value self, std::span<const Value>) -> Value {
         auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(self));
         if (!h || !h->cell->result) return ev::undefined();

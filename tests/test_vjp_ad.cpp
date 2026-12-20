@@ -619,6 +619,135 @@ void test_dynamic_while_and_for_loops_with_subgroup_knobs() {
     }
 }
 
+void test_mir_ad_verify_revolve_hvp_and_fusion() {
+    const char* src = R"(
+        pub fn quartic_2d(x: f32, y: f32) -> f32 {
+            return x * x * x * y + 2.0 * x * y * y - 0.5 * y * y;
+        }
+
+        pub fn long_decay(x: f32, steps: i32) -> f32 {
+            var s: f32 = x;
+            for (var k: i32 = 0; k < steps; k += 1) {
+                s = s * 0.99 + 0.005 * x * x;
+            }
+            return s;
+        }
+
+        @kernel @grid(1)
+        pub fn scale_shift(g: grid<1>, u_in: read_store<f32, 1>, u_out: write_store<f32, 1>) {
+            let i: i32 = g.x();
+            let v: f32 = u_in[i];
+            u_out[i] = v * v + 0.5 * v;
+        }
+    )";
+
+    Compiler comp;
+    auto res = comp.compile_source(src, "mir_ad_fusion.bk");
+    if (!res.ok) std::fprintf(stderr, "mir_ad_fusion compile failed: %s\n", res.error_message().c_str());
+    CHECK(res.ok);
+
+    // 1. Formal SMT/algebraic verification certificate via Brass!
+    {
+        auto cert = res.verify_ad("quartic_2d");
+        if (!cert.ok) std::fprintf(stderr, "verify_ad failed: %s\n", cert.diagnostic.c_str());
+        CHECK(cert.ok);
+        CHECK(cert.duality_proven);
+        CHECK(cert.nan_safe);
+        CHECK(cert.race_free);
+        std::printf("brokernel verify_ad(quartic_2d): duality=%s nan=%s queries=%u\n",
+                    cert.duality_method.c_str(), cert.nan_method.c_str(), cert.queries_proven);
+    }
+
+    // 2. Exact 2nd-order HVP via Brass MIR build_hvp (JVP-over-VJP)!
+    {
+        auto hvp = res.compile_mir_hvp("quartic_2d");
+        if (!hvp.ok) std::fprintf(stderr, "compile_mir_hvp failed: %s\n", hvp.diagnostic.c_str());
+        CHECK(hvp.ok);
+        CHECK(hvp.eval_cpu != nullptr);
+        // f(x,y) = x^3 y + 2 x y^2 - 0.5 y^2
+        // H = [[6 x y, 3 x^2 + 4 y], [3 x^2 + 4 y, 4 x - 1]]
+        const float x = 1.5f, y = -0.8f, vx = 0.6f, vy = -1.2f;
+        const float hxx = 6.0f * x * y;
+        const float hxy = 3.0f * x * x + 4.0f * y;
+        const float hyy = 4.0f * x - 1.0f;
+        const float exp0 = hxx * vx + hxy * vy;
+        const float exp1 = hxy * vx + hyy * vy;
+        auto got = hvp.eval_cpu({x, y, vx, vy});
+        CHECK(got.size() == 2);
+        CHECK(std::fabs(got[0] - exp0) < 1e-4f);
+        CHECK(std::fabs(got[1] - exp1) < 1e-4f);
+        std::printf("brokernel compile_mir_hvp(quartic_2d): exact H*v OK (%.5f, %.5f)\n", got[0], got[1]);
+    }
+
+    // 3. Direct Brass MIR VJP with Revolve binomial checkpointing on a 1000-iter dynamic loop!
+    {
+        CompileResult::VjpOptions rv_opts;
+        rv_opts.checkpoint_slots = 16;
+        rv_opts.checkpoint_segment_len = 16;
+        auto mvjp = res.compile_mir_vjp("long_decay", rv_opts);
+        if (!mvjp.ok) std::fprintf(stderr, "compile_mir_vjp(long_decay) failed: %s\n", mvjp.diagnostic.c_str());
+        CHECK(mvjp.ok);
+        CHECK(mvjp.revolve_loops_checkpointed == 1);
+        CHECK(mvjp.tape_alloca_bytes < 2048);
+        CHECK(mvjp.eval_cpu != nullptr);
+        const float xv = 1.4f;
+        const int steps = 1000;
+        const float p = std::pow(0.99f, static_cast<float>(steps));
+        const float expected = p + (1.0f - p) * xv;
+        auto got = mvjp.eval_cpu({xv, static_cast<float>(steps), 1.0f});
+        CHECK(got.size() == 1);
+        std::printf("brokernel compile_mir_vjp(long_decay, 1000 iters, Revolve %zu bytes): got=%.6f exp=%.6f OK\n",
+                    mvjp.tape_alloca_bytes, got[0], expected);
+        CHECK(std::fabs(got[0] - expected) < 1e-3f);
+    }
+
+    // 4. Cross-boundary brotensor <-> .bk prologue/epilogue fusion + single-dispatch VJP!
+    {
+        CompileResult::FusedKernelSpec fspec;
+        fspec.fused_name = "scale_shift_fused";
+        fspec.prologue_store = "u_in";
+        fspec.prologue_ops = {{"silu", 0.0f}};
+        fspec.epilogue_store = "u_out";
+        fspec.epilogue_ops = {{"mul", 0.5f}, {"add", 1.0f}};
+        auto fused = res.compile_fused("scale_shift", fspec);
+        if (!fused.ok) std::fprintf(stderr, "compile_fused failed: %s\n", fused.error_message().c_str());
+        CHECK(fused.ok);
+        require_spirv_valid(fused);
+
+        CompileResult::VjpOptions vopts;
+        vopts.store_params = {"u_in"};
+        auto fvjp = fused.compile_vjp("scale_shift_fused", vopts);
+        if (!fvjp.ok) std::fprintf(stderr, "fused compile_vjp failed: %s\n", fvjp.error_message().c_str());
+        CHECK(fvjp.ok);
+        require_spirv_valid(fvjp);
+
+        const CompiledKernel* kf = fused.find_kernel("scale_shift_fused");
+        const CompiledKernel* kb = fvjp.find_kernel("vjp_scale_shift_fused");
+        CHECK(kf && kb);
+        const int N = 16;
+        std::vector<float> u(N), out(N, 0.0f), dout(N), du(N, 0.0f);
+        for (int i = 0; i < N; ++i) {
+            u[i] = -1.2f + 0.17f * static_cast<float>(i);
+            dout[i] = 0.5f + 0.1f * static_cast<float>(i);
+        }
+        CHECK(run_cpu(kf, GridShape(N), {KernelArg::store(u), KernelArg::store(out)}));
+        CHECK(run_cpu(kb, GridShape(N), {KernelArg::store(u), KernelArg::store(dout), KernelArg::store(du)}));
+
+        // Verify both forward and fused VJP backward against exact analytic derivatives!
+        for (int i = 0; i < N; ++i) {
+            const float x = u[i];
+            const float sig = 1.0f / (1.0f + std::exp(-x));
+            const float s = x * sig;
+            const float ds_dx = sig + x * sig * (1.0f - sig);
+            const float y = 0.5f * (s * s + 0.5f * s) + 1.0f;
+            const float dy_dx = 0.5f * (2.0f * s + 0.5f) * ds_dx;
+            CHECK(std::fabs(out[i] - y) < 1e-5f);
+            CHECK(std::fabs(du[i] - dout[i] * dy_dx) < 1e-4f);
+        }
+        std::printf("brokernel compile_fused(silu -> .bk -> mul/add) + single-dispatch VJP: OK\n");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -627,6 +756,7 @@ int main() {
     test_multistep_chained_pde_trajectory();
     test_knob_propagation_and_grid_sum();
     test_dynamic_while_and_for_loops_with_subgroup_knobs();
+    test_mir_ad_verify_revolve_hvp_and_fusion();
     std::printf("PASS: test_vjp_ad\n");
     return 0;
 }

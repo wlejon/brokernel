@@ -773,13 +773,79 @@ struct CompileResult {
         std::vector<std::string> knob_names;   // optional `@knob` constants to accumulate simultaneously
         uint32_t grid_dim = 0;                 // 0 = infer from target's `grid<D>` param (default 1)
         uint32_t max_loop_iters = 256;         // per-iteration checkpoint capacity for dynamic while/for loops
+        uint32_t checkpoint_slots = 0;         // >0 enables Brass MIR Revolve binomial checkpointing
+        uint32_t checkpoint_segment_len = 16;  // Revolve local replay segment length
         bool subgroup_reduce_knobs = true;     // reduce @knob grads per subgroup before global atomic_add
+        bool verify_certificate = false;       // run Brass SMT/algebraic AD verifier on synthesized MIR
+    };
+
+    /// Formal verification certificate from `verify_ad` (backed by Brass SMT/algebraic verifier).
+    struct AdVerifyReport {
+        bool ok = false;
+        bool duality_proven = false;
+        bool nan_safe = false;
+        bool race_free = false;
+        uint32_t queries_proven = 0;
+        std::string duality_method;
+        std::string nan_method;
+        std::string race_detail;
+        std::string diagnostic;
+    };
+
+    /// Result of direct Brass MIR AD synthesis (`compile_mir_vjp` / `compile_mir_hvp`).
+    struct MirAdResult {
+        bool ok = false;
+        std::string diagnostic;
+        size_t loop_count = 0;
+        size_t revolve_loops_checkpointed = 0;
+        size_t tape_alloca_bytes = 0;
+        size_t shared_barriers_reversed = 0;
+        size_t pruned_dead_insts = 0;
+        std::vector<uint32_t> spirv_words;
+        AdVerifyReport certificate;
+        /// Direct host-JIT evaluator for scalar f32 MIR AD functions (VJP or HVP).
+        /// For VJP: takes primal f32 args + cotangent seed, returns vector of dL/dparam_i.
+        /// For HVP: takes primal f32 args + tangent f32 args, returns exact H*v scalar(s).
+        std::function<std::vector<float>(const std::vector<float>&)> eval_cpu;
+    };
+
+    /// Elementwise tensor op fused into a `.bk` kernel prologue or epilogue to eliminate
+    /// intermediate VRAM round-trips across the `brotensor` <-> `.bk` boundary.
+    struct FusedElemOp {
+        std::string op;      // "add", "mul", "relu", "silu", "sigmoid", "tanh", "exp", "log", "sqrt", "square", "neg", "abs"
+        float scalar = 0.0f; // used by "add" and "mul"
+    };
+
+    struct FusedKernelSpec {
+        std::string fused_name;
+        std::string prologue_store;
+        std::vector<FusedElemOp> prologue_ops;
+        std::string epilogue_store;
+        std::vector<FusedElemOp> epilogue_ops;
     };
 
     /// Synthesizes a reverse-mode VJP `@kernel @grid(D)` accumulating gradients into
     /// `_d_<store>: rw_store<f32, D>` (and optional `__grad_knobs: rw_store<f32, 1>`) via `atomic_add`.
     /// Supports both grid-to-scalar functions (`-> f32`) and store-to-store kernels (`write_store<f32, D>`).
     CompileResult compile_vjp(std::string_view fn_name, const VjpOptions& opts) const;
+
+    /// Directly lowers `fn_name` to Brass MIR and runs `brass::build_vjp` (with Revolve
+    /// checkpointing, interprocedural calls, shared-memory barrier reversal, and dead AD pruning).
+    MirAdResult compile_mir_vjp(std::string_view fn_name, const VjpOptions& opts) const;
+    MirAdResult compile_mir_vjp(std::string_view fn_name) const { return compile_mir_vjp(fn_name, VjpOptions{}); }
+
+    /// Directly lowers `fn_name` to Brass MIR and runs `brass::build_hvp` (exact 2nd-order JVP-over-VJP).
+    MirAdResult compile_mir_hvp(std::string_view fn_name, const VjpOptions& opts) const;
+    MirAdResult compile_mir_hvp(std::string_view fn_name) const { return compile_mir_hvp(fn_name, VjpOptions{}); }
+
+    /// Formally verifies AD soundness (adjoint duality, NaN-safety, GPU shared-memory race freedom)
+    /// for `fn_name` via Brass's symbolic + SMT verifier.
+    AdVerifyReport verify_ad(std::string_view fn_name, const VjpOptions& opts) const;
+    AdVerifyReport verify_ad(std::string_view fn_name) const { return verify_ad(fn_name, VjpOptions{}); }
+
+    /// Fuses contiguous `brotensor` elementwise prologue/epilogue chains directly into a `.bk`
+    /// kernel so both forward and `compile_vjp` backward run in a single GPU dispatch.
+    CompileResult compile_fused(std::string_view fn_name, const FusedKernelSpec& spec) const;
 
     /// Synthesizes a `@kernel @grid(D)` reduction kernel accumulating `fn_name(...) -> f32`
     /// across all grid cells into `__out_sum: rw_store<f32, 1>` via `atomic_add` (`runtime_knobs = true`).
