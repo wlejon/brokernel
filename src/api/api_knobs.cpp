@@ -325,7 +325,7 @@ Value js_moduleVjp(Value self, std::span<const Value> args) {
 }
 
 Value js_moduleVerifyAd(Value self, std::span<const Value> args) {
-    ModuleHandle* h = moduleHandle(self);
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(self));
     if (!h || !h->cell || !h->cell->result) {
         return ev::throwTypeError("KernelModule.verifyAd: invalid receiver");
     }
@@ -353,7 +353,7 @@ Value js_moduleVerifyAd(Value self, std::span<const Value> args) {
 }
 
 Value js_moduleFuse(Value self, std::span<const Value> args) {
-    ModuleHandle* h = moduleHandle(self);
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(self));
     if (!h || !h->cell || !h->cell->result) {
         return ev::throwTypeError("KernelModule.fuse: invalid receiver");
     }
@@ -396,13 +396,11 @@ Value js_moduleFuse(Value self, std::span<const Value> args) {
         return h->cell->result->compile_fused(fnName, spec);
     });
     if (!fusedRes->ok) throwCompileError(*fusedRes);
-    auto fusedCell = makeModuleCell(std::move(fusedRes));
-    attachDerivedResult(*h->cell, fusedCell->result);
-    return makeModuleValue(fusedCell);
+    return makeModuleValue(std::move(fusedRes));
 }
 
 Value js_moduleMirHvp(Value self, std::span<const Value> args) {
-    ModuleHandle* h = moduleHandle(self);
+    auto* h = static_cast<ModuleHandle*>(g_moduleClass.unwrap(self));
     if (!h || !h->cell || !h->cell->result) {
         return ev::throwTypeError("KernelModule.mirHvp: invalid receiver");
     }
