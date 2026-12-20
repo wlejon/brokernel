@@ -39,6 +39,9 @@ static bool spirv_valid(const CompiledKernel& k) {
                   static_cast<std::streamsize>(k.spirv.words.size() * sizeof(uint32_t)));
     }
     std::string cmd = "\"" + tool + "\" --target-env vulkan1.3 \"" + spv.string() + "\" > \"" + log.string() + "\" 2>&1";
+#ifdef _WIN32
+    cmd = "\"" + cmd + "\"";   // cmd.exe takes the outermost quotes off
+#endif
     if (std::system(cmd.c_str()) == 0) return true;
     std::ifstream in(log);
     std::cerr << "spirv-val rejected '" << k.name << "':\n" << in.rdbuf() << "\n";
