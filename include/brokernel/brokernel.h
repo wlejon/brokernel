@@ -772,6 +772,8 @@ struct CompileResult {
         std::vector<std::string> store_params; // names of `read_store<f32, D>` params to differentiate
         std::vector<std::string> knob_names;   // optional `@knob` constants to accumulate simultaneously
         uint32_t grid_dim = 0;                 // 0 = infer from target's `grid<D>` param (default 1)
+        uint32_t max_loop_iters = 256;         // per-iteration checkpoint capacity for dynamic while/for loops
+        bool subgroup_reduce_knobs = true;     // reduce @knob grads per subgroup before global atomic_add
     };
 
     /// Synthesizes a reverse-mode VJP `@kernel @grid(D)` accumulating gradients into

@@ -29,42 +29,124 @@ std::string vjp_zero_literal(const Type& t) {
     return "0.0";
 }
 
-void emit_vjp_backward(const std::vector<VjpTapeNode>& tape,
-                       const std::vector<VjpOutputSeed>& seeds,
-                       const std::vector<const ConstInfo*>& knob_list,
+namespace {
+
+void emit_tape_reverse(const std::vector<VjpTapeNode>& tape,
+                       const std::string& adj_prefix,
+                       const std::string& outer_adj_prefix,
+                       const std::string& loop_next_prefix,
+                       const std::string& indent,
                        std::ostringstream& bwd) {
-    for (size_t i = 0; i < tape.size(); ++i) {
-        if (!tape[i].active) continue;
-        bwd << "    var _adj_" << i << ": " << tape[i].type.to_string() << " = " << vjp_zero_literal(tape[i].type) << ";\n";
-    }
-    for (size_t k = 0; k < knob_list.size(); ++k) {
-        bwd << "    var _ak_" << k << ": " << knob_list[k]->type.to_string() << " = " << vjp_zero_literal(knob_list[k]->type) << ";\n";
-    }
-
-    for (const auto& sd : seeds) {
-        if (sd.val_id < 0 || !tape[static_cast<size_t>(sd.val_id)].active) continue;
-        if (sd.mask_var.empty()) {
-            bwd << "    _adj_" << sd.val_id << " += " << sd.seed_expr << ";\n";
-        } else {
-            bwd << "    if (" << sd.mask_var << ") { _adj_" << sd.val_id << " += " << sd.seed_expr << "; }\n";
-        }
-    }
-
     auto add_adj = [&](int id, const std::string& expr) {
         if (id >= 0 && tape[static_cast<size_t>(id)].active) {
-            bwd << "    _adj_" << id << " += " << expr << ";\n";
+            bwd << indent << adj_prefix << id << " += " << expr << ";\n";
         }
     };
 
     for (int idx = static_cast<int>(tape.size()) - 1; idx >= 0; --idx) {
         const VjpTapeNode& n = tape[static_cast<size_t>(idx)];
         if (!n.active) continue;
-        const std::string g = "_adj_" + std::to_string(idx);
+        const std::string g = adj_prefix + std::to_string(idx);
         const std::string y = n.name;
 
         switch (n.op) {
             case VjpTapeNode::Op::Const:
+            case VjpTapeNode::Op::LoopOut:
                 break;
+
+            case VjpTapeNode::Op::LoopVarIn:
+                if (!loop_next_prefix.empty() && n.loop_var_idx >= 0) {
+                    bwd << indent << loop_next_prefix << n.loop_var_idx << " += " << g << ";\n";
+                }
+                break;
+
+            case VjpTapeNode::Op::LoopOuterRef:
+                if (!outer_adj_prefix.empty() && n.loop_var_idx >= 0) {
+                    bwd << indent << outer_adj_prefix << n.loop_var_idx << " += " << g << ";\n";
+                }
+                break;
+
+            case VjpTapeNode::Op::DynamicLoop: {
+                if (!n.dyn_loop) break;
+                const VjpDynamicLoop& dl = *n.dyn_loop;
+                const std::string lid = std::to_string(dl.loop_id);
+                const std::string ladj_pfx = "_ladj_" + lid + "_";
+                const std::string lnext_pfx = "_lnxt_" + lid + "_";
+                const std::string badj_pfx = "_badj_" + lid + "_";
+                const std::string ind2 = indent + "    ";
+
+                for (size_t m = 0; m < dl.diff_vars.size(); ++m) {
+                    const auto& dv = dl.diff_vars[m];
+                    std::string init_expr = (dv.out_outer_id >= 0 && tape[static_cast<size_t>(dv.out_outer_id)].active)
+                                                ? (adj_prefix + std::to_string(dv.out_outer_id))
+                                                : vjp_zero_literal(dv.type);
+                    bwd << indent << "var " << ladj_pfx << m << ": " << dv.type.to_string()
+                        << " = " << init_expr << ";\n";
+                }
+
+                std::string loop_ind = indent;
+                if (!dl.mask_var.empty()) {
+                    bwd << indent << "if (" << dl.mask_var << ") {\n";
+                    loop_ind = indent + "    ";
+                }
+                const std::string inner_ind = loop_ind + "    ";
+                bwd << loop_ind << "for (var _rk_" << lid << ": i32 = " << dl.count_var
+                    << " - 1; _rk_" << lid << " >= 0; _rk_" << lid << " -= 1) {\n";
+
+                // Restore per-iteration checkpointed loop-carried state.
+                for (const auto& dv : dl.diff_vars) {
+                    bwd << inner_ind << dv.state_var << " = " << dv.tape_var << "[_rk_" << lid << "];\n";
+                }
+                for (const auto& rv : dl.raw_vars) {
+                    bwd << inner_ind << rv.state_var << " = " << rv.tape_var << "[_rk_" << lid << "];\n";
+                }
+
+                // Recompute this single iteration's forward intermediates in registers.
+                bwd << dl.body_fwd_code;
+
+                // Allocate local adjoints for this iteration's body tape.
+                for (size_t bi = 0; bi < dl.body_tape.size(); ++bi) {
+                    if (!dl.body_tape[bi].active) continue;
+                    bwd << inner_ind << "var " << badj_pfx << bi << ": " << dl.body_tape[bi].type.to_string()
+                        << " = " << vjp_zero_literal(dl.body_tape[bi].type) << ";\n";
+                }
+                for (size_t m = 0; m < dl.diff_vars.size(); ++m) {
+                    const auto& dv = dl.diff_vars[m];
+                    bwd << inner_ind << "var " << lnext_pfx << m << ": " << dv.type.to_string()
+                        << " = " << vjp_zero_literal(dv.type) << ";\n";
+                    if (dv.body_end_id >= 0 && dl.body_tape[static_cast<size_t>(dv.body_end_id)].active) {
+                        bwd << inner_ind << badj_pfx << dv.body_end_id << " += " << ladj_pfx << m << ";\n";
+                    }
+                }
+                for (const auto& sd : dl.body_seeds) {
+                    if (sd.val_id < 0 || !dl.body_tape[static_cast<size_t>(sd.val_id)].active) continue;
+                    if (sd.mask_var.empty()) {
+                        bwd << inner_ind << badj_pfx << sd.val_id << " += " << sd.seed_expr << ";\n";
+                    } else {
+                        bwd << inner_ind << "if (" << sd.mask_var << ") { "
+                            << badj_pfx << sd.val_id << " += " << sd.seed_expr << "; }\n";
+                    }
+                }
+
+                // Reverse sweep of this single iteration.
+                emit_tape_reverse(dl.body_tape, badj_pfx, adj_prefix, lnext_pfx, inner_ind, bwd);
+
+                for (size_t m = 0; m < dl.diff_vars.size(); ++m) {
+                    bwd << inner_ind << ladj_pfx << m << " = " << lnext_pfx << m << ";\n";
+                }
+                bwd << loop_ind << "}\n";
+                if (!dl.mask_var.empty()) {
+                    bwd << indent << "}\n";
+                }
+
+                // Propagate final pre-loop carried adjoints back to pre-loop outer nodes.
+                for (size_t m = 0; m < dl.diff_vars.size(); ++m) {
+                    const auto& dv = dl.diff_vars[m];
+                    add_adj(dv.pre_outer_id, ladj_pfx + std::to_string(m));
+                }
+                (void)ind2;
+                break;
+            }
 
             case VjpTapeNode::Op::StoreRead: {
                 std::string coords;
@@ -73,9 +155,11 @@ void emit_vjp_backward(const std::vector<VjpTapeNode>& tape,
                     coords += n.coord_exprs[c];
                 }
                 if (n.mask_var.empty()) {
-                    bwd << "    if (" << g << " != 0.0) { _d_" << n.aux_name << ".atomic_add(" << coords << ", " << g << "); }\n";
+                    bwd << indent << "if (" << g << " != 0.0) { _d_" << n.aux_name
+                        << ".atomic_add(" << coords << ", " << g << "); }\n";
                 } else {
-                    bwd << "    if (" << n.mask_var << " && " << g << " != 0.0) { _d_" << n.aux_name << ".atomic_add(" << coords << ", " << g << "); }\n";
+                    bwd << indent << "if (" << n.mask_var << " && " << g << " != 0.0) { _d_" << n.aux_name
+                        << ".atomic_add(" << coords << ", " << g << "); }\n";
                 }
                 break;
             }
@@ -83,9 +167,9 @@ void emit_vjp_backward(const std::vector<VjpTapeNode>& tape,
             case VjpTapeNode::Op::KnobRead:
                 if (n.knob_idx >= 0) {
                     if (n.mask_var.empty()) {
-                        bwd << "    _ak_" << n.knob_idx << " += " << g << ";\n";
+                        bwd << indent << "_ak_" << n.knob_idx << " += " << g << ";\n";
                     } else {
-                        bwd << "    if (" << n.mask_var << ") { _ak_" << n.knob_idx << " += " << g << "; }\n";
+                        bwd << indent << "if (" << n.mask_var << ") { _ak_" << n.knob_idx << " += " << g << "; }\n";
                     }
                 }
                 break;
@@ -155,7 +239,7 @@ void emit_vjp_backward(const std::vector<VjpTapeNode>& tape,
             case VjpTapeNode::Op::FieldRead: {
                 int aid = n.args[0];
                 if (aid >= 0 && tape[static_cast<size_t>(aid)].active) {
-                    bwd << "    _adj_" << aid << "." << n.aux_name << " += " << g << ";\n";
+                    bwd << indent << adj_prefix << aid << "." << n.aux_name << " += " << g << ";\n";
                 }
                 break;
             }
@@ -261,20 +345,69 @@ void emit_vjp_backward(const std::vector<VjpTapeNode>& tape,
             }
         }
     }
+}
+
+} // namespace
+
+void emit_vjp_backward(const std::vector<VjpTapeNode>& tape,
+                       const std::vector<VjpOutputSeed>& seeds,
+                       const std::vector<const ConstInfo*>& knob_list,
+                       std::ostringstream& bwd,
+                       bool subgroup_reduce_knobs) {
+    for (size_t i = 0; i < tape.size(); ++i) {
+        if (!tape[i].active) continue;
+        bwd << "    var _adj_" << i << ": " << tape[i].type.to_string() << " = " << vjp_zero_literal(tape[i].type) << ";\n";
+    }
+    for (size_t k = 0; k < knob_list.size(); ++k) {
+        bwd << "    var _ak_" << k << ": " << knob_list[k]->type.to_string() << " = " << vjp_zero_literal(knob_list[k]->type) << ";\n";
+    }
+
+    for (const auto& sd : seeds) {
+        if (sd.val_id < 0 || !tape[static_cast<size_t>(sd.val_id)].active) continue;
+        if (sd.mask_var.empty()) {
+            bwd << "    _adj_" << sd.val_id << " += " << sd.seed_expr << ";\n";
+        } else {
+            bwd << "    if (" << sd.mask_var << ") { _adj_" << sd.val_id << " += " << sd.seed_expr << "; }\n";
+        }
+    }
+
+    emit_tape_reverse(tape, "_adj_", "", "", "    ", bwd);
 
     static const char* kC[4] = {"x", "y", "z", "w"};
     uint32_t slot = 0;
-    for (size_t k = 0; k < knob_list.size(); ++k) {
-        const Type& kt = knob_list[k]->type;
-        if (kt.is_scalar()) {
-            bwd << "    if (_ak_" << k << " != 0.0) { __grad_knobs.atomic_add(" << slot << ", _ak_" << k << "); }\n";
-            slot += 1;
-        } else {
-            for (uint32_t c = 0; c < kt.dimension; ++c) {
-                bwd << "    if (_ak_" << k << "." << kC[c] << " != 0.0) { __grad_knobs.atomic_add("
-                    << (slot + c) << ", _ak_" << k << "." << kC[c] << "); }\n";
+    if (subgroup_reduce_knobs && !knob_list.empty()) {
+        bwd << "    let _vsg_lane: i32 = subgroup_invocation_id();\n";
+        bwd << "    let _vsg_elect: bool = (_vsg_lane == subgroup_broadcast_first(_vsg_lane));\n";
+        for (size_t k = 0; k < knob_list.size(); ++k) {
+            const Type& kt = knob_list[k]->type;
+            if (kt.is_scalar()) {
+                bwd << "    let _vsg_k" << slot << ": f32 = subgroup_add(_ak_" << k << ");\n";
+                bwd << "    if (_vsg_elect && _vsg_k" << slot << " != 0.0) { __grad_knobs.atomic_add("
+                    << slot << ", _vsg_k" << slot << "); }\n";
+                slot += 1;
+            } else {
+                for (uint32_t c = 0; c < kt.dimension; ++c) {
+                    const uint32_t sidx = slot + c;
+                    bwd << "    let _vsg_k" << sidx << ": f32 = subgroup_add(_ak_" << k << "." << kC[c] << ");\n";
+                    bwd << "    if (_vsg_elect && _vsg_k" << sidx << " != 0.0) { __grad_knobs.atomic_add("
+                        << sidx << ", _vsg_k" << sidx << "); }\n";
+                }
+                slot += kt.dimension;
             }
-            slot += kt.dimension;
+        }
+    } else {
+        for (size_t k = 0; k < knob_list.size(); ++k) {
+            const Type& kt = knob_list[k]->type;
+            if (kt.is_scalar()) {
+                bwd << "    if (_ak_" << k << " != 0.0) { __grad_knobs.atomic_add(" << slot << ", _ak_" << k << "); }\n";
+                slot += 1;
+            } else {
+                for (uint32_t c = 0; c < kt.dimension; ++c) {
+                    bwd << "    if (_ak_" << k << "." << kC[c] << " != 0.0) { __grad_knobs.atomic_add("
+                        << (slot + c) << ", _ak_" << k << "." << kC[c] << "); }\n";
+                }
+                slot += kt.dimension;
+            }
         }
     }
 }

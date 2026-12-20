@@ -404,6 +404,221 @@ void test_knob_propagation_and_grid_sum() {
     std::printf("test_knob_propagation_and_grid_sum: sum=%.6g max_x_err=%.6g\n", out_sum[0], max_x_err);
 }
 
+void test_dynamic_while_and_for_loops_with_subgroup_knobs() {
+    const char* src = R"(
+        @knob const DECAY: f32 = 0.85;
+        @knob const BIAS: f32 = 0.05;
+
+        // Dynamic while loop with unknown runtime trip count per thread.
+        pub fn while_relax(g: grid<1>, u: read_store<f32, 1>) -> f32 {
+            let i: i32 = g.x();
+            var x: f32 = u[i];
+            var acc: f32 = x;
+            while (acc > 0.35) {
+                acc = acc * DECAY + BIAS * x;
+            }
+            return acc * acc;
+        }
+
+        // Dynamic C-style for loop with runtime steps (>64), inner branch, and vec component update.
+        pub fn dynamic_for_rollout(g: grid<1>, u: read_store<f32, 1>, steps: i32) -> f32 {
+            let i: i32 = g.x();
+            let ui: f32 = u[i];
+            var p: vec2<f32> = vec2<f32>(ui, 0.25);
+            for (var k: i32 = 0; k < steps; k += 1) {
+                if (p.x > 0.5) {
+                    p.x = 0.5 + (p.x - 0.5) * DECAY + BIAS * (ui - 0.5);
+                } else {
+                    p.x = 0.5 + (p.x - 0.5) * 0.92 + BIAS * (ui - 0.5);
+                }
+                p.y += 0.005 * p.x;
+            }
+            return p.x * p.x + p.y * p.y;
+        }
+
+        // Runtime-bounded for-in range loop (also tested at steps == 0 and steps == 80).
+        pub fn runtime_range_loss(g: grid<1>, u: read_store<f32, 1>, steps: i32) -> f32 {
+            let i: i32 = g.x();
+            var a: f32 = u[i];
+            for k in 0..steps {
+                a = a * 0.95 + BIAS * u[i];
+            }
+            return a * a;
+        }
+    )";
+
+    CompileOptions opts;
+    opts.runtime_knobs = true;
+    auto res = compile_source(src, "vjp_dyn_loops.bk", opts);
+    if (!res.ok) std::fprintf(stderr, "compile failed: %s\n", res.error_message().c_str());
+    CHECK(res.ok);
+
+    // 1. Dynamic while loop VJP (CPU + GPU + spirv-val)
+    {
+        CompileResult::VjpOptions vopts;
+        vopts.store_params = {"u"};
+        vopts.knob_names = {"DECAY", "BIAS"};
+        vopts.max_loop_iters = 128;
+        vopts.subgroup_reduce_knobs = true;
+        auto vjp = res.compile_vjp("while_relax", vopts);
+        auto sum = res.compile_grid_sum("while_relax", 1);
+        if (!vjp.ok) std::fprintf(stderr, "while_relax compile_vjp failed: %s\n", vjp.error_message().c_str());
+        CHECK(vjp.ok && sum.ok);
+        require_spirv_valid(vjp);
+
+        const int N = 37; // Non-multiple of 32 to exercise partial subgroup election!
+        std::vector<float> u(N);
+        // Choose inputs whose trajectories stay away from the exact 0.35 threshold boundary under +/-1e-4 perturbation.
+        for (int i = 0; i < N; ++i) u[i] = 0.55f + 0.004f * static_cast<float>(i);
+
+        const CompiledKernel* k_sum = sum.find_kernel("__sum_while_relax");
+        const CompiledKernel* k_vjp = vjp.find_kernel("vjp_while_relax");
+        CHECK(k_sum && k_vjp);
+
+        auto eval = [&](const std::vector<float>& f, float dec, float bi) {
+            k_sum->set_knobs({{"DECAY", ConstValue::from_f32(dec)}, {"BIAS", ConstValue::from_f32(bi)}});
+            std::vector<float> out(1, 0.0f);
+            CHECK(run_cpu(k_sum, GridShape(N), {KernelArg::store(f), KernelArg::store(out)}));
+            return out[0];
+        };
+
+        const float d0 = 0.72f, b0 = 0.04f;
+        k_vjp->set_knobs({{"DECAY", ConstValue::from_f32(d0)}, {"BIAS", ConstValue::from_f32(b0)}});
+        std::vector<float> du(N, 0.0f), dk(2, 0.0f);
+        CHECK(run_cpu(k_vjp, GridShape(N), {KernelArg::store(u), 1.0f, KernelArg::store(du), KernelArg::store(dk)}));
+
+        const float eps = 1e-4f;
+        float max_u_err = 0.0f;
+        for (int i = 0; i < N; ++i) {
+            std::vector<float> up = u, um = u;
+            up[i] += eps; um[i] -= eps;
+            float fd = (eval(up, d0, b0) - eval(um, d0, b0)) / (2.0f * eps);
+            // Skip points right at the discrete threshold jump if any
+            if (std::fabs(fd) < 50.0f) max_u_err = std::max(max_u_err, std::fabs(du[i] - fd));
+        }
+        float fd_d = (eval(u, d0 + eps, b0) - eval(u, d0 - eps, b0)) / (2.0f * eps);
+        float fd_b = (eval(u, d0, b0 + eps) - eval(u, d0, b0 - eps)) / (2.0f * eps);
+        std::printf("while_relax CPU: max_u_err=%.6g dk=(%.5f,%.5f) fd=(%.5f,%.5f)\n",
+                    max_u_err, dk[0], dk[1], fd_d, fd_b);
+        CHECK(max_u_err < 2e-2f);
+        CHECK(std::fabs(dk[0] - fd_d) < 5e-2f);
+        CHECK(std::fabs(dk[1] - fd_b) < 5e-2f);
+
+        if (brass::gpu::vulkan_available()) {
+            std::vector<float> du_gpu(N, 0.0f), dk_gpu(2, 0.0f);
+            std::string gerr;
+            if (run_gpu(k_vjp, GridShape(N), {KernelArg::store(u), 1.0f, KernelArg::store(du_gpu), KernelArg::store(dk_gpu)}, &gerr)) {
+                for (int i = 0; i < N; ++i) CHECK(std::fabs(du_gpu[i] - du[i]) < 1e-3f);
+                CHECK(std::fabs(dk_gpu[0] - dk[0]) < 1e-2f);
+                CHECK(std::fabs(dk_gpu[1] - dk[1]) < 1e-2f);
+                std::printf("while_relax GPU: parity OK (N=%d partial subgroup)\n", N);
+            }
+        }
+    }
+
+    // 2. Dynamic C-style for loop with 100 iterations (>64!) + inner branch + vec2 component assign
+    {
+        CompileResult::VjpOptions vopts;
+        vopts.store_params = {"u"};
+        vopts.knob_names = {"DECAY", "BIAS"};
+        vopts.max_loop_iters = 256;
+        vopts.subgroup_reduce_knobs = true;
+        auto vjp = res.compile_vjp("dynamic_for_rollout", vopts);
+        auto sum = res.compile_grid_sum("dynamic_for_rollout", 1);
+        if (!vjp.ok) std::fprintf(stderr, "dynamic_for_rollout compile_vjp failed: %s\n", vjp.error_message().c_str());
+        CHECK(vjp.ok && sum.ok);
+        require_spirv_valid(vjp);
+
+        const int N = 37;
+        const int steps = 100;
+        std::vector<float> u(N);
+        for (int i = 0; i < N; ++i) u[i] = 0.25f + 0.02f * static_cast<float>(i);
+
+        const CompiledKernel* k_sum = sum.find_kernel("__sum_dynamic_for_rollout");
+        const CompiledKernel* k_vjp = vjp.find_kernel("vjp_dynamic_for_rollout");
+        CHECK(k_sum && k_vjp);
+
+        auto eval = [&](const std::vector<float>& f, float dec, float bi) {
+            k_sum->set_knobs({{"DECAY", ConstValue::from_f32(dec)}, {"BIAS", ConstValue::from_f32(bi)}});
+            std::vector<float> out(1, 0.0f);
+            CHECK(run_cpu(k_sum, GridShape(N), {KernelArg::store(f), steps, KernelArg::store(out)}));
+            return out[0];
+        };
+
+        const float d0 = 0.85f, b0 = 0.05f;
+        k_vjp->set_knobs({{"DECAY", ConstValue::from_f32(d0)}, {"BIAS", ConstValue::from_f32(b0)}});
+        std::vector<float> du(N, 0.0f), dk(2, 0.0f);
+        CHECK(run_cpu(k_vjp, GridShape(N), {KernelArg::store(u), steps, 1.0f, KernelArg::store(du), KernelArg::store(dk)}));
+
+        const float eps = 1e-4f;
+        float max_u_err = 0.0f;
+        for (int i = 0; i < N; ++i) {
+            std::vector<float> up = u, um = u;
+            up[i] += eps; um[i] -= eps;
+            float fd = (eval(up, d0, b0) - eval(um, d0, b0)) / (2.0f * eps);
+            max_u_err = std::max(max_u_err, std::fabs(du[i] - fd));
+        }
+        float fd_d = (eval(u, d0 + eps, b0) - eval(u, d0 - eps, b0)) / (2.0f * eps);
+        float fd_b = (eval(u, d0, b0 + eps) - eval(u, d0, b0 - eps)) / (2.0f * eps);
+        std::printf("dynamic_for_rollout(100 iters) CPU: max_u_err=%.6g dk=(%.5f,%.5f) fd=(%.5f,%.5f)\n",
+                    max_u_err, dk[0], dk[1], fd_d, fd_b);
+        CHECK(max_u_err < 2e-2f);
+        CHECK(std::fabs(dk[0] - fd_d) < 5e-2f);
+        CHECK(std::fabs(dk[1] - fd_b) < 5e-2f);
+
+        if (brass::gpu::vulkan_available()) {
+            std::vector<float> du_gpu(N, 0.0f), dk_gpu(2, 0.0f);
+            std::string gerr;
+            if (run_gpu(k_vjp, GridShape(N), {KernelArg::store(u), steps, 1.0f, KernelArg::store(du_gpu), KernelArg::store(dk_gpu)}, &gerr)) {
+                for (int i = 0; i < N; ++i) CHECK(std::fabs(du_gpu[i] - du[i]) < 2e-3f);
+                CHECK(std::fabs(dk_gpu[0] - dk[0]) < 2e-2f);
+                CHECK(std::fabs(dk_gpu[1] - dk[1]) < 2e-2f);
+                std::printf("dynamic_for_rollout(100 iters) GPU: parity OK\n");
+            }
+        }
+    }
+
+    // 3. Runtime-bounded for-in range at steps=0 and steps=80
+    {
+        CompileResult::VjpOptions vopts;
+        vopts.store_params = {"u"};
+        vopts.knob_names = {"BIAS"};
+        vopts.max_loop_iters = 128;
+        auto vjp = res.compile_vjp("runtime_range_loss", vopts);
+        if (!vjp.ok) std::fprintf(stderr, "runtime_range_loss compile_vjp failed: %s\n", vjp.error_message().c_str());
+        CHECK(vjp.ok);
+        require_spirv_valid(vjp);
+
+        const CompiledKernel* k_vjp = vjp.find_kernel("vjp_runtime_range_loss");
+        CHECK(k_vjp);
+        const int N = 16;
+        std::vector<float> u(N);
+        for (int i = 0; i < N; ++i) u[i] = 0.3f + 0.1f * static_cast<float>(i);
+
+        // Zero iterations: f(u) = u^2 => df/du = 2u, df/dBIAS = 0
+        std::vector<float> du0(N, 0.0f), dk0(1, 0.0f);
+        CHECK(run_cpu(k_vjp, GridShape(N), {KernelArg::store(u), 0, 1.0f, KernelArg::store(du0), KernelArg::store(dk0)}));
+        for (int i = 0; i < N; ++i) CHECK(std::fabs(du0[i] - 2.0f * u[i]) < 1e-4f);
+        CHECK(std::fabs(dk0[0]) < 1e-6f);
+
+        // 80 iterations: a_80 = (0.95^80 + BIAS * (1 - 0.95^80)/0.05) * u = c * u => df/du = 2 * c^2 * u
+        const float b0 = 0.05f;
+        k_vjp->set_knobs({{"BIAS", ConstValue::from_f32(b0)}});
+        std::vector<float> du80(N, 0.0f), dk80(1, 0.0f);
+        CHECK(run_cpu(k_vjp, GridShape(N), {KernelArg::store(u), 80, 1.0f, KernelArg::store(du80), KernelArg::store(dk80)}));
+        const float p80 = std::pow(0.95f, 80.0f);
+        const float geom = (1.0f - p80) / 0.05f;
+        const float c = p80 + b0 * geom;
+        float exp_db = 0.0f;
+        for (int i = 0; i < N; ++i) {
+            CHECK(std::fabs(du80[i] - 2.0f * c * c * u[i]) < 2e-3f);
+            exp_db += 2.0f * c * geom * u[i] * u[i];
+        }
+        CHECK(std::fabs(dk80[0] - exp_db) < 5e-2f);
+        std::printf("runtime_range_loss(0 & 80 iters): OK\n");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -411,6 +626,7 @@ int main() {
     test_2d_loop_and_vectors();
     test_multistep_chained_pde_trajectory();
     test_knob_propagation_and_grid_sum();
+    test_dynamic_while_and_for_loops_with_subgroup_knobs();
     std::printf("PASS: test_vjp_ad\n");
     return 0;
 }

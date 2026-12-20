@@ -299,6 +299,18 @@ Value js_moduleVjp(Value self, std::span<const Value> args) {
         }
         vjpOpts.grid_dim = static_cast<uint32_t>(d);
     }
+    Value mlVal = ev::getProperty(optsObj.get(), "maxLoopIters");
+    if (!ev::isUndefined(mlVal) && !ev::isNull(mlVal) && ev::isNumber(mlVal)) {
+        const double ml = ev::toDouble(mlVal);
+        if (ml < 1.0 || ml > 65536.0) {
+            return ev::throwRangeError("KernelModule.vjp: 'maxLoopIters' must be in 1..65536");
+        }
+        vjpOpts.max_loop_iters = static_cast<uint32_t>(ml);
+    }
+    Value sgVal = ev::getProperty(optsObj.get(), "subgroupReduceKnobs");
+    if (ev::isBool(sgVal)) {
+        vjpOpts.subgroup_reduce_knobs = ev::toBool(sgVal);
+    }
 
     auto vjpRes = compileOff([&] {
         return h->cell->result->compile_vjp(fnName, vjpOpts);

@@ -80,6 +80,7 @@ set(BROKERNEL_SOURCES
     src/sema_ad_knobs.cpp
     src/sema_ad_vjp.cpp
     src/sema_ad_vjp_bwd.cpp
+    src/sema_ad_vjp_loop.cpp
     src/sema_quad.cpp
     src/hints.cpp
     src/lowering_mir.cpp

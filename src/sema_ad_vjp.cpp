@@ -11,65 +11,18 @@
 #include <sstream>
 #include <unordered_map>
 
-namespace brokernel {
+namespace brokernel::detail {
+
+using TapeNode = VjpTapeNode;
+using OutputSeed = VjpOutputSeed;
 
 namespace {
+std::string fmt_float(double v, ScalarKind sk) { return vjp_fmt_float(v, sk); }
+std::string zero_literal(const Type& t) { return vjp_zero_literal(t); }
+} // namespace
 
-using TapeNode = detail::VjpTapeNode;
-using OutputSeed = detail::VjpOutputSeed;
-
-std::string sanitize_vjp_ident(std::string s) {
-    for (char& c : s) {
-        if (c == ':' || c == '/' || c == '\\' || c == '<' || c == '>' || c == ',') c = '_';
-    }
-    return s;
-}
-
-std::string fmt_float(double v, ScalarKind sk) { return detail::vjp_fmt_float(v, sk); }
-std::string zero_literal(const Type& t) { return detail::vjp_zero_literal(t); }
-
-const ConstInfo* find_vjp_knob(const CheckedModule& checked, const std::string& name) {
-    for (const auto& c : checked.exported_constants) {
-        if (!c.is_knob) continue;
-        if (c.name == name || (c.module + "::" + c.name) == name) return &c;
-    }
-    return nullptr;
-}
-
-std::string store_type_str(const Type& t, const char* qualifier) {
-    return std::string(qualifier) + "<" + t.element_type().to_string() + ", " + std::to_string(t.dimension) + ">";
-}
-
-class VjpBuilder {
-public:
-    const CheckedModule& mod;
-    DiagnosticBag& diags;
-    std::unordered_map<std::string, uint32_t> diff_stores; // name -> store dim
-    std::unordered_map<std::string, int> diff_knobs;       // canonical knob_key -> index
-    std::vector<const ConstInfo*> knob_list;
-    std::unordered_map<std::string, std::string> write_store_cotangents; // out_name -> _d_out
-
-    std::vector<TapeNode> tape;
-    std::vector<OutputSeed> seeds;
-    std::ostringstream fwd;
-    int next_id = 0;
-    int next_cond = 0;
-    int next_inl = 0;
-    bool failed = false;
-
-    VjpBuilder(const CheckedModule& m, DiagnosticBag& d) : mod(m), diags(d) {}
-
-    std::string fresh_temp() { return "_vt" + std::to_string(next_id++); }
-    std::string fresh_cond() { return "_vc" + std::to_string(next_cond++); }
-
-    int push_node(TapeNode n) {
-        int id = static_cast<int>(tape.size());
-        tape.push_back(std::move(n));
-        return id;
-    }
-
-    // Evaluate compile-time integer expression (for constant-bound `for` loops).
-    std::optional<int64_t> eval_const_int(const Expr* e, const std::unordered_map<std::string, int64_t>& env) {
+// Evaluate compile-time integer expression (for constant-bound `for` loops).
+std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unordered_map<std::string, int64_t>& env) {
         if (!e) return std::nullopt;
         if (e->kind == Expr::Kind::IntLit) return e->int_val;
         if (e->kind == Expr::Kind::Ident) {
@@ -101,16 +54,8 @@ public:
         return std::nullopt;
     }
 
-    struct Env {
-        std::unordered_map<std::string, std::string> raw_vars; // non-diff or general var -> emitted expr/ident
-        std::unordered_map<std::string, int> diff_vars;        // var -> tape node id
-        std::unordered_map<std::string, int64_t> const_ints;
-        std::set<std::string> call_stack;
-        std::string mask_var;
-    };
-
     // Emit a non-differentiated expression string (for indices, booleans, grid coords, etc.).
-    std::string emit_raw(const Expr* e, const Env& env) {
+    std::string VjpBuilder::emit_raw(const Expr* e, const Env& env) {
         if (!e) return "0";
         switch (e->kind) {
             case Expr::Kind::IntLit:
@@ -200,17 +145,17 @@ public:
         }
     }
 
-    int emit_const_temp(const Type& t, const std::string& expr_str) {
+    int VjpBuilder::emit_const_temp(const Type& t, const std::string& expr_str) {
         TapeNode n;
         n.op = TapeNode::Op::Const;
         n.type = t;
         n.name = fresh_temp();
         n.active = false;
-        fwd << "    let " << n.name << ": " << t.to_string() << " = " << expr_str << ";\n";
+        fwd << indent << "let " << n.name << ": " << t.to_string() << " = " << expr_str << ";\n";
         return push_node(std::move(n));
     }
 
-    int splat_if_needed(int id, const Type& target_t, const Env& env) {
+    int VjpBuilder::splat_if_needed(int id, const Type& target_t, const Env& env) {
         if (id < 0 || tape[static_cast<size_t>(id)].type == target_t) return id;
         const TapeNode& src = tape[static_cast<size_t>(id)];
         if (src.type.is_scalar() && target_t.is_vector()) {
@@ -221,7 +166,7 @@ public:
             n.mask_var = env.mask_var;
             n.active = src.active;
             n.args.assign(target_t.dimension, id);
-            fwd << "    let " << n.name << ": " << target_t.to_string() << " = " << target_t.to_string()
+            fwd << indent << "let " << n.name << ": " << target_t.to_string() << " = " << target_t.to_string()
                 << "(" << src.name << ");\n";
             return push_node(std::move(n));
         }
@@ -229,7 +174,7 @@ public:
     }
 
     // Inline a user-defined helper function call and return the tape node id of its return value.
-    int inline_user_call(const CheckedFunction* callee, const Expr* call_e, Env& caller_env) {
+    int VjpBuilder::inline_user_call(const CheckedFunction* callee, const Expr* call_e, Env& caller_env) {
         if (caller_env.call_stack.count(callee->name)) {
             diags.error(call_e->span, "compile_vjp: recursive function '" + callee->name + "' is not supported");
             failed = true;
@@ -251,7 +196,7 @@ public:
                     sub.raw_vars[cp.name] = r;
                 } else {
                     std::string tmp = "_vi" + std::to_string(next_inl++);
-                    fwd << "    let " << tmp << ": " << cp.type.to_string() << " = " << r << ";\n";
+                    fwd << indent << "let " << tmp << ": " << cp.type.to_string() << " = " << r << ";\n";
                     sub.raw_vars[cp.name] = tmp;
                     if (auto ci = eval_const_int(arg, caller_env.const_ints)) sub.const_ints[cp.name] = *ci;
                 }
@@ -268,7 +213,7 @@ public:
         return ret_id;
     }
 
-    int lower_expr(const Expr* e, Env& env) {
+    int VjpBuilder::lower_expr(const Expr* e, Env& env) {
         if (!e || failed) return -1;
         const Type& t = e->resolved_type;
         if (!t.is_float()) {
@@ -288,7 +233,7 @@ public:
                 n.mask_var = env.mask_var;
                 n.active = true;
                 std::string ref = (e->kind == Expr::Kind::Path) ? emit_raw(e, env) : e->name;
-                fwd << "    let " << n.name << ": " << t.to_string() << " = " << ref << ";\n";
+                fwd << indent << "let " << n.name << ": " << t.to_string() << " = " << ref << ";\n";
                 return push_node(std::move(n));
             }
             return emit_const_temp(t, emit_raw(e, env));
@@ -325,8 +270,8 @@ public:
                         n.mask_var = env.mask_var;
                         n.active = true;
                         for (const auto& a : e->args) {
-                            std::string ctmp = "_vc_i" + std::to_string(next_id++);
-                            fwd << "    let " << ctmp << ": " << a->resolved_type.to_string() << " = " << emit_raw(a.get(), env) << ";\n";
+                            std::string ctmp = cond_prefix + "_i" + std::to_string(next_id++);
+                            fwd << indent << "let " << ctmp << ": " << a->resolved_type.to_string() << " = " << emit_raw(a.get(), env) << ";\n";
                             n.coord_exprs.push_back(ctmp);
                         }
                         std::string idx_list;
@@ -335,10 +280,10 @@ public:
                             idx_list += n.coord_exprs[i];
                         }
                         if (env.mask_var.empty()) {
-                            fwd << "    let " << n.name << ": " << t.to_string() << " = " << sname << "[" << idx_list << "];\n";
+                            fwd << indent << "let " << n.name << ": " << t.to_string() << " = " << sname << "[" << idx_list << "];\n";
                         } else {
-                            fwd << "    var " << n.name << ": " << t.to_string() << " = " << zero_literal(t) << ";\n";
-                            fwd << "    if (" << env.mask_var << ") { " << n.name << " = " << sname << "[" << idx_list << "]; }\n";
+                            fwd << indent << "var " << n.name << ": " << t.to_string() << " = " << zero_literal(t) << ";\n";
+                            fwd << indent << "if (" << env.mask_var << ") { " << n.name << " = " << sname << "[" << idx_list << "]; }\n";
                         }
                         return push_node(std::move(n));
                     }
@@ -356,7 +301,7 @@ public:
                     n.name = fresh_temp();
                     n.args = {a};
                     n.active = (a >= 0 && tape[static_cast<size_t>(a)].active);
-                    fwd << "    let " << n.name << ": " << t.to_string() << " = -" << tape[static_cast<size_t>(a)].name << ";\n";
+                    fwd << indent << "let " << n.name << ": " << t.to_string() << " = -" << tape[static_cast<size_t>(a)].name << ";\n";
                     return push_node(std::move(n));
                 }
                 return emit_const_temp(t, emit_raw(e, env));
@@ -379,14 +324,14 @@ public:
                     case BinaryOp::Div: n.op = TapeNode::Op::Div; op_s = "/"; break;
                     default: return emit_const_temp(t, emit_raw(e, env));
                 }
-                fwd << "    let " << n.name << ": " << t.to_string() << " = "
+                fwd << indent << "let " << n.name << ": " << t.to_string() << " = "
                     << tape[static_cast<size_t>(a)].name << " " << op_s << " " << tape[static_cast<size_t>(b)].name << ";\n";
                 return push_node(std::move(n));
             }
 
             case Expr::Kind::Select: {
                 std::string c = fresh_cond();
-                fwd << "    let " << c << ": bool = " << emit_raw(e->cond.get(), env) << ";\n";
+                fwd << indent << "let " << c << ": bool = " << emit_raw(e->cond.get(), env) << ";\n";
                 int a = splat_if_needed(lower_expr(e->lhs.get(), env), t, env);
                 int b = splat_if_needed(lower_expr(e->rhs.get(), env), t, env);
                 TapeNode n;
@@ -397,7 +342,7 @@ public:
                 n.args = {a, b};
                 n.active = (a >= 0 && tape[static_cast<size_t>(a)].active) ||
                            (b >= 0 && tape[static_cast<size_t>(b)].active);
-                fwd << "    let " << n.name << ": " << t.to_string() << " = " << c << " ? "
+                fwd << indent << "let " << n.name << ": " << t.to_string() << " = " << c << " ? "
                     << tape[static_cast<size_t>(a)].name << " : " << tape[static_cast<size_t>(b)].name << ";\n";
                 return push_node(std::move(n));
             }
@@ -411,7 +356,7 @@ public:
                     n.name = fresh_temp();
                     n.args = {a};
                     n.active = (a >= 0 && tape[static_cast<size_t>(a)].active);
-                    fwd << "    let " << n.name << ": " << t.to_string() << " = (" << tape[static_cast<size_t>(a)].name
+                    fwd << indent << "let " << n.name << ": " << t.to_string() << " = (" << tape[static_cast<size_t>(a)].name
                         << " as " << t.to_string() << ");\n";
                     return push_node(std::move(n));
                 }
@@ -427,7 +372,7 @@ public:
                 n.aux_name = e->name;
                 n.args = {a};
                 n.active = (a >= 0 && tape[static_cast<size_t>(a)].active);
-                fwd << "    let " << n.name << ": " << t.to_string() << " = "
+                fwd << indent << "let " << n.name << ": " << t.to_string() << " = "
                     << tape[static_cast<size_t>(a)].name << "." << e->name << ";\n";
                 return push_node(std::move(n));
             }
@@ -457,7 +402,7 @@ public:
                         args_s += tape[static_cast<size_t>(aid)].name;
                     }
                     n.active = any;
-                    fwd << "    let " << n.name << ": " << t.to_string() << " = " << t.to_string() << "(" << args_s << ");\n";
+                    fwd << indent << "let " << n.name << ": " << t.to_string() << " = " << t.to_string() << "(" << args_s << ");\n";
                     return push_node(std::move(n));
                 }
                 if ((fn == "f32" || fn == "f64") && e->args.size() == 1) {
@@ -469,7 +414,7 @@ public:
                         n.name = fresh_temp();
                         n.args = {a};
                         n.active = (a >= 0 && tape[static_cast<size_t>(a)].active);
-                        fwd << "    let " << n.name << ": " << t.to_string() << " = " << fn << "(" << tape[static_cast<size_t>(a)].name << ");\n";
+                        fwd << indent << "let " << n.name << ": " << t.to_string() << " = " << fn << "(" << tape[static_cast<size_t>(a)].name << ");\n";
                         return push_node(std::move(n));
                     }
                     return emit_const_temp(t, emit_raw(e, env));
@@ -486,7 +431,7 @@ public:
                     n.aux_name = "fract";
                     n.args = {a};
                     n.active = (a >= 0 && tape[static_cast<size_t>(a)].active);
-                    fwd << "    let " << n.name << ": " << t.to_string() << " = fract(" << tape[static_cast<size_t>(a)].name << ");\n";
+                    fwd << indent << "let " << n.name << ": " << t.to_string() << " = fract(" << tape[static_cast<size_t>(a)].name << ");\n";
                     return push_node(std::move(n));
                 }
                 // Differentiable math builtins
@@ -513,7 +458,7 @@ public:
                         args_s += tape[static_cast<size_t>(aid)].name;
                     }
                     n.active = any;
-                    fwd << "    let " << n.name << ": " << t.to_string() << " = " << fn << "(" << args_s << ");\n";
+                    fwd << indent << "let " << n.name << ": " << t.to_string() << " = " << fn << "(" << args_s << ");\n";
                     return push_node(std::move(n));
                 }
                 // Unknown call: check if any argument is active
@@ -533,13 +478,13 @@ public:
         }
     }
 
-    bool is_simple_early_return(const Stmt* s) {
+    bool VjpBuilder::is_simple_early_return(const Stmt* s) {
         if (!s || s->kind != Stmt::Kind::If || !s->else_body.empty()) return false;
         if (s->body.size() == 1 && s->body[0]->kind == Stmt::Kind::Return) return true;
         return false;
     }
 
-    void lower_stmt(const Stmt* s, Env& env, bool top_level_kernel) {
+    void VjpBuilder::lower_stmt(const Stmt* s, Env& env, bool top_level_kernel) {
         if (!s || failed) return;
         switch (s->kind) {
             case Stmt::Kind::Block:
@@ -554,10 +499,11 @@ public:
                                           : emit_const_temp(vt, zero_literal(vt));
                     env.diff_vars[s->var_name] = id;
                 } else {
-                    std::string tmp = "_vl" + std::to_string(next_id++);
+                    std::string tmp = temp_prefix + "l" + std::to_string(next_id++);
                     std::string init_s = s->init_expr ? emit_raw(s->init_expr.get(), env) : zero_literal(vt);
-                    fwd << "    let " << tmp << ": " << vt.to_string() << " = " << init_s << ";\n";
+                    fwd << indent << "let " << tmp << ": " << vt.to_string() << " = " << init_s << ";\n";
                     env.raw_vars[s->var_name] = tmp;
+                    env.raw_var_types[s->var_name] = vt;
                     if (auto ci = eval_const_int(s->init_expr.get(), env.const_ints)) {
                         env.const_ints[s->var_name] = *ci;
                     }
@@ -575,18 +521,18 @@ public:
                         int rhs_id = lower_expr(s->assign_value.get(), env);
                         std::string idx_list;
                         for (size_t i = 0; i < s->assign_target->args.size(); ++i) {
-                            std::string ctmp = "_vc_o" + std::to_string(next_id++);
+                            std::string ctmp = cond_prefix + "_o" + std::to_string(next_id++);
                             const Expr* ca = s->assign_target->args[i].get();
-                            fwd << "    let " << ctmp << ": " << ca->resolved_type.to_string() << " = " << emit_raw(ca, env) << ";\n";
+                            fwd << indent << "let " << ctmp << ": " << ca->resolved_type.to_string() << " = " << emit_raw(ca, env) << ";\n";
                             if (i > 0) idx_list += ", ";
                             idx_list += ctmp;
                         }
                         std::string seed_tmp = fresh_temp();
                         if (env.mask_var.empty()) {
-                            fwd << "    let " << seed_tmp << ": f32 = " << wit->second << "[" << idx_list << "];\n";
+                            fwd << indent << "let " << seed_tmp << ": f32 = " << wit->second << "[" << idx_list << "];\n";
                         } else {
-                            fwd << "    var " << seed_tmp << ": f32 = 0.0;\n";
-                            fwd << "    if (" << env.mask_var << ") { " << seed_tmp << " = " << wit->second << "[" << idx_list << "]; }\n";
+                            fwd << indent << "var " << seed_tmp << ": f32 = 0.0;\n";
+                            fwd << indent << "if (" << env.mask_var << ") { " << seed_tmp << " = " << wit->second << "[" << idx_list << "]; }\n";
                         }
                         seeds.push_back({seed_tmp, rhs_id, env.mask_var});
                         break;
@@ -615,7 +561,7 @@ public:
                                 case BinaryOp::Div: n.op = TapeNode::Op::Div; op_s = "/"; break;
                                 default: break;
                             }
-                            fwd << "    let " << n.name << ": " << vt.to_string() << " = "
+                            fwd << indent << "let " << n.name << ": " << vt.to_string() << " = "
                                 << tape[static_cast<size_t>(lhs_id)].name << " " << op_s << " "
                                 << tape[static_cast<size_t>(rhs_id)].name << ";\n";
                             env.diff_vars[vname] = push_node(std::move(n));
@@ -623,18 +569,85 @@ public:
                             env.diff_vars[vname] = splat_if_needed(rhs_id, vt, env);
                         }
                     } else {
-                        std::string tmp = "_vl" + std::to_string(next_id++);
+                        std::string tmp = temp_prefix + "l" + std::to_string(next_id++);
                         std::string val_s = emit_raw(s->assign_value.get(), env);
                         if (s->compound_op.has_value()) {
                             const char* op_s = (*s->compound_op == BinaryOp::Add) ? "+" :
                                                (*s->compound_op == BinaryOp::Sub) ? "-" : "*";
                             val_s = "(" + env.raw_vars[vname] + " " + op_s + " " + val_s + ")";
                         }
-                        fwd << "    let " << tmp << ": " << vt.to_string() << " = " << val_s << ";\n";
+                        fwd << indent << "let " << tmp << ": " << vt.to_string() << " = " << val_s << ";\n";
                         env.raw_vars[vname] = tmp;
+                        env.raw_var_types[vname] = vt;
                         env.const_ints.erase(vname);
                     }
                     break;
+                }
+                // Case 3: vector component assignment `v.x = rhs;` or `v.y += rhs;`
+                if (s->assign_target && s->assign_target->kind == Expr::Kind::Field &&
+                    s->assign_target->lhs && s->assign_target->lhs->kind == Expr::Kind::Ident &&
+                    s->assign_target->lhs->resolved_type.is_vector() &&
+                    s->assign_target->lhs->resolved_type.is_float() &&
+                    s->assign_target->name.size() == 1) {
+                    static constexpr std::string_view kLanes = "xyzw";
+                    size_t lane = kLanes.find(s->assign_target->name[0]);
+                    const std::string& vname = s->assign_target->lhs->name;
+                    const Type& vec_t = s->assign_target->lhs->resolved_type;
+                    if (lane < vec_t.dimension && env.diff_vars.count(vname)) {
+                        int base_id = env.diff_vars[vname];
+                        int rhs_id = lower_expr(s->assign_value.get(), env);
+                        const Type lane_t = Type::scalar_type(vec_t.scalar);
+                        std::vector<int> comps(vec_t.dimension, -1);
+                        static const char* kC[4] = {"x", "y", "z", "w"};
+                        for (uint32_t c = 0; c < vec_t.dimension; ++c) {
+                            TapeNode fn_node;
+                            fn_node.op = TapeNode::Op::FieldRead;
+                            fn_node.type = lane_t;
+                            fn_node.name = fresh_temp();
+                            fn_node.aux_name = kC[c];
+                            fn_node.args = {base_id};
+                            fn_node.active = tape[static_cast<size_t>(base_id)].active;
+                            fwd << indent << "let " << fn_node.name << ": " << lane_t.to_string() << " = "
+                                << tape[static_cast<size_t>(base_id)].name << "." << kC[c] << ";\n";
+                            comps[c] = push_node(std::move(fn_node));
+                        }
+                        if (s->compound_op.has_value()) {
+                            TapeNode cn;
+                            cn.type = lane_t;
+                            cn.name = fresh_temp();
+                            cn.args = {comps[lane], rhs_id};
+                            cn.active = tape[static_cast<size_t>(comps[lane])].active || tape[static_cast<size_t>(rhs_id)].active;
+                            const char* op_s = "+";
+                            switch (*s->compound_op) {
+                                case BinaryOp::Add: cn.op = TapeNode::Op::Add; op_s = "+"; break;
+                                case BinaryOp::Sub: cn.op = TapeNode::Op::Sub; op_s = "-"; break;
+                                case BinaryOp::Mul: cn.op = TapeNode::Op::Mul; op_s = "*"; break;
+                                case BinaryOp::Div: cn.op = TapeNode::Op::Div; op_s = "/"; break;
+                                default: break;
+                            }
+                            fwd << indent << "let " << cn.name << ": " << lane_t.to_string() << " = "
+                                << tape[static_cast<size_t>(comps[lane])].name << " " << op_s << " "
+                                << tape[static_cast<size_t>(rhs_id)].name << ";\n";
+                            comps[lane] = push_node(std::move(cn));
+                        } else {
+                            comps[lane] = rhs_id;
+                        }
+                        TapeNode vm;
+                        vm.op = TapeNode::Op::VecMake;
+                        vm.type = vec_t;
+                        vm.name = fresh_temp();
+                        vm.args = comps;
+                        vm.active = false;
+                        fwd << indent << "let " << vm.name << ": " << vec_t.to_string() << " = " << vec_t.to_string() << "(";
+                        for (uint32_t c = 0; c < vec_t.dimension; ++c) {
+                            if (c > 0) fwd << ", ";
+                            fwd << tape[static_cast<size_t>(comps[c])].name;
+                            if (tape[static_cast<size_t>(comps[c])].active) vm.active = true;
+                        }
+                        fwd << ");\n";
+                        env.diff_vars[vname] = push_node(std::move(vm));
+                        break;
+                    }
                 }
                 diags.error(s->span, "compile_vjp: unsupported assignment target");
                 failed = true;
@@ -644,18 +657,18 @@ public:
             case Stmt::Kind::If: {
                 // Top-level bounds guard: `if (i >= n) { return; }` or `return 0.0;`
                 if (top_level_kernel && env.mask_var.empty() && is_simple_early_return(s)) {
-                    fwd << "    if (" << emit_raw(s->cond.get(), env) << ") { return; }\n";
+                    fwd << indent << "if (" << emit_raw(s->cond.get(), env) << ") { return; }\n";
                     break;
                 }
                 std::string cond_v = fresh_cond();
-                fwd << "    let " << cond_v << ": bool = " << emit_raw(s->cond.get(), env) << ";\n";
+                fwd << indent << "let " << cond_v << ": bool = " << emit_raw(s->cond.get(), env) << ";\n";
                 std::string then_mask = env.mask_var.empty() ? cond_v : fresh_cond();
                 std::string else_mask = fresh_cond();
                 if (!env.mask_var.empty()) {
-                    fwd << "    let " << then_mask << ": bool = " << env.mask_var << " && " << cond_v << ";\n";
-                    fwd << "    let " << else_mask << ": bool = " << env.mask_var << " && !" << cond_v << ";\n";
+                    fwd << indent << "let " << then_mask << ": bool = " << env.mask_var << " && " << cond_v << ";\n";
+                    fwd << indent << "let " << else_mask << ": bool = " << env.mask_var << " && !" << cond_v << ";\n";
                 } else {
-                    fwd << "    let " << else_mask << ": bool = !" << cond_v << ";\n";
+                    fwd << indent << "let " << else_mask << ": bool = !" << cond_v << ";\n";
                 }
                 Env then_env = env;
                 then_env.mask_var = then_mask;
@@ -683,7 +696,7 @@ public:
                         m.aux_name = cond_v;
                         m.args = {tid, eid};
                         m.active = tape[static_cast<size_t>(tid)].active || tape[static_cast<size_t>(eid)].active;
-                        fwd << "    let " << m.name << ": " << vt.to_string() << " = " << cond_v << " ? "
+                        fwd << indent << "let " << m.name << ": " << vt.to_string() << " = " << cond_v << " ? "
                             << tape[static_cast<size_t>(tid)].name << " : " << tape[static_cast<size_t>(eid)].name << ";\n";
                         orig_id = push_node(std::move(m));
                     }
@@ -694,41 +707,32 @@ public:
             case Stmt::Kind::ForRange: {
                 auto lo = eval_const_int(s->range_start.get(), env.const_ints);
                 auto hi = eval_const_int(s->range_end.get(), env.const_ints);
-                int64_t step = 1;
+                std::optional<int64_t> step_opt = int64_t{1};
                 if (s->range_step) {
-                    auto st = eval_const_int(s->range_step.get(), env.const_ints);
-                    if (!st || *st <= 0) {
-                        diags.error(s->span, "compile_vjp: for-range loop requires positive constant step");
-                        failed = true;
-                        return;
+                    step_opt = eval_const_int(s->range_step.get(), env.const_ints);
+                }
+                if (lo && hi && step_opt && *step_opt > 0) {
+                    int64_t end_excl = s->inclusive_range ? (*hi + 1) : *hi;
+                    int64_t trips = (end_excl > *lo) ? ((end_excl - *lo + *step_opt - 1) / *step_opt) : 0;
+                    if (trips <= 64) {
+                        auto saved_raw = env.raw_vars.find(s->var_name);
+                        bool had_raw = saved_raw != env.raw_vars.end();
+                        std::string prev_raw = had_raw ? saved_raw->second : "";
+                        auto saved_ci = env.const_ints.find(s->var_name);
+                        bool had_ci = saved_ci != env.const_ints.end();
+                        int64_t prev_ci = had_ci ? saved_ci->second : 0;
+                        for (int64_t iv = *lo; iv < end_excl; iv += *step_opt) {
+                            env.raw_vars[s->var_name] = std::to_string(iv);
+                            env.const_ints[s->var_name] = iv;
+                            for (const auto& b : s->body) lower_stmt(b.get(), env, false);
+                        }
+                        if (had_raw) env.raw_vars[s->var_name] = prev_raw; else env.raw_vars.erase(s->var_name);
+                        if (had_ci) env.const_ints[s->var_name] = prev_ci; else env.const_ints.erase(s->var_name);
+                        break;
                     }
-                    step = *st;
                 }
-                if (!lo || !hi) {
-                    diags.error(s->span, "compile_vjp: for-range loop bounds must be compile-time constants");
-                    failed = true;
-                    return;
-                }
-                int64_t end_excl = s->inclusive_range ? (*hi + 1) : *hi;
-                int64_t trips = (end_excl > *lo) ? ((end_excl - *lo + step - 1) / step) : 0;
-                if (trips > 64) {
-                    diags.error(s->span, "compile_vjp: for-range unroll trip count (" + std::to_string(trips) + ") exceeds limit of 64");
-                    failed = true;
-                    return;
-                }
-                auto saved_raw = env.raw_vars.find(s->var_name);
-                bool had_raw = saved_raw != env.raw_vars.end();
-                std::string prev_raw = had_raw ? saved_raw->second : "";
-                auto saved_ci = env.const_ints.find(s->var_name);
-                bool had_ci = saved_ci != env.const_ints.end();
-                int64_t prev_ci = had_ci ? saved_ci->second : 0;
-                for (int64_t iv = *lo; iv < end_excl; iv += step) {
-                    env.raw_vars[s->var_name] = std::to_string(iv);
-                    env.const_ints[s->var_name] = iv;
-                    for (const auto& b : s->body) lower_stmt(b.get(), env, false);
-                }
-                if (had_raw) env.raw_vars[s->var_name] = prev_raw; else env.raw_vars.erase(s->var_name);
-                if (had_ci) env.const_ints[s->var_name] = prev_ci; else env.const_ints.erase(s->var_name);
+                // Runtime-bounded or >64 trip-count ForRange: lower as checkpointed dynamic loop.
+                lower_dynamic_loop(s, env);
                 break;
             }
 
@@ -750,18 +754,18 @@ public:
                         int rhs_id = lower_expr(s->expr->args.back().get(), env);
                         std::string idx_list;
                         for (size_t i = 0; i + 1 < s->expr->args.size(); ++i) {
-                            std::string ctmp = "_vc_o" + std::to_string(next_id++);
+                            std::string ctmp = cond_prefix + "_o" + std::to_string(next_id++);
                             const Expr* ca = s->expr->args[i].get();
-                            fwd << "    let " << ctmp << ": " << ca->resolved_type.to_string() << " = " << emit_raw(ca, env) << ";\n";
+                            fwd << indent << "let " << ctmp << ": " << ca->resolved_type.to_string() << " = " << emit_raw(ca, env) << ";\n";
                             if (i > 0) idx_list += ", ";
                             idx_list += ctmp;
                         }
                         std::string seed_tmp = fresh_temp();
                         if (env.mask_var.empty()) {
-                            fwd << "    let " << seed_tmp << ": f32 = " << wit->second << "[" << idx_list << "];\n";
+                            fwd << indent << "let " << seed_tmp << ": f32 = " << wit->second << "[" << idx_list << "];\n";
                         } else {
-                            fwd << "    var " << seed_tmp << ": f32 = 0.0;\n";
-                            fwd << "    if (" << env.mask_var << ") { " << seed_tmp << " = " << wit->second << "[" << idx_list << "]; }\n";
+                            fwd << indent << "var " << seed_tmp << ": f32 = 0.0;\n";
+                            fwd << indent << "if (" << env.mask_var << ") { " << seed_tmp << " = " << wit->second << "[" << idx_list << "]; }\n";
                         }
                         seeds.push_back({seed_tmp, rhs_id, env.mask_var});
                     }
@@ -771,8 +775,7 @@ public:
 
             case Stmt::Kind::ForC:
             case Stmt::Kind::While:
-                diags.error(s->span, "compile_vjp: unbounded while/C-style loops are not supported; use constant-bound for-in range loops");
-                failed = true;
+                lower_dynamic_loop(s, env);
                 break;
 
             default:
@@ -780,191 +783,8 @@ public:
         }
     }
 
-    void emit_backward(std::ostringstream& bwd) {
-        detail::emit_vjp_backward(tape, seeds, knob_list, bwd);
-    }
-};
-
-} // namespace
-
-CompileResult CompileResult::compile_vjp(std::string_view fn_name, const VjpOptions& opts) const {
-    CompileResult out;
-    if (opts.store_params.empty() && opts.knob_names.empty()) {
-        out.diagnostics.error({file_name, 1, 1, 0, 0},
-                              "compile_vjp: at least one store_param or knob_name is required");
-        return out;
+    void VjpBuilder::emit_backward(std::ostringstream& bwd, bool subgroup_reduce_knobs) {
+        emit_vjp_backward(tape, seeds, knob_list, bwd, subgroup_reduce_knobs);
     }
 
-    Compiler inspect_comp;
-    for (const auto& sp : search_paths) inspect_comp.add_search_path(sp);
-    for (const auto& [mn, ms] : loaded_modules) inspect_comp.register_module(mn, ms);
-    if (module_resolver) inspect_comp.set_module_resolver(module_resolver);
-
-    DiagnosticBag inspect_diags;
-    auto ast = parse_source(source, file_name, inspect_diags);
-    if (!ast || inspect_diags.has_errors()) {
-        out.diagnostics.merge_from(inspect_diags);
-        return out;
-    }
-    std::filesystem::path root_dir = std::filesystem::path(file_name).parent_path();
-    auto checked = check_module(*ast, inspect_comp.modules(), inspect_diags, root_dir, {},
-                                options.knob_overrides.empty() ? nullptr : &options.knob_overrides,
-                                true);
-    if (!checked || inspect_diags.has_errors()) {
-        out.diagnostics.merge_from(inspect_diags);
-        return out;
-    }
-    const CheckedFunction* target = checked->find_function(fn_name);
-    if (!target) {
-        out.diagnostics.error({file_name, 1, 1, 0, 0},
-                              "compile_vjp: function '" + std::string(fn_name) + "' not found");
-        return out;
-    }
-
-    bool scalar_mode = target->return_type.is_f32();
-    bool step_mode = target->return_type.is_void();
-    if (!scalar_mode && !step_mode) {
-        out.diagnostics.error(target->span,
-                              "compile_vjp: target function must return 'f32' or 'void' (with write_store outputs), got '" +
-                                  target->return_type.to_string() + "'");
-        return out;
-    }
-
-    uint32_t gdim = opts.grid_dim;
-    bool has_grid_param = false;
-    for (const auto& p : target->params) {
-        if (p.role == ParamRole::Grid) {
-            has_grid_param = true;
-            if (gdim == 0) gdim = p.type.dimension;
-            else if (p.type.dimension != gdim) {
-                out.diagnostics.error(p.span, "compile_vjp: grid_dim does not match target function's grid<D>");
-                return out;
-            }
-            break;
-        }
-    }
-    if (gdim == 0) gdim = 1;
-    if (gdim > 3) {
-        out.diagnostics.error(target->span, "compile_vjp: grid_dim must be 1, 2, or 3");
-        return out;
-    }
-
-    VjpBuilder builder(*checked, out.diagnostics);
-
-    // Validate requested store_params
-    std::vector<const CheckedParam*> diff_store_order;
-    for (const std::string& sp_name : opts.store_params) {
-        const CheckedParam* found = nullptr;
-        for (const auto& p : target->params) {
-            if (p.name == sp_name) { found = &p; break; }
-        }
-        if (!found || found->role != ParamRole::Store || !found->type.element_type().is_f32() ||
-            found->access == AccessMode::Write) {
-            out.diagnostics.error(target->span,
-                                  "compile_vjp: store_param '" + sp_name + "' must be a readable f32 store parameter");
-            return out;
-        }
-        builder.diff_stores[sp_name] = found->type.dimension;
-        diff_store_order.push_back(found);
-    }
-
-    // Validate requested knob_names
-    for (const std::string& kname : opts.knob_names) {
-        const ConstInfo* ki = find_vjp_knob(*checked, kname);
-        if (!ki || !ki->type.is_float() || ki->type.scalar != ScalarKind::F32 ||
-            (!ki->type.is_scalar() && !ki->type.is_vector())) {
-            out.diagnostics.error(target->span,
-                                  "compile_vjp: @knob '" + kname + "' not found or not f32/vec<f32>");
-            return out;
-        }
-        std::string canonical = ki->module.empty() ? ki->name : (ki->module + "::" + ki->name);
-        int kidx = static_cast<int>(builder.knob_list.size());
-        builder.diff_knobs[canonical] = kidx;
-        builder.diff_knobs[ki->name] = kidx;
-        builder.knob_list.push_back(ki);
-    }
-
-    // Map write_store outputs in step mode
-    bool any_write_store = false;
-    for (const auto& p : target->params) {
-        if (p.role == ParamRole::Store && p.access == AccessMode::Write) {
-            if (!p.type.element_type().is_f32()) {
-                out.diagnostics.error(p.span, "compile_vjp: write_store outputs must be f32");
-                return out;
-            }
-            builder.write_store_cotangents[p.name] = "_d_" + p.name;
-            any_write_store = true;
-        }
-    }
-    if (step_mode && !any_write_store) {
-        out.diagnostics.error(target->span, "compile_vjp: void kernel has no write_store<f32, D> output parameters");
-        return out;
-    }
-
-    VjpBuilder::Env root_env;
-    for (const auto& p : target->params) {
-        if (p.role == ParamRole::Scalar || p.role == ParamRole::Vector) {
-            root_env.raw_vars[p.name] = p.name;
-        }
-    }
-    for (const auto& s : target->body) {
-        builder.lower_stmt(s.get(), root_env, true);
-        if (builder.failed) return out;
-    }
-
-    std::ostringstream bwd;
-    builder.emit_backward(bwd);
-
-    const std::string synth_name = "vjp_" + sanitize_vjp_ident(std::string(fn_name));
-    std::ostringstream synth_src;
-    synth_src << source << "\n";
-    if (target->cpu_only) synth_src << "@cpu ";
-    synth_src << "@kernel @grid(" << gdim << ") pub fn " << synth_name << "(";
-    bool comma = false;
-    auto put_param = [&](const std::string& decl) {
-        if (comma) synth_src << ", ";
-        synth_src << decl;
-        comma = true;
-    };
-    if (!has_grid_param) {
-        put_param("_gg: grid<" + std::to_string(gdim) + ">");
-    }
-    for (const auto& p : target->params) {
-        if (step_mode && p.role == ParamRole::Store && p.access == AccessMode::Write) {
-            put_param("_d_" + p.name + ": " + store_type_str(p.type, "read_store"));
-        } else {
-            put_param(p.name + ": " + p.type.to_string());
-        }
-    }
-    if (scalar_mode) {
-        put_param("__seed: f32");
-    }
-    for (const CheckedParam* sp : diff_store_order) {
-        put_param("_d_" + sp->name + ": " + store_type_str(sp->type, "rw_store"));
-    }
-    if (!builder.knob_list.empty()) {
-        put_param("__grad_knobs: rw_store<f32, 1>");
-    }
-    synth_src << ") {\n" << builder.fwd.str() << bwd.str() << "}\n";
-
-    Compiler synth;
-    for (const auto& sp : search_paths) synth.add_search_path(sp);
-    for (const auto& [mn, ms] : loaded_modules) synth.register_module(mn, ms);
-    if (module_resolver) synth.set_module_resolver(module_resolver);
-
-    CompileOptions copts = options;
-    copts.runtime_knobs = true;
-    copts.entry_name = synth_name;
-    copts.compile_all_functions = false;
-    CompileResult vjp_res = synth.compile_source(synth_src.str(), file_name, copts);
-    if (vjp_res.ok) {
-        for (const auto& src_k : kernels) {
-            for (const auto& dst_k : vjp_res.kernels) {
-                dst_k.adopt_knob_values(src_k);
-            }
-        }
-    }
-    return vjp_res;
-}
-
-} // namespace brokernel
+} // namespace brokernel::detail
