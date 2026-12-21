@@ -1,6 +1,6 @@
 # On-Disk Compile Cache
 
-`Compiler::compile_source` — and everything built on it (`compile_file`, `with_knobs`, `with_sources`, probed variants, and `bro.kernel.compile`) — can load compiled results and native CPU images from disk via `include/brokernel/compile_cache.h`.
+`Compiler::compile_source` (and everything built on it: `compile_file`, `with_knobs`, `with_sources`, probed variants, and `bro.kernel.compile`) can load compiled results and native CPU images from disk via `include/brokernel/compile_cache.h`.
 
 ## Enabling & Disabling
 
@@ -13,13 +13,13 @@
 Only successful compiles are cached. Each key hashes:
 
 - **Brass codegen:** `brass::cache::KeyBuilder::add_brass_codegen` (a hash of Brass's sources, its cache format, target, and host AVX/AVX2/FMA features).
-- **brokernel build:** version and a hash of brokernel's compiler sources taken at build time (`cmake/brokernel_source_fingerprint.cmake`; or `CompileCacheConfig::build_stamp`), plus the entry blob format version.
-
-Each build lists the keys it stores in `<dir>/builds/<hash of the build>.keys`; when a cache is set, every build but the two that set it most recently has its entries and its list deleted (a checkout and an installed app taking turns keep both). What a compiler change leaves behind goes then, not only when the size limit's trim reaches it.
-
-Neither key names the binary the compilers are linked into, so relinking an application (or rebuilding it with no compiler source changed) keeps every entry, native CPU images included (stored with `NativeOptions::key_by_codegen`).
+- **brokernel build:** version and a hash of brokernel's compiler sources taken at build time (`cmake/brokernel_source_fingerprint.cmake`, or `CompileCacheConfig::build_stamp`), plus the entry blob format version.
 - **Inputs & options:** source text, file name, and every `CompileOptions` field (knob overrides are order-independent).
 - **Read modules:** every module the compile actually read (import as requested, resolved location, and source hash), whether registered by name, resolved via callback, or found on a search path.
+
+Neither key includes the binary the compilers are linked into, so relinking an application (or rebuilding it without compiler source changes) keeps every entry, including native CPU images (stored with `NativeOptions::key_by_codegen`).
+
+Each build lists its stored keys in `<dir>/builds/<build-hash>.keys`. When a cache is configured, every build except the two most recent has its entries and key list deleted (so a checkout and an installed app taking turns keep both). Entries left behind by compiler changes are removed then rather than waiting for size-based eviction.
 
 On lookup, brokernel re-resolves each previously read module without parsing:
 
@@ -33,7 +33,7 @@ A hit restores every `CompileResult` and `CompiledKernel` field (SPIR-V, reflect
 
 ## Cached Native CPU Images
 
-- A kernel's CPU build — triggered on its first CPU run whether the compile hit or missed — is compiled into a shared library image via `brass::cache::NativeModuleCache` (keyed by the entry, module records, kernel, and CPU options) and loaded.
+- A kernel's CPU build (triggered on its first CPU run whether the compile hit or missed) is compiled into a shared library image via `brass::cache::NativeModuleCache` (keyed by the entry, module records, kernel, and CPU options) and loaded.
 - Subsequent runs in the same or another process load the native image directly without recompiling.
 - Only if no CPU image is cached yet does a cache-hit kernel recompile the source once for that kernel (including `@cpu` kernels) and store the image.
 - A build that cannot be emitted as a standalone image (e.g. calling an undefined external function, which no kernel does today) falls back to in-memory `KernelJit`.

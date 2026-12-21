@@ -83,20 +83,28 @@ Type-checks and compiles `.bk` files or directories. A file that passes still pr
 
 ### General Flags
 
-- `-I <dir>`, `--resolve <prefix>=<dir>`: module search paths and prefix resolvers.
-- `--verify`, `--sandbox`, `--no-spirv`, `--enable-checks`, `--json`: control compute SPIR-V safety & barrier uniformity verification, compute sandbox hardening & proof receipt verification (`--sandbox`), SPIR-V emission, runtime checks, and JSON output.
-- `--entry <name>` (repeatable): compile only the named entry, as a host builds one stage of a file.
-- `--each-entry`: compile every `@kernel` / `@compute` / `@vertex` / `@fragment` fn of a file individually (in a module with none, compiles each fn; one that builds only inside a stage, such as sampling a texture, is reported as a note).
-- Hints (on unless `--no-hints`; `brokernel/hints.h`, from the syntax alone, never errors): an entry kernel taking 12 or more scalar and vector parameters is pointed to arguments by name or a struct parameter, and a `read_store` / `rw_store` of scalars read only at constant indices (four or more, a `params[P_*]` block) to a struct. They print as notes for a file that passes and are in `--json` either way.
-- `--dump-mir`: print each GPU build's Brass MIR.
-- `--costs`: print each GPU build's MIR instruction count by source function (`CompiledKernel::function_costs`): `self` for its own body and `total` including inlined callees (a loop body counts once — code size, not execution time).
-- `--profile`: compile fragment stages with `CompileOptions::profile` — each inlined call is timed by the subgroup clock, per-lane sums stay in private memory, and one lane per subgroup accumulates into set 4 binding 23 (`CompiledKernel::profile_functions` names slots; `bro`'s `scene.profileShaders` runs and reads them).
+| Flag | Purpose |
+|---|---|
+| `-I <dir>` | Add module search path (repeatable) |
+| `--resolve <prefix>=<dir>` | Map `<prefix>::name` to `<dir>/<name>.bk` (repeatable) |
+| `--verify` | Verify compute SPIR-V safety and barrier uniformity |
+| `--spirv-val` | Run Khronos `spirv-val --target-env vulkan1.3` on emitted SPIR-V |
+| `--sandbox` | Harden compute sandbox and verify proof receipts |
+| `--no-spirv` | Lex/parse/sema check only (skip SPIR-V and CPU codegen) |
+| `--enable-checks` | Compile with runtime `check()` instrumentation |
+| `--json` | Output machine-readable JSON report |
+| `--entry <name>` | Compile only the named entry (`CompileOptions::entry_name`; repeatable) |
+| `--each-entry` | Compile every `@kernel` / `@compute` / `@vertex` / `@fragment` fn individually (or every fn in a module with none; stage-only fns are reported as notes) |
+| `--no-hints` | Suppress syntax-only hints (`brokernel/hints.h`), which otherwise note entry kernels with 12+ scalar/vector params and `read_store`/`rw_store` blocks read only at 4+ constant indices |
+| `--dump-mir` | Print each GPU build's Brass MIR |
+| `--costs` | Print each GPU build's MIR instruction count by source function (`CompiledKernel::function_costs`): `self` for its own body and `total` including inlined callees (loop bodies count once, measuring code size rather than runtime) |
+| `--profile` | Compile fragment stages with `CompileOptions::profile`: times each inlined call via the subgroup clock into private memory and accumulates one lane per subgroup into set 4 binding 23 (`CompiledKernel::profile_functions`; read by `bro`'s `scene.profileShaders`) |
 
 ### Static Value Proving (`--prove`)
 
 Runs `CompiledKernel::prove` (Brass's MIR value prover over the GPU build) on every compute, vertex, and fragment GPU build. A counterexample fails the file.
 
-- **Checked hazards:** every float op that can produce `NaN` or `Inf` from finite operands, float division by zero, out-of-range float-to-int conversions, and integer division by zero. Each site is reported by source line and inlined call chain as proven unreachable, shown with a concretely checked counterexample input, or left unknown — followed by value ranges of what the kernel returns or stores.
+- **Checked hazards:** every float op that can produce `NaN` or `Inf` from finite operands, float division by zero, out-of-range float-to-int conversions, and integer division by zero. Each site is reported by source line and inlined call chain as proven unreachable, shown with a concretely checked counterexample input, or left unknown, followed by value ranges of what the kernel returns or stores.
 - **Stage & workgroup domains:**
   - Fragment `dpdx` / `dpdy` and `frag_coord` are bounded inputs (`--bound dpdx=lo:hi`).
   - Stage `@location` inputs are named `in<location>.<lane>` (`--bound in0=lo:hi`).
@@ -114,14 +122,14 @@ Runs `CompiledKernel::prove` (Brass's MIR value prover over the GPU build) on ev
 | Path | What |
 |---|---|
 | `include/brokernel/brokernel.h`, `include/brokernel/brokernel_c.h`, `src/brokernel_c.cpp` | Public C++20 API (`compile_source`, `compile_file`, `Compiler`, `CompileResult`, `CompiledKernel`) and pure-C11 API wrapper |
-| `include/brokernel/{ast,types,sema,lowering,module_loader,diagnostics}.h` | Compiler stages and `ModuleRegistry` |
-| `include/brokernel/compile_cache.h`, `src/compile_cache.cpp`, `src/compile_result_io.cpp` | On-disk compile cache & native CPU image cache over Brass's `ArtifactCache` |
+| `include/brokernel/{ast,types,sema,lowering,module_loader,diagnostics,hints,kernel_arg}.h` | Compiler stages, hints, argument types, and `ModuleRegistry` |
+| `include/brokernel/compile_cache.h`, `src/compile_cache*.cpp`, `src/compile_result_io.cpp` | On-disk compile cache & native CPU image cache over Brass's `ArtifactCache` |
 | `src/lexer.cpp`, `src/parser.cpp`, `src/parser_decls.cpp` | Source to AST (`import` / `use`, `pub import`, declarations, `@knob`, `probe`) |
-| `src/sema*.cpp`, `src/types.cpp` | Name resolution, re-exports, generics, type checking, forward-mode AD (`sema_ad.cpp`), quadrature |
+| `src/sema*.cpp`, `src/types.cpp` | Name resolution, re-exports, generics, type checking, forward/reverse AD (`sema_ad*.cpp`), quadrature |
 | `src/lowering_*.cpp` | AST to Brass MIR: GPU SPIR-V entry points, CPU point/grid functions, CPU/GPU/fragment probes |
-| `src/kernel_verify.cpp`, `src/kernel_prove.cpp`, `src/kernel_report.cpp` | Multi-target verification, SMT value proving, and JSON/text reporting |
-| `src/stdlib_*.cpp` | Built-in modules: `std::math`, `std::noise`, `std::filter`, `std::sphere`, `std::color`, `std::dsp`, `std::image`, `std::sim`, `std::fuzzy` |
+| `src/kernel_verify.cpp`, `src/kernel_prove.cpp`, `src/kernel_repair.cpp`, `src/kernel_report.cpp` | Multi-target verification, SMT value proving, automated repair, and JSON/text reporting |
+| `src/stdlib_*.cpp` | Built-in modules: `std::math`, `std::quat`, `std::hash`, `std::ray`, `std::noise`, `std::filter`, `std::sphere`, `std::color`, `std::dsp`, `std::audio`, `std::image`, `std::sim`, `std::fuzzy` |
 | `src/api/api.h`, `src/api/api*.cpp` | Bronze JS bindings (`bro.kernel`): `compile`, `compileAsync` (`api_async.cpp`), `resolve`, `registerModule`, `KernelModule`, `Kernel`, `KernelBuffer` |
-| `tools/brokernel_check.cpp` | Standalone `brokernel-check` CLI checker (`--verify`, `--sandbox`, `--costs`, `--profile`, `--prove`) |
+| `tools/brokernel_check.cpp` | Standalone `brokernel-check` CLI checker (`--verify`, `--spirv-val`, `--sandbox`, `--costs`, `--profile`, `--prove`) |
 | `tests/` | Unit & parity tests (lexer/parser, sema, modules/generics, SPIR-V stages, CPU/GPU parity, math, `std::noise` vs. `noise_reference.bin`, `test_wishlist.cpp`) |
 | `bench/bench_hillclimb*.cpp` | Parity and speed harness for `std::noise`, 2D stencils, and planetary `f64` height fields against FastNoise2 and `glslc` |

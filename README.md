@@ -2,7 +2,7 @@
 
 The WGSL-family kernel language (`.bk`) built so a coding agent can write, inspect, and tune world code fast. Part of the [bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md).
 
-One kernel source compiles through [brass](https://github.com/wlejon/brass) to SPIR-V for the GPU and native x64/arm64 code for the CPU. The same function that fills a terrain tile on the GPU answers a height query for physics or camera placement on the CPU — no second copy to keep in sync.
+One kernel source compiles through [brass](https://github.com/wlejon/brass) to SPIR-V for the GPU and native x64/arm64 code for the CPU. The same function that fills a terrain tile on the GPU answers a height query for physics or camera placement on the CPU, with no second copy to keep in sync.
 
 ## Quick start
 
@@ -40,7 +40,7 @@ brass MIR (KernelBuilder)
 ## Capabilities
 
 - **Single source for GPU & CPU:** `f32` GPU compute/vertex/fragment stages (`@kernel`, `@vertex`, `@fragment`, `@binding(set, binding)` descriptors, `GLSL.std.450` math) plus `@cpu` kernels with `f64` precision, vectorized grid loops, and SIMD point batching (AVX2 8-wide/4-wide and AArch64 NEON 4-wide).
-- **Generics, grids & bounded stores:** generic math/noise/filters, `grid<1..3>` with 64-bit linear indices, compiler-visible `stencil<T, D>`, bounded `read_store`/`write_store`/`rw_store`, and built-in `std::math`, `std::quat`, `std::hash`, `std::noise` (FastNoise2 nodes), `std::filter`, `std::sphere`, `std::color`, `std::dsp`, `std::audio`, `std::image`, `std::sim`, and `std::fuzzy`.
+- **Generics, grids & bounded stores:** generic math/noise/filters, `grid<1..3>` with 64-bit linear indices, compiler-visible `stencil<T, D>`, bounded `read_store`/`write_store`/`rw_store`, and built-in `std::math`, `std::quat`, `std::hash`, `std::ray`, `std::noise` (FastNoise2 nodes), `std::filter`, `std::sphere`, `std::color`, `std::dsp`, `std::audio`, `std::image`, `std::sim`, and `std::fuzzy`.
 - **Inspect & tune without edits:** zero-cost `probe("label", expr)` value capture at any cell/pixel, `@knob const` runtime parameter overrides (`mod.withKnobs(...)`), and direct `mod.fn(name)` CPU/GPU test harnesses.
 - **Autodiff & quadrature:** built-in forward-mode `grad(f, x)` for exact analytical derivatives, plus Gauss-Hermite `expect`/`moments` and 2×2 Gauss-Legendre `cell_expect` for LOD footprints.
 - **Modules & JS reflection:** `import`/`use` with `pub` re-exports, on-demand module resolvers, `mod.consts`, `mod.enums`, `mod.structLayout(name)` (`std140`/`std430`), and `bro.kernel.registerConstants`.
@@ -71,7 +71,7 @@ Install with `cmake --install build-release --prefix /opt/brokernel` for `find_p
 brokernel-check world.bk -I modules/ --verify --costs --prove
 ```
 
-`brokernel-check` type-checks, compiles, prints per-function MIR instruction costs (`--costs`), profiles fragment stages (`--profile`), and runs Brass's SMT prover over GPU builds (`--prove`). See [docs/language.md](docs/language.md).
+`brokernel-check` type-checks, compiles, validates SPIR-V (`--spirv-val`, `--verify`, `--sandbox`), prints per-function MIR instruction costs (`--costs`), profiles fragment stages (`--profile`), and runs Brass's SMT prover over GPU builds (`--prove`). See [docs/language.md](docs/language.md).
 
 ## Documentation
 

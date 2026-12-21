@@ -13,15 +13,16 @@ cmake --build build -j 4
 cmake --install build --prefix /opt/brokernel
 ```
 
-If using a pre-installed `brass`, pass `-DCMAKE_PREFIX_PATH=/opt/brass` during configure so `find_package(brass CONFIG)` finds it cleanly without cloning a copy.
+If using a pre-installed `brass`, pass `-DCMAKE_PREFIX_PATH=/opt/brass` during configure so `find_package(brass CONFIG)` finds it without cloning a copy.
 
-CMake options:
-- `BROKERNEL_BUILD_TESTS` (default `ON` when top-level): build the unit test suite.
-- `BROKERNEL_BUILD_BENCH` (default `ON` when top-level): build benchmark executable.
-- `BROKERNEL_BUILD_TOOLS` (default `ON` when top-level): build `brokernel-check`.
-- `BROKERNEL_BUILD_SHARED` (default `OFF`): also build a shared library (`brokernel::shared`).
-- `BROKERNEL_INSTALL` (default `ON` when top-level): install headers, libraries, `brokernelConfig.cmake`, and `brokernel.pc`.
-- `BROKERNEL_ENABLE_API` (default `OFF`): optional Bronze JavaScript binding (`src/api/`). Leave `OFF` for standalone native embedding.
+| Option | Default | Purpose |
+|---|---|---|
+| `BROKERNEL_BUILD_TESTS` | `PROJECT_IS_TOP_LEVEL` | Build the unit test suite |
+| `BROKERNEL_BUILD_BENCH` | `PROJECT_IS_TOP_LEVEL` | Build the benchmark executable (`bench_hillclimb`) |
+| `BROKERNEL_BUILD_TOOLS` | `PROJECT_IS_TOP_LEVEL` | Build `brokernel-check` |
+| `BROKERNEL_BUILD_SHARED` | `OFF` | Also build a shared library (`brokernel::shared`) |
+| `BROKERNEL_INSTALL` | `PROJECT_IS_TOP_LEVEL` | Install headers, libraries, `brokernelConfig.cmake`, and `brokernel.pc` |
+| `BROKERNEL_ENABLE_API` | `OFF` | Build optional Bronze JavaScript binding (`src/api/`); leave `OFF` for standalone native embedding |
 
 ## Consuming via CMake (`find_package`)
 
@@ -56,5 +57,5 @@ cc -std=c11 main.c $(PKG_CONFIG_PATH=/opt/brokernel/lib/pkgconfig:/opt/brass/lib
 
 ## Standalone Examples
 
-- [examples/c_compute](../examples/c_compute/) — pure-C11 compile, SPIR-V emission, and 1D grid CPU dispatch
-- [examples/cpp_compute](../examples/cpp_compute/) — C++20 forward-mode autodiff (`grad`), CPU eval, SPIR-V & MSL emission
+- [examples/c_compute](../examples/c_compute/): pure-C11 compile, SPIR-V emission, and 1D grid CPU dispatch
+- [examples/cpp_compute](../examples/cpp_compute/): C++20 forward-mode autodiff (`grad`), CPU eval, SPIR-V & MSL emission

@@ -1,11 +1,11 @@
-# AGENTS.md — brokernel
+# AGENTS.md: brokernel
 
 ## Role & Boundaries
 
 `brokernel` is the WGSL-family `.bk` kernel language and runtime. One kernel source compiles through `brass` to SPIR-V (compute, vertex, fragment), PTX, and MSL for the GPU, and to vectorized native x64/arm64 code for the CPU.
 
 - **Optional JS API**: `brokernel_api` (`bro.kernel` for `bronze`) is off by default (`BROKERNEL_ENABLE_API=OFF`) so standalone C++20/C11 embedders have no JS runtime dependency. `bro` enables it.
-- **Built-in stdlib**: `std::math`, `std::noise`, `std::filter`, `std::sphere`, `std::color`, `std::dsp`, `std::image`, `std::sim`, and `std::fuzzy`.
+- **Built-in stdlib**: `std::math`, `std::quat`, `std::hash`, `std::ray`, `std::noise`, `std::filter`, `std::sphere`, `std::color`, `std::dsp`, `std::audio`, `std::image`, `std::sim`, and `std::fuzzy`.
 - **Boundaries**: `brokernel` owns the `.bk` frontend, sema, AD/quadrature, MIR lowering, compile cache, static proving/verification wrappers, and `bro.kernel` binding; backend codegen and SMT proving live in `brass`.
 
 ## Build & Test
@@ -18,7 +18,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 
-# With Bronze JS API (bro.kernel + test_kernel_api)
+# With Bronze JS API (bro.kernel + test_kernel_api, test_kernel_graph_simd)
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBROKERNEL_ENABLE_API=ON
 cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
@@ -35,8 +35,8 @@ GPU tests without a Vulkan device exit with code `77` (CTest `SKIP_RETURN_CODE 7
 
 | Option / Target | Default / Type | Purpose |
 |---|---|---|
-| `BROKERNEL_ENABLE_API` | `OFF` | Builds `brokernel_api` (`bro.kernel`) and `test_kernel_api` (pulls `bronze`) |
-| `BROKERNEL_BUILD_TESTS` | `PROJECT_IS_TOP_LEVEL` | Builds 22+ CTest binaries and `brokernel_c_headers_check` |
+| `BROKERNEL_ENABLE_API` | `OFF` | Builds `brokernel_api` (`bro.kernel`), `test_kernel_api`, and `test_kernel_graph_simd` (pulls `bronze`) |
+| `BROKERNEL_BUILD_TESTS` | `PROJECT_IS_TOP_LEVEL` | Builds 29 C++ CTest binaries, `test_c_api`, and `brokernel_c_headers_check` (+ 2 API tests when `BROKERNEL_ENABLE_API=ON`) |
 | `BROKERNEL_BUILD_TOOLS` | `PROJECT_IS_TOP_LEVEL` | Builds `brokernel-check` CLI checker |
 | `BROKERNEL_BUILD_BENCH` | `PROJECT_IS_TOP_LEVEL` | Builds `bench_hillclimb` benchmark harness |
 | `BROKERNEL_BUILD_SHARED` | `OFF` | Builds `brokernel_shared` (`brokernel::shared`) |
@@ -44,18 +44,18 @@ GPU tests without a Vulkan device exit with code `77` (CTest `SKIP_RETURN_CODE 7
 | `brokernel` (`brokernel::brokernel`) | Static lib | Core C++20 + C11 kernel compiler and CPU/GPU runtime |
 | `brokernel_shared` (`brokernel::shared`) | Optional `SHARED` lib | Shared library (`OUTPUT_NAME brokernel`) |
 | `brokernel_api` | Static lib | Optional Bronze JS binding (`src/api/`) |
-| `brokernel-check` | Executable | CLI type-checker, verifier (`--verify`, `--sandbox`), `--costs`, `--profile`, `--prove` |
+| `brokernel-check` | Executable | CLI type-checker, verifier (`--verify`, `--spirv-val`, `--sandbox`), `--costs`, `--profile`, `--prove` |
 | `brokernel_c_headers_check` | Static C11 target | Compiles `test_c_headers.c` with `-std=c11 -Wall -Wextra -Werror` |
 
 ## Repository Layout
 
 ```
-include/brokernel/   Public C++20 headers (brokernel.h, ast/types/sema/lowering/compile_cache.h) + brokernel_c.h
+include/brokernel/   Public C++20 headers (brokernel.h, ast/types/sema/lowering/compile_cache/hints/kernel_arg.h) + brokernel_c.h
 src/                 Lexer, parser (+ parser_decls.cpp), sema*, lowering_*, stdlib_*, runtime_{cpu,gpu,checks,knobs},
-                     compile_cache, kernel_{verify,prove,report}, brokernel_c.cpp
+                     compile_cache*, kernel_{verify,prove,repair,report}, brokernel_c.cpp
 src/api/             Optional Bronze JS binding (bro.kernel)
 tools/               brokernel_check.cpp (standalone CLI checker)
-tests/               22 C++ CTest binaries + test_c_api + brokernel_c_headers_check (+ test_kernel_api)
+tests/               29 C++ CTest binaries + test_c_api + brokernel_c_headers_check (+ test_kernel_api, test_kernel_graph_simd)
 bench/, examples/    Hill-climb benchmarks and standalone C11/C++20 examples
 docs/                language.md, compile-cache.md, embedding.md
 ```
