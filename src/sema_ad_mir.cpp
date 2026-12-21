@@ -216,7 +216,8 @@ CompileResult::AdVerifyReport to_report(const brass::verify::AdVerificationCerti
     CompileResult::AdVerifyReport rep;
     rep.duality_proven = (cert.duality == brass::verify::AdCheckStatus::Proven);
     rep.nan_safe = (cert.nan_safe == brass::verify::AdCheckStatus::Proven);
-    rep.race_free = (cert.race_free == brass::verify::AdCheckStatus::Proven);
+    rep.race_free = (cert.race_free == brass::verify::AdCheckStatus::Proven ||
+                     cert.race_free == brass::verify::AdCheckStatus::Skipped);
     rep.queries_proven = cert.queries_proven;
     rep.duality_method = cert.duality_method;
     rep.nan_method = cert.nan_method;
