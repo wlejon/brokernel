@@ -361,6 +361,7 @@ public:
 
     std::vector<RuntimeKnobInfo> runtime_knobs;
     uint32_t runtime_knob_bytes = 0;
+    uint32_t runtime_knob_mir_index = UINT32_MAX;
     std::shared_ptr<RuntimeKnobStorage> runtime_knob_storage;
 
     void init_runtime_knobs();
@@ -753,6 +754,38 @@ struct CompileResult {
 
     /// Recompiles the module with updated `@knob` overrides without editing source text.
     CompileResult with_knobs(const std::unordered_map<std::string, ConstValue>& overrides) const;
+
+    /// Counterexample-Guided Inductive Synthesis (CEGIS) repair of scalar f32 `@knob`
+    /// constants: alternates Brass MIR value proving (`CompiledKernel::prove`) with
+    /// Brass AD / projected-Adam synthesis over accumulated counterexamples until the
+    /// prover certifies zero hazards and all `output_bounds` hold across the input box.
+    struct KnobRepairOptions {
+        KernelProveOptions prove;
+        std::vector<std::string> knobs;
+        std::unordered_map<std::string, KernelProveDomain> knob_bounds;
+        std::unordered_map<std::string, KernelProveDomain> output_bounds;
+        bool require_no_hazards = true;
+        uint32_t max_iters = 16;
+        uint32_t inner_steps = 40;
+        double lr = 0.08;
+        double margin = 0.02;
+        double regularization = 1e-3;
+    };
+
+    struct KnobRepairReport {
+        bool proven = false;
+        bool supported = false;
+        uint32_t iterations = 0;
+        uint32_t counterexamples_seen = 0;
+        std::unordered_map<std::string, double> initial_knobs;
+        std::unordered_map<std::string, double> knobs;
+        KernelProveReport final_proof;
+        std::string diagnostic;
+    };
+
+    KnobRepairReport repair_knobs(
+        std::string_view fn_name,
+        const KnobRepairOptions& opts) const;
 
     /// Compiles forward-mode gradients d(fn_name)/d(knob) for each listed float/vec `@knob`.
     CompileResult compile_knob_grads(

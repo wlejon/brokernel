@@ -233,6 +233,7 @@ CompileResult Compiler::compile_uncached(
                 rk.name, rk.module, rk.key, rk.type, rk.byte_offset, rk.byte_size, rk.default_value});
         }
         ck.runtime_knob_bytes = checked->runtime_knob_bytes;
+        ck.runtime_knob_mir_index = lowered.runtime_knob_mir_index;
         ck.init_runtime_knobs();
         ck.telemetry_slots = opts.telemetry_slots;
         ck.uses_telemetry = fn->uses_telemetry;

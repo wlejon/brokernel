@@ -872,6 +872,7 @@ void decorateModuleExtras(ev::ObjectBuilder& b) {
     b.def("structView", 2, js_moduleStructView);
     b.def("knobGrad", 2, js_moduleKnobGrad);
     b.def("knobGradGrid", 3, js_moduleKnobGradGrid);
+    b.def("repairKnobs", 2, js_moduleRepairKnobs);
     b.def("vjp", 2, js_moduleVjp);
     b.def("verifyAd", 1, js_moduleVerifyAd);
     b.def("fuse", 2, js_moduleFuse);

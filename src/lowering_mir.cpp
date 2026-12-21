@@ -643,6 +643,7 @@ LoweredKernelMir lower_kernel_to_mir(
             mir_idx += 1;
         }
         if (!mod.runtime_knobs.empty()) {
+            out.runtime_knob_mir_index = mir_idx;
             for (uint32_t rk_idx = 0; rk_idx < mod.runtime_knobs.size(); ++rk_idx) {
                 auto kinds = mod.types.flatten_scalars(mod.runtime_knobs[rk_idx].type);
                 ValueList leaves;

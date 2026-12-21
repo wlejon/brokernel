@@ -549,50 +549,61 @@ Value js_kernelProve(Value self, std::span<const Value> args) {
     return proveKernelValue(*h->kernel, args);
 }
 
-Value proveKernelValue(const CompiledKernel& kernel, std::span<const Value> args) {
-    KernelProveOptions opts;
-    if (!args.empty() && !ev::isUndefined(args[0])) {
-        if (!ev::isObject(args[0])) return ev::throwTypeError("Kernel.prove: expects an options object");
-        ev::Persistent o(args[0]);
-        readProveDomain(ev::getProperty(o.get(), "floats"), opts.default_float, "floats");
-        readProveDomain(ev::getProperty(o.get(), "ints"), opts.default_int, "ints");
-        readProveDomain(ev::getProperty(o.get(), "loaded"), opts.loaded_float, "loaded");
-        readProveDomain(ev::getProperty(o.get(), "derivative"), opts.derivative, "derivative");
-        readProveDomain(ev::getProperty(o.get(), "gridExtent"), opts.grid_extent, "gridExtent");
-        auto num = [&](const char* name, auto& field) {
-            const Value v = ev::getProperty(o.get(), name);
-            if (ev::isUndefined(v)) return;
-            const double d = ev::toDouble(v);
-            if (!(d >= 0.0)) ev::throwRangeError(std::string("Kernel.prove: ") + name + " must be >= 0");
-            field = static_cast<std::remove_reference_t<decltype(field)>>(d);
-        };
-        num("unroll", opts.loop_unroll_bound);
-        num("budgetMs", opts.total_timeout_ms);
-        num("queryMs", opts.query_timeout_ms);
-        num("maxBoxes", opts.max_boxes);
-        const Value bounds = ev::getProperty(o.get(), "bounds");
-        if (!ev::isUndefined(bounds)) {
-            if (!ev::isObject(bounds)) return ev::throwTypeError("Kernel.prove: bounds expects an object");
-            ev::Persistent bp(bounds);
-            auto object = ev::globalValue("Object");
-            if (!object.found) return ev::throwError("Kernel.prove: no Object global");
-            ev::Persistent keysFn(ev::getProperty(object.value, "keys"));
-            const Value barg = bp.get();
-            auto keys = ev::call(keysFn.get(), ev::undefined(), std::span<const Value>(&barg, 1));
-            if (keys.thrown) return ev::throwValue(keys.value);
-            ev::Persistent names(keys.value);
-            const uint32_t n = static_cast<uint32_t>(ev::toDouble(ev::getProperty(names.get(), "length")));
-            for (uint32_t i = 0; i < n; ++i) {
-                const std::string k = ev::toUtf8(ev::getElement(names.get(), i));
-                KernelProveDomain d;
-                readProveDomain(ev::getProperty(bp.get(), k), d, "bounds['" + k + "']");
-                opts.bounds[k] = d;
-            }
+bool parseProveOptionsJs(Value optsVal, KernelProveOptions& opts, const char* fnName) {
+    if (ev::isUndefined(optsVal) || ev::isNull(optsVal)) return true;
+    if (!ev::isObject(optsVal)) {
+        ev::throwTypeError(std::string(fnName) + ": expects an options object");
+        return false;
+    }
+    ev::Persistent o(optsVal);
+    readProveDomain(ev::getProperty(o.get(), "floats"), opts.default_float, "floats");
+    readProveDomain(ev::getProperty(o.get(), "ints"), opts.default_int, "ints");
+    readProveDomain(ev::getProperty(o.get(), "loaded"), opts.loaded_float, "loaded");
+    readProveDomain(ev::getProperty(o.get(), "derivative"), opts.derivative, "derivative");
+    readProveDomain(ev::getProperty(o.get(), "gridExtent"), opts.grid_extent, "gridExtent");
+    auto num = [&](const char* name, auto& field) {
+        const Value v = ev::getProperty(o.get(), name);
+        if (ev::isUndefined(v)) return;
+        const double d = ev::toDouble(v);
+        if (!(d >= 0.0)) ev::throwRangeError(std::string(fnName) + ": " + name + " must be >= 0");
+        field = static_cast<std::remove_reference_t<decltype(field)>>(d);
+    };
+    num("unroll", opts.loop_unroll_bound);
+    num("budgetMs", opts.total_timeout_ms);
+    num("queryMs", opts.query_timeout_ms);
+    num("maxBoxes", opts.max_boxes);
+    const Value bounds = ev::getProperty(o.get(), "bounds");
+    if (!ev::isUndefined(bounds)) {
+        if (!ev::isObject(bounds)) {
+            ev::throwTypeError(std::string(fnName) + ": bounds expects an object");
+            return false;
+        }
+        ev::Persistent bp(bounds);
+        auto object = ev::globalValue("Object");
+        if (!object.found) {
+            ev::throwError(std::string(fnName) + ": no Object global");
+            return false;
+        }
+        ev::Persistent keysFn(ev::getProperty(object.value, "keys"));
+        const Value barg = bp.get();
+        auto keys = ev::call(keysFn.get(), ev::undefined(), std::span<const Value>(&barg, 1));
+        if (keys.thrown) {
+            ev::throwValue(keys.value);
+            return false;
+        }
+        ev::Persistent names(keys.value);
+        const uint32_t n = static_cast<uint32_t>(ev::toDouble(ev::getProperty(names.get(), "length")));
+        for (uint32_t i = 0; i < n; ++i) {
+            const std::string k = ev::toUtf8(ev::getElement(names.get(), i));
+            KernelProveDomain d;
+            readProveDomain(ev::getProperty(bp.get(), k), d, "bounds['" + k + "']");
+            opts.bounds[k] = d;
         }
     }
+    return true;
+}
 
-    KernelProveReport rep = kernel.prove(opts);
-
+Value buildProveReportJs(const KernelProveReport& rep) {
     ev::Persistent findings(ev::makeArray(static_cast<uint32_t>(rep.findings.size())));
     for (size_t i = 0; i < rep.findings.size(); ++i) {
         const KernelProveSite& f = rep.findings[i];
@@ -653,6 +664,13 @@ Value proveKernelValue(const CompiledKernel& kernel, std::span<const Value> args
     out.set("unmodelledCalls", unmodelled.get());
     out.set("ms", rep.ms);
     return out.get();
+}
+
+Value proveKernelValue(const CompiledKernel& kernel, std::span<const Value> args) {
+    KernelProveOptions opts;
+    if (!args.empty() && !parseProveOptionsJs(args[0], opts, "Kernel.prove")) return ev::undefined();
+    KernelProveReport rep = kernel.prove(opts);
+    return buildProveReportJs(rep);
 }
 
 Value js_kernelSetTelemetry(Value self, std::span<const Value> args) {

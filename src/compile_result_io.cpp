@@ -248,6 +248,7 @@ void put(ByteWriter& w, const CompiledKernel& k) {
     put_strings(w, k.gpu_portability_violations);
     w.boolean(k.spirv_equivalent);
     w.u32(k.runtime_knob_bytes);
+    w.u32(k.runtime_knob_mir_index);
     put_list(w, k.runtime_knobs, [&](const RuntimeKnobInfo& rk) {
         w.str(rk.name);
         w.str(rk.module);
@@ -338,6 +339,7 @@ void get_kernel(ByteReader& r, CompiledKernel& k, uint8_t& had_cpu) {
     get_strings(r, k.gpu_portability_violations);
     k.spirv_equivalent = r.boolean();
     k.runtime_knob_bytes = r.u32();
+    k.runtime_knob_mir_index = r.u32();
     get_list(r, k.runtime_knobs, [&] {
         RuntimeKnobInfo rk;
         rk.name = r.str();

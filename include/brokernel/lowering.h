@@ -67,6 +67,7 @@ struct LoweredKernelMir {
     uint32_t grid_dim_mir_index = UINT32_MAX;   // Index of __grid_w in GPU MIR params (if grid_dim > 0)
     uint32_t return_out_mir_index = UINT32_MAX; // Index of __out in GPU MIR params (if return_type != void)
     uint32_t probe_out_mir_index = UINT32_MAX;  // Index of __probe_buf in GPU MIR params (when enable_probes && !probes.empty())
+    uint32_t runtime_knob_mir_index = UINT32_MAX; // Index of first runtime @knob scalar in GPU MIR params
     uint32_t probe_if_out_mir_index = UINT32_MAX; // Index of __probe_if_buf in GPU MIR params
     uint32_t check_out_mir_index = UINT32_MAX;    // Index of __check_buf in GPU MIR params
     std::vector<std::string> check_labels;

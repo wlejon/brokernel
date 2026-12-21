@@ -214,6 +214,54 @@ KernelProveReport CompiledKernel::prove(const KernelProveOptions& opts) const {
         }
     }
 
+    // Bind runtime @knob MIR parameters (either from opts.bounds or pinned to their live values).
+    if (!runtime_knobs.empty() && runtime_knob_mir_index != UINT32_MAX) {
+        const uint8_t* raw = static_cast<const uint8_t*>(runtime_knob_data());
+        uint32_t k_idx = runtime_knob_mir_index;
+        for (const auto& rk : runtime_knobs) {
+            std::vector<std::string> leaves;
+            leaf_names(reg, rk.type, rk.name, leaves);
+            if (leaves.empty()) leaves.push_back(rk.name);
+            auto kinds = reg.flatten_scalars(rk.type);
+            uint32_t off = rk.byte_offset;
+            for (size_t li = 0; li < kinds.size() && k_idx < fn->param_count(); ++li, ++k_idx) {
+                const std::string leaf = li < leaves.size() ? leaves[li] : rk.name;
+                names[{k_idx, 0}] = leaf;
+                const KernelProveDomain* d = find_bound(opts, leaf);
+                if (!d && rk.key != rk.name) d = find_bound(opts, rk.key);
+                if (d) {
+                    mo.params[k_idx].lanes = {to_mir(*d)};
+                } else if (raw && off + 4 <= runtime_knob_bytes) {
+                    double v = 0.0;
+                    if (kinds[li] == ScalarKind::F32) {
+                        float fv = 0.0f;
+                        std::memcpy(&fv, raw + off, 4);
+                        v = static_cast<double>(fv);
+                    } else if (kinds[li] == ScalarKind::F64 && off + 8 <= runtime_knob_bytes) {
+                        std::memcpy(&v, raw + off, 8);
+                    } else if (kinds[li] == ScalarKind::I32) {
+                        int32_t iv = 0;
+                        std::memcpy(&iv, raw + off, 4);
+                        v = static_cast<double>(iv);
+                    } else if (kinds[li] == ScalarKind::U32) {
+                        uint32_t uv = 0;
+                        std::memcpy(&uv, raw + off, 4);
+                        v = static_cast<double>(uv);
+                    } else if (kinds[li] == ScalarKind::Bool) {
+                        uint32_t bv = 0;
+                        std::memcpy(&bv, raw + off, 4);
+                        v = bv ? 1.0 : 0.0;
+                    }
+                    mo.params[k_idx].lanes = {{v, v}};
+                } else {
+                    const double dv = rk.type.is_float() ? rk.default_value.float_val : static_cast<double>(rk.default_value.int_val);
+                    mo.params[k_idx].lanes = {{dv, dv}};
+                }
+                off += (kinds[li] == ScalarKind::F64 || kinds[li] == ScalarKind::I64 || kinds[li] == ScalarKind::U64) ? 8u : 4u;
+            }
+        }
+    }
+
     // Values read through descriptors, named by the field they read:
     // "params.city.w", "segs[3].z", "segs[i].z" (an index not known).
     struct BlockNames {
