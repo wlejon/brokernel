@@ -810,6 +810,9 @@ struct CompileResult {
         uint32_t checkpoint_segment_len = 16;  // Revolve local replay segment length
         bool subgroup_reduce_knobs = true;     // reduce @knob grads per subgroup before global atomic_add
         bool verify_certificate = false;       // run Brass SMT/algebraic AD verifier on synthesized MIR
+        double verify_domain_lo = -4.0;         // input box the certificate covers, for every active input
+        double verify_domain_hi = 4.0;
+        bool verify_emit_smt2 = false;         // put the duality query in AdVerifyReport::smt2_duality
     };
 
     /// Formal verification certificate from `verify_ad` (backed by Brass SMT/algebraic verifier).
@@ -822,6 +825,9 @@ struct CompileResult {
         std::string duality_method;
         std::string nan_method;
         std::string race_detail;
+        std::string smt2_duality;    // SMT-LIB2 duality query, with VjpOptions::verify_emit_smt2
+        double domain_lo = 0.0;      // the input box nan_safe and duality were checked over
+        double domain_hi = 0.0;
         std::string diagnostic;
     };
 

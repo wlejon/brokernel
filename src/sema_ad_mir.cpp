@@ -212,7 +212,16 @@ LoweredScalarMir lower_function_to_brass_mir(const CompileResult& res, std::stri
     return out;
 }
 
-CompileResult::AdVerifyReport to_report(const brass::verify::AdVerificationCertificate& cert) {
+brass::verify::AdVerifyOptions verify_options(const CompileResult::VjpOptions& opts) {
+    brass::verify::AdVerifyOptions v;
+    v.input_lo = opts.verify_domain_lo;
+    v.input_hi = opts.verify_domain_hi;
+    v.export_smt2 = opts.verify_emit_smt2;
+    return v;
+}
+
+CompileResult::AdVerifyReport to_report(const brass::verify::AdVerificationCertificate& cert,
+                                        const brass::verify::AdVerifyOptions& vopts) {
     CompileResult::AdVerifyReport rep;
     rep.duality_proven = (cert.duality == brass::verify::AdCheckStatus::Proven);
     rep.nan_safe = (cert.nan_safe == brass::verify::AdCheckStatus::Proven);
@@ -222,6 +231,9 @@ CompileResult::AdVerifyReport to_report(const brass::verify::AdVerificationCerti
     rep.duality_method = cert.duality_method;
     rep.nan_method = cert.nan_method;
     rep.race_detail = cert.race_detail;
+    rep.smt2_duality = cert.smt2_duality;
+    rep.domain_lo = vopts.input_lo;
+    rep.domain_hi = vopts.input_hi;
     rep.ok = cert.all_proven() && !cert.has_counterexample();
     if (!cert.counterexamples.empty()) {
         rep.diagnostic = cert.counterexamples[0].property + ": " + cert.counterexamples[0].detail;
@@ -268,9 +280,10 @@ CompileResult::MirAdResult CompileResult::compile_mir_vjp(std::string_view fn_na
 
     if (opts.verify_certificate) {
         brass::AdResult jvp = brass::build_jvp(*lowered.mod, *lowered.fn, cfg);
+        const auto vopts = verify_options(opts);
         auto cert = brass::verify::verify_autodiff(
-            *lowered.fn, jvp.ok ? jvp.diff_fn : nullptr, vjp.diff_fn, cfg);
-        out.certificate = to_report(cert);
+            *lowered.fn, jvp.ok ? jvp.diff_fn : nullptr, vjp.diff_fn, cfg, vopts);
+        out.certificate = to_report(cert, vopts);
     }
 
     // Compile SPIR-V when target is a GPU kernel (void return with pointers).
@@ -405,9 +418,10 @@ CompileResult::AdVerifyReport CompileResult::verify_ad(std::string_view fn_name,
         return rep;
     }
 
+    const auto vopts = verify_options(opts);
     auto cert = brass::verify::verify_autodiff(
-        *lowered.fn, jvp.ok ? jvp.diff_fn : nullptr, vjp.diff_fn, cfg);
-    return to_report(cert);
+        *lowered.fn, jvp.ok ? jvp.diff_fn : nullptr, vjp.diff_fn, cfg, vopts);
+    return to_report(cert, vopts);
 }
 
 CompileResult CompileResult::compile_fused(std::string_view fn_name, const FusedKernelSpec& spec) const {

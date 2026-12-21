@@ -337,6 +337,16 @@ Value js_moduleVerifyAd(Value self, std::span<const Value> args) {
     if (args.size() >= 2 && ev::isObject(args[1])) {
         Value cs = ev::getProperty(args[1], "checkpointSlots");
         if (ev::isNumber(cs)) vjpOpts.checkpoint_slots = static_cast<uint32_t>(std::max(0.0, ev::toDouble(cs)));
+        Value lo = ev::getProperty(args[1], "domainMin");
+        Value hi = ev::getProperty(args[1], "domainMax");
+        if (ev::isNumber(lo)) vjpOpts.verify_domain_lo = ev::toDouble(lo);
+        if (ev::isNumber(hi)) vjpOpts.verify_domain_hi = ev::toDouble(hi);
+        if (!std::isfinite(vjpOpts.verify_domain_lo) || !std::isfinite(vjpOpts.verify_domain_hi) ||
+            vjpOpts.verify_domain_lo > vjpOpts.verify_domain_hi) {
+            return ev::throwRangeError("KernelModule.verifyAd: domainMin and domainMax must be finite, domainMin <= domainMax");
+        }
+        Value smt = ev::getProperty(args[1], "emitSmt2");
+        vjpOpts.verify_emit_smt2 = ev::isBool(smt) && ev::toBool(smt);
     }
     CompileResult::AdVerifyReport rep = h->cell->result->verify_ad(fnName, vjpOpts);
     ev::ObjectBuilder out;
@@ -348,6 +358,9 @@ Value js_moduleVerifyAd(Value self, std::span<const Value> args) {
     out.set("dualityMethod", rep.duality_method);
     out.set("nanMethod", rep.nan_method);
     out.set("raceDetail", rep.race_detail);
+    out.set("domainMin", rep.domain_lo);
+    out.set("domainMax", rep.domain_hi);
+    if (vjpOpts.verify_emit_smt2) out.set("smt2", rep.smt2_duality);
     out.set("diagnostic", rep.diagnostic);
     return out.get();
 }
