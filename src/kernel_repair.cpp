@@ -375,12 +375,18 @@ CompileResult::KnobRepairReport CompileResult::repair_knobs(
             }
         }
 
-        // Accumulate worst output-bound violations
-        const size_t beforeOut = outputWitnesses.size();
-        sampleOutputViolations(*rtKernel, opts.prove, opts.output_bounds, outputWitnesses);
-        report.counterexamples_seen += static_cast<uint32_t>(outputWitnesses.size() - beforeOut);
+        // Accumulate worst output-bound violations only once hazards are cleared
+        // (optimizing output bounds across a div-zero/NaN pole fights the hazard gradient).
+        if (hazardsOk) {
+            const size_t beforeOut = outputWitnesses.size();
+            sampleOutputViolations(*rtKernel, opts.prove, opts.output_bounds, outputWitnesses);
+            report.counterexamples_seen += static_cast<uint32_t>(outputWitnesses.size() - beforeOut);
+        }
 
-        // Inner projected-Adam synthesis over all accumulated witnesses
+        // Inner projected-Adam synthesis over accumulated witnesses (lexicographic:
+        // eliminate hazards first, then jointly enforce hazards + output bounds).
+        const bool optimizeOutputs = hazardsOk && !outputWitnesses.empty();
+        const double hazardWeight = optimizeOutputs ? 100.0 : 1.0;
         const size_t P = vars.size();
         std::vector<double> m(P, 0.0), v(P, 0.0);
         const double beta1 = 0.9, beta2 = 0.999, adamEps = 1e-8;
@@ -398,7 +404,7 @@ CompileResult::KnobRepairReport CompileResult::repair_knobs(
             double totalViolation = 0.0;
 
             // 1. Output-bound witnesses (exact Brass AD gradients!)
-            for (const auto& ow : outputWitnesses) {
+            if (optimizeOutputs) for (const auto& ow : outputWitnesses) {
                 std::vector<KernelArg> kargs;
                 if (!buildPointArgs(*rtKernel, ow.inputs, opts.prove, kargs)) continue;
                 const double y = static_cast<double>(rtKernel->eval_f32(kargs));
@@ -462,7 +468,7 @@ CompileResult::KnobRepairReport CompileResult::repair_knobs(
                             const double dir = ((vars[j].hi - saved) >= (saved - vars[j].lo)) ? 1.0 : -1.0;
                             dmdk = dir * std::max(mp - m0, mm - m0) / std::max(eps, 1e-6);
                         }
-                        grad[j] += (-2.0 * deficit) * dmdk;
+                        grad[j] += hazardWeight * (-2.0 * deficit) * dmdk;
                     }
                 }
             }
