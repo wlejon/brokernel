@@ -11,10 +11,12 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -518,7 +520,14 @@ void decorateKernelTargetExtras(ev::ObjectBuilder& b);
 // Kernel.prove / KernelFn.prove: the options in args[0], the report as an object.
 Value proveKernelValue(const CompiledKernel& kernel, std::span<const Value> args);
 Value buildProveReportJs(const KernelProveReport& rep);
-bool parseProveOptionsJs(Value optsVal, KernelProveOptions& opts, const char* fnName);
+// `extraKeys`: what the caller reads from the same object beyond prove's own options.
+bool parseProveOptionsJs(Value optsVal, KernelProveOptions& opts, const char* fnName,
+                         std::initializer_list<std::string_view> extraKeys = {});
+std::vector<std::string> objectKeys(Value obj);
+// Throws a TypeError naming the first key of `opts` that `fnName` does not read and the ones
+// it does. Anything but an object passes.
+void checkOptionKeys(Value opts, std::initializer_list<std::string_view> known, const char* fnName,
+                     std::initializer_list<std::string_view> alsoKnown = {});
 Value js_moduleRepairKnobs(Value self, std::span<const Value> args);
 // Registered and resolved modules of these names take the new sources.
 void updateRegisteredSources(const std::unordered_map<std::string, std::string>& sources);

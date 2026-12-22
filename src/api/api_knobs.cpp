@@ -262,6 +262,8 @@ Value js_moduleVjp(Value self, std::span<const Value> args) {
     }
     const std::string fnName = ev::toUtf8(args[0]);
     ev::Persistent optsObj(args[1]);
+    checkOptionKeys(optsObj.get(), {"stores", "knobs", "gridDim", "maxLoopIters", "subgroupReduceKnobs"},
+                    "KernelModule.vjp");
     CompileResult::VjpOptions vjpOpts;
 
     auto readStrList = [&](const char* prop, std::vector<std::string>& dst) -> bool {
@@ -335,6 +337,7 @@ Value js_moduleVerifyAd(Value self, std::span<const Value> args) {
     const std::string fnName = ev::toUtf8(args[0]);
     CompileResult::VjpOptions vjpOpts;
     if (args.size() >= 2 && ev::isObject(args[1])) {
+        checkOptionKeys(args[1], {"checkpointSlots", "domainMin", "domainMax", "emitSmt2"}, "KernelModule.verifyAd");
         Value cs = ev::getProperty(args[1], "checkpointSlots");
         if (ev::isNumber(cs)) vjpOpts.checkpoint_slots = static_cast<uint32_t>(std::max(0.0, ev::toDouble(cs)));
         Value lo = ev::getProperty(args[1], "domainMin");
@@ -375,6 +378,8 @@ Value js_moduleFuse(Value self, std::span<const Value> args) {
     }
     const std::string fnName = ev::toUtf8(args[0]);
     ev::Persistent optsObj(args[1]);
+    checkOptionKeys(optsObj.get(), {"fusedName", "prologueStore", "prologueOps", "epilogueStore", "epilogueOps"},
+                    "KernelModule.fuse");
     CompileResult::FusedKernelSpec spec;
     Value fnVal = ev::getProperty(optsObj.get(), "fusedName");
     if (ev::isString(fnVal)) spec.fused_name = ev::toUtf8(fnVal);
@@ -404,6 +409,12 @@ Value js_moduleFuse(Value self, std::span<const Value> args) {
     };
     readOps("prologueOps", spec.prologue_ops);
     readOps("epilogueOps", spec.epilogue_ops);
+    if (spec.prologue_store.empty() != spec.prologue_ops.empty() ||
+        spec.epilogue_store.empty() != spec.epilogue_ops.empty() ||
+        (spec.prologue_ops.empty() && spec.epilogue_ops.empty())) {
+        return ev::throwTypeError("KernelModule.fuse: ops go with the store they run on: "
+                                  "prologueStore + prologueOps, epilogueStore + epilogueOps, one pair at least");
+    }
 
     auto fusedRes = compileOff([&] {
         return h->cell->result->compile_fused(fnName, spec);
@@ -562,13 +573,46 @@ Value js_kernelProve(Value self, std::span<const Value> args) {
     return proveKernelValue(*h->kernel, args);
 }
 
-bool parseProveOptionsJs(Value optsVal, KernelProveOptions& opts, const char* fnName) {
+std::vector<std::string> objectKeys(Value obj) {
+    ev::Persistent o(obj);
+    auto object = ev::globalValue("Object");
+    if (!object.found) ev::throwError("no Object global");
+    ev::Persistent keysFn(ev::getProperty(object.value, "keys"));
+    const Value arg = o.get();
+    auto keys = ev::call(keysFn.get(), ev::undefined(), std::span<const Value>(&arg, 1));
+    if (keys.thrown) ev::throwValue(keys.value);
+    ev::Persistent names(keys.value);
+    const uint32_t n = static_cast<uint32_t>(ev::toDouble(ev::getProperty(names.get(), "length")));
+    std::vector<std::string> out;
+    for (uint32_t i = 0; i < n; ++i) out.push_back(ev::toUtf8(ev::getElement(names.get(), i)));
+    return out;
+}
+
+void checkOptionKeys(Value opts, std::initializer_list<std::string_view> known, const char* fnName,
+                     std::initializer_list<std::string_view> alsoKnown) {
+    if (!ev::isObject(opts)) return;
+    for (const std::string& k : objectKeys(opts)) {
+        if (std::find(known.begin(), known.end(), k) != known.end() ||
+            std::find(alsoKnown.begin(), alsoKnown.end(), k) != alsoKnown.end()) continue;
+        std::string msg = std::string(fnName) + ": no option '" + k + "' (it takes";
+        const char* sep = " ";
+        for (const auto& list : {known, alsoKnown}) {
+            for (std::string_view name : list) { msg += sep; msg += name; sep = ", "; }
+        }
+        ev::throwTypeError(msg + ")");
+    }
+}
+
+bool parseProveOptionsJs(Value optsVal, KernelProveOptions& opts, const char* fnName,
+                         std::initializer_list<std::string_view> extraKeys) {
     if (ev::isUndefined(optsVal) || ev::isNull(optsVal)) return true;
     if (!ev::isObject(optsVal)) {
         ev::throwTypeError(std::string(fnName) + ": expects an options object");
         return false;
     }
     ev::Persistent o(optsVal);
+    checkOptionKeys(o.get(), {"floats", "ints", "loaded", "derivative", "gridExtent", "bounds", "unroll",
+                              "budgetMs", "queryMs", "maxBoxes"}, fnName, extraKeys);
     readProveDomain(ev::getProperty(o.get(), "floats"), opts.default_float, "floats");
     readProveDomain(ev::getProperty(o.get(), "ints"), opts.default_int, "ints");
     readProveDomain(ev::getProperty(o.get(), "loaded"), opts.loaded_float, "loaded");
@@ -592,22 +636,7 @@ bool parseProveOptionsJs(Value optsVal, KernelProveOptions& opts, const char* fn
             return false;
         }
         ev::Persistent bp(bounds);
-        auto object = ev::globalValue("Object");
-        if (!object.found) {
-            ev::throwError(std::string(fnName) + ": no Object global");
-            return false;
-        }
-        ev::Persistent keysFn(ev::getProperty(object.value, "keys"));
-        const Value barg = bp.get();
-        auto keys = ev::call(keysFn.get(), ev::undefined(), std::span<const Value>(&barg, 1));
-        if (keys.thrown) {
-            ev::throwValue(keys.value);
-            return false;
-        }
-        ev::Persistent names(keys.value);
-        const uint32_t n = static_cast<uint32_t>(ev::toDouble(ev::getProperty(names.get(), "length")));
-        for (uint32_t i = 0; i < n; ++i) {
-            const std::string k = ev::toUtf8(ev::getElement(names.get(), i));
+        for (const std::string& k : objectKeys(bp.get())) {
             KernelProveDomain d;
             readProveDomain(ev::getProperty(bp.get(), k), d, "bounds['" + k + "']");
             opts.bounds[k] = d;

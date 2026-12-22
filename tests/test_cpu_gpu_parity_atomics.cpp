@@ -409,6 +409,14 @@ void check_wide(const std::vector<uint64_t>& u, const std::vector<int64_t>& s, c
     for (uint32_t i = 0; i < n; ++i) assert(own[i] == wide_key(i) * 2u);
 }
 
+// A GPU without 64-bit buffer atomics (Apple's before the M3) refuses the kernel by name; its
+// CPU half has been checked by then.
+bool lacks_wide_atomics(const ParityReport& rep) {
+    if (rep.ok || rep.ran_gpu || rep.message.find("shaderBufferInt64Atomics") == std::string::npos) return false;
+    std::cout << "[SKIP] the GPU half: " << rep.message << "\n";
+    return true;
+}
+
 void test_wide_atomic_store() {
     const std::string src = std::string(kWideKey) + R"(
         @kernel @grid(1)
@@ -448,6 +456,7 @@ void test_wide_atomic_store() {
     std::vector<int64_t> sgn(kSigned0);
     std::vector<KernelArg> args = {KernelArg::store(acc), KernelArg::store(sgn), KernelArg::store(own)};
     auto rep = k->compare_cpu_gpu(GridShape(W), args, 0.0, 0.0);
+    if (lacks_wide_atomics(rep)) return;
     if (!rep.ok) std::cerr << "k_wide parity failed: " << rep.message << "\n";
     assert(rep.ok && rep.ran_gpu);
     check_wide(acc, sgn, own, W);
@@ -518,6 +527,7 @@ void test_wide_atomic_buffer() {
     copy.assign(N, 0);
     counts[0] = 0;
     auto rep = k->compare_cpu_gpu(GridShape(N, 1, 1), args(), 0.0, 0.0);
+    if (lacks_wide_atomics(rep)) return;
     if (!rep.ok) std::cerr << "k_wide_buf parity failed: " << rep.message << "\n";
     assert(rep.ok && rep.ran_gpu);
     check();

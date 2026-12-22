@@ -77,7 +77,9 @@ Value js_moduleRepairKnobs(Value self, std::span<const Value> args) {
     bool applyLive = true;
     if (ev::isObject(optsVal)) {
         ev::Persistent o(optsVal);
-        if (!parseProveOptionsJs(o.get(), opts.prove, "KernelModule.repairKnobs")) return ev::undefined();
+        if (!parseProveOptionsJs(o.get(), opts.prove, "KernelModule.repairKnobs",
+                                 {"knobs", "knobBounds", "outputBounds", "maxIters", "innerSteps", "lr", "margin",
+                                  "regularization", "requireNoHazards", "apply"})) return ev::undefined();
         if (!readDomainMap(ev::getProperty(o.get(), "knobBounds"), opts.knob_bounds, "knobBounds")) return ev::undefined();
         if (!readDomainMap(ev::getProperty(o.get(), "outputBounds"), opts.output_bounds, "outputBounds")) return ev::undefined();
 
