@@ -55,6 +55,7 @@ target_compile_definitions(test_ad_spirv_diff PRIVATE
 brokernel_add_test(test_fuzzy)
 brokernel_add_test(test_knob_activity)
 brokernel_add_test(test_verify_multitarget)
+brokernel_add_test(test_formal_spirv_proof_bundle)
 brokernel_add_test(test_kernel_prove)
 brokernel_add_test(test_telemetry)
 brokernel_add_test(test_diagnostics)

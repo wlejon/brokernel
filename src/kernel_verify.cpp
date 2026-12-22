@@ -345,6 +345,87 @@ bool CompiledKernel::verify_proof_receipt(std::string* err_out) const {
         *precomputed_sandbox_->proof_receipt, spirv.words, build_gpu_contract(), err_out, false);
 }
 
+bool CompiledKernel::certify_spirv_bundle(
+    brass::verify::GpuCertifiedBundle& out_bundle,
+    std::string* err_out) const {
+    out_bundle = {};
+    if (cpu_only) {
+        if (err_out) *err_out = "kernel '" + name + "' is @cpu (no GPU SPIR-V binary to certify)";
+        return false;
+    }
+    if (uses_f64) {
+        if (err_out) *err_out = "kernel '" + name + "' uses f64 (unsupported on GPU SPIR-V)";
+        return false;
+    }
+    if (stage != Stage::Compute) {
+        if (err_out) *err_out = "kernel '" + name + "' is not a @compute stage";
+        return false;
+    }
+    if (!gpu_portability_ok) {
+        if (err_out) {
+            *err_out = gpu_portability_violations.empty()
+                           ? ("kernel '" + name + "' failed GPU portability checks")
+                           : gpu_portability_violations.front();
+        }
+        return false;
+    }
+    if (spirv.words.empty()) {
+        if (err_out) *err_out = "kernel '" + name + "' has no SPIR-V binary (emit_spirv=false)";
+        return false;
+    }
+    if (spirv.local_size_spec_constants) {
+        if (err_out) {
+            *err_out = "kernel '" + name + "' was compiled with local_size_spec_constants=true; "
+                       "compile with CompileOptions::local_size_spec_constants=false for certified SPIR-V proof bundles";
+        }
+        return false;
+    }
+
+    std::shared_ptr<brass::Module> mir_mod = gpu_mir_module_;
+    std::string mir_entry = gpu_mir_entry_;
+    if (!mir_mod && rebuild_gpu_mir_ && gpu_cache_) {
+        std::lock_guard<std::mutex> lock(gpu_cache_->mu);
+        if (!gpu_cache_->gpu_mir_rebuilt) {
+            std::shared_ptr<brass::Module> built;
+            std::string entry;
+            if (rebuild_gpu_mir_(built, entry) && built) {
+                gpu_cache_->gpu_mir_rebuilt = std::move(built);
+                gpu_cache_->gpu_mir_rebuilt_entry = std::move(entry);
+            }
+        }
+        mir_mod = gpu_cache_->gpu_mir_rebuilt;
+        mir_entry = gpu_cache_->gpu_mir_rebuilt_entry;
+    }
+    const brass::Function* mir_fn = mir_mod ? mir_mod->get_function(mir_entry) : nullptr;
+    if (!mir_fn) {
+        if (err_out) *err_out = "kernel '" + name + "' has no GPU MIR function to certify";
+        return false;
+    }
+
+    const brass::verify::GpuKernelContract contract = build_gpu_contract(mir_fn);
+    const brass::verify::GpuProverOptions opts = build_gpu_prover_options(mir_fn);
+    out_bundle = brass::verify::issue_gpu_mir_spirv_proof_bundle(*mir_fn, spirv.words, contract, opts);
+    if (!out_bundle.proven || !out_bundle.spirv_equiv_proven) {
+        out_bundle.proven = false;
+        out_bundle.spirv_equiv_proven = false;
+        if (err_out) {
+            *err_out = out_bundle.diagnostic.empty()
+                           ? ("failed to certify MIR<->SPIR-V proof bundle for kernel '" + name + "'")
+                           : out_bundle.diagnostic;
+        }
+        return false;
+    }
+
+    std::string recheck_err;
+    if (!brass::verify::verify_gpu_mir_spirv_proof_bundle(*mir_fn, out_bundle, spirv.words, contract, opts, &recheck_err)) {
+        out_bundle.proven = false;
+        out_bundle.spirv_equiv_proven = false;
+        if (err_out) *err_out = "zero-SAT SPIR-V proof bundle recheck failed: " + recheck_err;
+        return false;
+    }
+    return true;
+}
+
 bool CompiledKernel::verify_dispatch_bounds(
     GridShape shape,
     std::span<const KernelArg> args,

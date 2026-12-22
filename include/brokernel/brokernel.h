@@ -354,6 +354,10 @@ public:
     brass::GpuProverOptions build_gpu_prover_options(const brass::Function* mir_fn = nullptr) const;
     bool verify_dispatch_bounds(GridShape shape, std::span<const KernelArg> args, std::string* err = nullptr) const;
     bool verify_proof_receipt(std::string* err_out = nullptr) const;
+    /// Certify this @compute kernel end-to-end: GPU MIR safety & barrier VCs AND
+    /// binary MIR <-> SPIR-V equivalence, then re-verify the resulting bundle
+    /// with ZERO SAT search. Requires fixed workgroup size (`local_size_spec_constants = false`).
+    bool certify_spirv_bundle(brass::verify::GpuCertifiedBundle& out_bundle, std::string* err_out = nullptr) const;
 
     std::shared_ptr<brass::Module> gpu_mir_module_;
     std::string gpu_mir_entry_;

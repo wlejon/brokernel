@@ -3,6 +3,7 @@
 
 #include <brass/mir/module.hpp>
 #include <brass/mir/printer.hpp>
+#include <brass/verify/proof_bundle.hpp>
 
 #include <algorithm>
 #include <filesystem>
@@ -99,6 +100,9 @@ void printUsage(std::ostream& os) {
        << "  --verify                   Verify Compute SPIR-V safety & barrier uniformity\n"
        << "  --spirv-val                Run Khronos spirv-val (--target-env vulkan1.3) on all emitted SPIR-V\n"
        << "  --sandbox                  Harden Compute sandbox & verify proof receipts\n"
+       << "  --emit-proof-bundle=<dir>  Certify Compute MIR + binary SPIR-V equivalence and export a\n"
+       << "                             brass-proof-bundle-v1 LRAT bundle (disables spec-constant local sizes)\n"
+       << "  --require-lrat             With --emit-proof-bundle, reject any ConstantFalse VC\n"
        << "  --no-spirv                 Lex/parse/sema check only (skip SPIR-V & CPU codegen)\n"
        << "  --enable-checks            Compile with runtime check() instrumentation\n"
        << "  --dump-mir                 Print each GPU build's MIR (the function SPIR-V is made from)\n"
@@ -253,17 +257,37 @@ void printProveReport(std::ostream& os, const std::string& file, const std::stri
     }
 }
 
+struct ProofBundleJsonInfo {
+    bool enabled = false;
+    bool ok = true;
+    std::string dir;
+    size_t entries = 0;
+    size_t kernels = 0;
+    std::string error;
+};
+
 void printJsonReport(
     std::ostream& os,
     size_t total_files,
     size_t passed_files,
     size_t failed_files,
-    const std::vector<ModuleCheckOutcome>& outcomes) {
+    const std::vector<ModuleCheckOutcome>& outcomes,
+    const ProofBundleJsonInfo& bundle_info) {
     os << "{\n"
        << "  \"files\": " << total_files << ",\n"
        << "  \"passed\": " << passed_files << ",\n"
-       << "  \"failed\": " << failed_files << ",\n"
-       << "  \"modules\": [\n";
+       << "  \"failed\": " << failed_files << ",\n";
+    if (bundle_info.enabled) {
+        os << "  \"proofBundle\": {\"ok\": " << (bundle_info.ok ? "true" : "false")
+           << ", \"dir\": \"" << jsonEscape(bundle_info.dir) << "\""
+           << ", \"kernels\": " << bundle_info.kernels
+           << ", \"entries\": " << bundle_info.entries;
+        if (!bundle_info.error.empty()) {
+            os << ", \"error\": \"" << jsonEscape(bundle_info.error) << "\"";
+        }
+        os << "},\n";
+    }
+    os << "  \"modules\": [\n";
     for (size_t i = 0; i < outcomes.size(); ++i) {
         const auto& m = outcomes[i];
         os << "    {\n"
@@ -360,6 +384,8 @@ int main(int argc, char** argv) {
     bool profile = false;
     bool prove = false;
     bool each_entry = false;
+    bool require_lrat = false;
+    std::string emit_bundle_dir;
     std::vector<std::string> only_entries;
     brokernel::KernelProveOptions prove_opts;
 
@@ -383,6 +409,31 @@ int main(int argc, char** argv) {
         }
         if (arg == "--sandbox") {
             sandbox = true;
+            continue;
+        }
+        if (arg == "--require-lrat") {
+            require_lrat = true;
+            continue;
+        }
+        if (arg == "--emit-proof-bundle" || arg.rfind("--emit-proof-bundle=", 0) == 0) {
+            std::string val;
+            if (arg.rfind("--emit-proof-bundle=", 0) == 0) {
+                val = std::string(arg.substr(20));
+            } else if (i + 1 < argc && argv[i + 1][0] != '\0' && argv[i + 1][0] != '-') {
+                val = argv[++i];
+            } else {
+                std::cerr << "brokernel-check: --emit-proof-bundle requires a non-empty directory\n";
+                return 1;
+            }
+            if (val.empty()) {
+                std::cerr << "brokernel-check: --emit-proof-bundle requires a non-empty directory\n";
+                return 1;
+            }
+            if (!emit_bundle_dir.empty()) {
+                std::cerr << "brokernel-check: --emit-proof-bundle specified more than once\n";
+                return 1;
+            }
+            emit_bundle_dir = std::move(val);
             continue;
         }
         if (arg == "--no-spirv") {
@@ -508,6 +559,14 @@ int main(int argc, char** argv) {
         printUsage(std::cerr);
         return 1;
     }
+    if (require_lrat && emit_bundle_dir.empty()) {
+        std::cerr << "brokernel-check: --require-lrat requires --emit-proof-bundle=<dir>\n";
+        return 1;
+    }
+    if (!emit_bundle_dir.empty() && no_spirv) {
+        std::cerr << "brokernel-check: --emit-proof-bundle cannot be combined with --no-spirv\n";
+        return 1;
+    }
 
     std::vector<std::filesystem::path> files;
     for (const std::string& raw : inputs) {
@@ -540,8 +599,24 @@ int main(int argc, char** argv) {
     });
     files.erase(std::unique(files.begin(), files.end()), files.end());
 
+    if (!emit_bundle_dir.empty()) {
+        const std::filesystem::path manifest_path = std::filesystem::path(emit_bundle_dir) / "manifest.json";
+        std::error_code rm_ec, ex_ec;
+        std::filesystem::remove(manifest_path, rm_ec);
+        const bool still_exists = std::filesystem::exists(manifest_path, ex_ec);
+        if (rm_ec || ex_ec || still_exists) {
+            std::cerr << "brokernel-check: failed to clear pre-existing manifest.json in '" << emit_bundle_dir << "'\n";
+            return 1;
+        }
+    }
+
     std::vector<ModuleCheckOutcome> outcomes;
     outcomes.reserve(files.size());
+    struct StagedGpuBundle {
+        std::string fn_label;
+        brass::verify::GpuCertifiedBundle bundle;
+    };
+    std::vector<StagedGpuBundle> staged_bundles;
     size_t passed = 0;
     size_t failed = 0;
 
@@ -567,6 +642,9 @@ int main(int argc, char** argv) {
             }
             if (sandbox && !no_spirv) {
                 opts.harden_sandbox = true;
+            }
+            if (!emit_bundle_dir.empty()) {
+                opts.local_size_spec_constants = false;
             }
             opts.profile = profile;
             opts.entry_name = entry;
@@ -725,6 +803,28 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (out.ok && !emit_bundle_dir.empty()) {
+            for (const auto& u : units)
+            for (const auto& k : u.res.kernels) {
+                if (k.stage != brokernel::Stage::Compute || k.cpu_only || k.uses_f64 || k.spirv.words.empty()) continue;
+                brass::verify::GpuCertifiedBundle gbundle;
+                std::string cerr;
+                if (!k.certify_spirv_bundle(gbundle, &cerr)) {
+                    out.ok = false;
+                    const std::string msg = "certify_spirv_bundle failed for kernel '" + k.name + "': " + cerr;
+                    brokernel::Diagnostic diag;
+                    diag.severity = brokernel::Severity::Error;
+                    diag.span.file = out.file;
+                    diag.message = msg;
+                    out.diagnostics.push_back(std::move(diag));
+                    if (!json) std::cerr << out.file << ": " << msg << "\n";
+                } else {
+                    const std::string label = (files.size() > 1) ? (baseName(out.file) + ":" + k.name) : k.name;
+                    staged_bundles.push_back(StagedGpuBundle{label, std::move(gbundle)});
+                }
+            }
+        }
+
         if (out.ok) {
             ++passed;
             if (!json) {
@@ -776,11 +876,64 @@ int main(int argc, char** argv) {
         outcomes.push_back(std::move(out));
     }
 
+    ProofBundleJsonInfo bundle_info;
+    bundle_info.enabled = !emit_bundle_dir.empty();
+    bundle_info.dir = emit_bundle_dir;
+    if (bundle_info.enabled) {
+        if (failed != 0) {
+            bundle_info.ok = false;
+            bundle_info.error = "module check or certification failed";
+        } else if (staged_bundles.empty()) {
+            bundle_info.ok = false;
+            bundle_info.error = "--emit-proof-bundle found no certifiable @compute kernels";
+            if (!json) std::cerr << "brokernel-check: " << bundle_info.error << "\n";
+        } else {
+            std::vector<brass::verify::ProofBundleEntry> entries;
+            std::string berr;
+            bool export_ok = true;
+            for (const auto& sb : staged_bundles) {
+                if (!brass::verify::export_gpu_certified_bundle(
+                        emit_bundle_dir, sb.fn_label, sb.bundle, entries,
+                        /*require_spirv_equiv=*/true, require_lrat, &berr)) {
+                    export_ok = false;
+                    break;
+                }
+            }
+            if (export_ok && !entries.empty()) {
+                export_ok = brass::verify::write_proof_bundle_manifest(emit_bundle_dir, entries, &berr);
+            } else if (export_ok) {
+                export_ok = false;
+                berr = "proof bundle produced zero entries";
+            }
+            if (!export_ok) {
+                const std::filesystem::path dir(emit_bundle_dir);
+                std::error_code rm_ec;
+                for (const auto& e : entries) {
+                    if (!e.cnf_file.empty()) std::filesystem::remove(dir / e.cnf_file, rm_ec);
+                    if (!e.lrat_file.empty()) std::filesystem::remove(dir / e.lrat_file, rm_ec);
+                }
+                std::filesystem::remove(dir / "manifest.json", rm_ec);
+                bundle_info.ok = false;
+                bundle_info.error = berr;
+                if (!json) std::cerr << "brokernel-check: proof bundle export failed: " << berr << "\n";
+            } else {
+                bundle_info.ok = true;
+                bundle_info.entries = entries.size();
+                bundle_info.kernels = staged_bundles.size();
+                if (!json) {
+                    std::cout << "brokernel-check: exported " << entries.size()
+                              << " GPU MIR+SPIR-V VC(s) across " << staged_bundles.size()
+                              << " kernel(s) -> " << emit_bundle_dir << "/manifest.json\n";
+                }
+            }
+        }
+    }
+
     if (json) {
-        printJsonReport(std::cout, files.size(), passed, failed, outcomes);
+        printJsonReport(std::cout, files.size(), passed, failed, outcomes, bundle_info);
     } else {
         std::cout << "brokernel-check: " << files.size() << " file(s), "
                   << passed << " passed, " << failed << " failed\n";
     }
-    return failed == 0 ? 0 : 1;
+    return (failed == 0 && bundle_info.ok) ? 0 : 1;
 }
