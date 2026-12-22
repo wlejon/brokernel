@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -163,6 +164,7 @@ struct CheckedFunction {
     std::string name;                  // Mangled/unique name for generic instantiations
     std::string source_name;           // Original function name in source
     std::string module_name;
+    std::vector<std::string> generic_args; // Of a generic's instance, as source writes them
     bool is_entry_kernel = false;
     bool is_pub = true;
     Stage stage = Stage::Compute;
@@ -214,6 +216,7 @@ struct RuntimeKnobLayout {
 /// Result of semantic analysis on a root module and its transitive imports.
 struct CheckedModule {
     std::string module_name;
+    std::map<std::string, std::string> module_imports; // Each imported module, and what the import that loaded it named
     TypeRegistry types;
     std::unordered_map<std::string, ConstValue> constants;
     std::vector<ConstInfo> exported_constants;

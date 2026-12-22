@@ -846,6 +846,15 @@ const CheckedFunction* SemaContext::instantiate_function(
     cfn.name = mangled;
     cfn.source_name = decl.name;
     cfn.module_name = decl_mod;
+    for (const auto& gp : decl.generic_params) {
+        if (gp.is_const) {
+            auto it = genv.const_params.find(gp.name);
+            cfn.generic_args.push_back(it != genv.const_params.end() ? std::to_string(it->second.int_val) : "0");
+        } else {
+            auto it = genv.type_params.find(gp.name);
+            cfn.generic_args.push_back(it != genv.type_params.end() ? it->second.to_string() : "void");
+        }
+    }
     cfn.is_pub = decl.is_pub;
     cfn.is_entry_kernel = as_entry_kernel || decl.is_entry_kernel();
     if (decl.has_attribute("vertex")) {

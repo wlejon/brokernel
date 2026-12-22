@@ -234,6 +234,7 @@ bool SemaContext::load_and_index_module(
         if (!imported) continue;
 
         std::string target_canon = !imported->module_name.empty() ? imported->module_name : target_key;
+        out->module_imports.emplace(target_canon, target_key);
         std::filesystem::path next_dir = file_dir;
         if (!imported->file_path.empty()) {
             std::filesystem::path p(imported->file_path);

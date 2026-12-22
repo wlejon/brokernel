@@ -49,6 +49,10 @@ std::string store_type_str(const Type& t, const char* qualifier) {
 void VjpBuilder::lower_dynamic_loop(const Stmt* s, Env& env) {
     const int lid = next_loop_id++;
     const std::string lid_s = std::to_string(lid);
+    if (!dynamic_loops) {
+        refuse(s->span, "how often this loop runs is not known when it compiles");
+        return;
+    }
     const uint32_t cap = std::max<uint32_t>(max_loop_iters, 1u);
 
     auto dl = std::make_shared<VjpDynamicLoop>();
@@ -175,11 +179,13 @@ void VjpBuilder::lower_dynamic_loop(const Stmt* s, Env& env) {
     body_b.diff_stores = diff_stores;
     body_b.diff_knobs = diff_knobs;
     body_b.knob_list = knob_list;
+    body_b.param_names = param_names;
     body_b.write_store_cotangents = write_store_cotangents;
     body_b.temp_prefix = "_bt" + lid_s + "_";
     body_b.cond_prefix = "_bc" + lid_s + "_";
     body_b.indent = indent + (env.mask_var.empty() ? "    " : "        ");
     body_b.max_loop_iters = max_loop_iters;
+    body_b.max_nodes = max_nodes;
     body_b.next_loop_id = next_loop_id + 100;
 
     Env body_env;
@@ -223,6 +229,10 @@ void VjpBuilder::lower_dynamic_loop(const Stmt* s, Env& env) {
         body_env.raw_vars.erase(dv.var_name);
     }
 
+    if (!body_b.open_scope(s->body, body_env)) {
+        failed = true;
+        return;
+    }
     for (const auto& bs : s->body) {
         body_b.lower_stmt(bs.get(), body_env, false);
         if (body_b.failed) {
@@ -260,6 +270,11 @@ void VjpBuilder::lower_dynamic_loop(const Stmt* s, Env& env) {
             if (st->compound_op.has_value()) {
                 const char* op_s = (*st->compound_op == BinaryOp::Add) ? "+=" :
                                    (*st->compound_op == BinaryOp::Sub) ? "-=" : "*=";
+                if (*st->compound_op != BinaryOp::Add && *st->compound_op != BinaryOp::Sub &&
+                    *st->compound_op != BinaryOp::Mul) {
+                    refuse(st->span, "a loop steps by '+=', '-=' or '*='");
+                    return;
+                }
                 fwd_updates << ind_loop << lhs_s << " " << op_s << " " << rhs_s << ";\n";
             } else {
                 fwd_updates << ind_loop << lhs_s << " = " << rhs_s << ";\n";
@@ -391,6 +406,8 @@ CompileResult CompileResult::compile_vjp(std::string_view fn_name, const VjpOpti
 
     VjpBuilder builder(*checked, out.diagnostics);
     builder.max_loop_iters = std::max<uint32_t>(opts.max_loop_iters, 1u);
+    builder.dynamic_loops = opts.dynamic_loops;
+    builder.max_nodes = opts.max_nodes;
 
     std::vector<const CheckedParam*> diff_store_order;
     for (const std::string& sp_name : opts.store_params) {
@@ -441,22 +458,26 @@ CompileResult CompileResult::compile_vjp(std::string_view fn_name, const VjpOpti
 
     VjpBuilder::Env root_env;
     for (const auto& p : target->params) {
+        builder.param_names.insert(p.name);
         if (p.role == ParamRole::Scalar || p.role == ParamRole::Vector) {
             root_env.raw_vars[p.name] = p.name;
             root_env.raw_var_types[p.name] = p.type;
         }
     }
-    for (const auto& s : target->body) {
-        builder.lower_stmt(s.get(), root_env, true);
-        if (builder.failed) return out;
-    }
+    std::vector<const Stmt*> body;
+    body.reserve(target->body.size());
+    for (const auto& s : target->body) body.push_back(s.get());
+    const int ret_id = builder.lower_body(body, root_env, true);
+    if (builder.failed) return out;
+    if (scalar_mode) builder.seeds.push_back({"__seed", ret_id, ""});
 
     std::ostringstream bwd;
     builder.emit_backward(bwd, opts.subgroup_reduce_knobs);
 
-    const std::string synth_name = "vjp_" + sanitize_vjp_ident(std::string(fn_name));
+    const std::string synth_name =
+        !opts.kernel_name.empty() ? opts.kernel_name : "vjp_" + sanitize_vjp_ident(std::string(fn_name));
     std::ostringstream synth_src;
-    synth_src << source << "\n";
+    synth_src << source << "\n" << builder.alias_imports(builder.fwd.str() + bwd.str());
     if (target->cpu_only) synth_src << "@cpu ";
     synth_src << "@kernel @grid(" << gdim << ") pub fn " << synth_name << "(";
     bool comma = false;
@@ -475,7 +496,7 @@ CompileResult CompileResult::compile_vjp(std::string_view fn_name, const VjpOpti
             put_param(p.name + ": " + p.type.to_string());
         }
     }
-    if (scalar_mode) {
+    if (scalar_mode && !opts.unit_seed) {
         put_param("__seed: f32");
     }
     for (const CheckedParam* sp : diff_store_order) {
@@ -484,7 +505,9 @@ CompileResult CompileResult::compile_vjp(std::string_view fn_name, const VjpOpti
     if (!builder.knob_list.empty()) {
         put_param("__grad_knobs: rw_store<f32, 1>");
     }
-    synth_src << ") {\n" << builder.fwd.str() << bwd.str() << "}\n";
+    synth_src << ") {\n";
+    if (scalar_mode && opts.unit_seed) synth_src << "    let __seed: f32 = 1.0;\n";
+    synth_src << builder.fwd.str() << bwd.str() << "}\n";
 
     Compiler synth;
     for (const auto& sp : search_paths) synth.add_search_path(sp);

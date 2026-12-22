@@ -17,6 +17,29 @@ using TapeNode = VjpTapeNode;
 using OutputSeed = VjpOutputSeed;
 
 namespace {
+const char* op_token(BinaryOp op) {
+    switch (op) {
+        case BinaryOp::Add: return "+";
+        case BinaryOp::Sub: return "-";
+        case BinaryOp::Mul: return "*";
+        case BinaryOp::Div: return "/";
+        case BinaryOp::Mod: return "%";
+        case BinaryOp::BitAnd: return "&";
+        case BinaryOp::BitOr: return "|";
+        case BinaryOp::BitXor: return "^";
+        case BinaryOp::Shl: return "<<";
+        case BinaryOp::Shr: return ">>";
+        case BinaryOp::Eq: return "==";
+        case BinaryOp::Ne: return "!=";
+        case BinaryOp::Lt: return "<";
+        case BinaryOp::Le: return "<=";
+        case BinaryOp::Gt: return ">";
+        case BinaryOp::Ge: return ">=";
+        case BinaryOp::LogAnd: return "&&";
+        case BinaryOp::LogOr: return "||";
+    }
+    return "+";
+}
 std::string fmt_float(double v, ScalarKind sk) { return vjp_fmt_float(v, sk); }
 std::string zero_literal(const Type& t) { return vjp_zero_literal(t); }
 } // namespace
@@ -57,6 +80,7 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
     // Emit a non-differentiated expression string (for indices, booleans, grid coords, etc.).
     std::string VjpBuilder::emit_raw(const Expr* e, const Env& env) {
         if (!e) return "0";
+        if (e->is_runtime_knob) return knob_name(e);
         switch (e->kind) {
             case Expr::Kind::IntLit:
                 return std::to_string(e->int_val) + (e->resolved_type.scalar == ScalarKind::U32 ? "u" : "");
@@ -84,28 +108,7 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                 return std::string("(") + op + emit_raw(e->lhs.get(), env) + ")";
             }
             case Expr::Kind::Binary: {
-                const char* op = "+";
-                switch (e->binary_op) {
-                    case BinaryOp::Add: op = "+"; break;
-                    case BinaryOp::Sub: op = "-"; break;
-                    case BinaryOp::Mul: op = "*"; break;
-                    case BinaryOp::Div: op = "/"; break;
-                    case BinaryOp::Mod: op = "%"; break;
-                    case BinaryOp::BitAnd: op = "&"; break;
-                    case BinaryOp::BitOr: op = "|"; break;
-                    case BinaryOp::BitXor: op = "^"; break;
-                    case BinaryOp::Shl: op = "<<"; break;
-                    case BinaryOp::Shr: op = ">>"; break;
-                    case BinaryOp::Eq: op = "=="; break;
-                    case BinaryOp::Ne: op = "!="; break;
-                    case BinaryOp::Lt: op = "<"; break;
-                    case BinaryOp::Le: op = "<="; break;
-                    case BinaryOp::Gt: op = ">"; break;
-                    case BinaryOp::Ge: op = ">="; break;
-                    case BinaryOp::LogAnd: op = "&&"; break;
-                    case BinaryOp::LogOr: op = "||"; break;
-                }
-                return "(" + emit_raw(e->lhs.get(), env) + " " + op + " " + emit_raw(e->rhs.get(), env) + ")";
+                return "(" + emit_raw(e->lhs.get(), env) + " " + op_token(e->binary_op) + " " + emit_raw(e->rhs.get(), env) + ")";
             }
             case Expr::Kind::Select:
                 return "(" + emit_raw(e->cond.get(), env) + " ? " + emit_raw(e->lhs.get(), env) + " : " + emit_raw(e->rhs.get(), env) + ")";
@@ -133,7 +136,7 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                 if (e->name == "__splat" && e->args.size() == 1) {
                     return e->resolved_type.to_string() + "(" + emit_raw(e->args[0].get(), env) + ")";
                 }
-                std::string s = e->name + "(";
+                std::string s = callee_name(e) + "(";
                 for (size_t i = 0; i < e->args.size(); ++i) {
                     if (i > 0) s += ", ";
                     s += emit_raw(e->args[i].get(), env);
@@ -141,6 +144,7 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                 return s + ")";
             }
             default:
+                refuse(e->span, "this expression is not supported");
                 return "0";
         }
     }
@@ -187,37 +191,57 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
         for (size_t i = 0; i < callee->params.size() && i < call_e->args.size(); ++i) {
             const auto& cp = callee->params[i];
             const Expr* arg = call_e->args[i].get();
+            if (cp.is_mut_ref) {
+                refuse(arg->span, "'" + callee->source_name + "' writes to its argument '" + cp.name + "'");
+                return -1;
+            }
+            while (cp.is_ref && arg->kind == Expr::Kind::Borrow) arg = arg->lhs.get();
             if (cp.type.is_float()) {
                 int aid = lower_expr(arg, caller_env);
-                if (aid >= 0) sub.diff_vars[cp.name] = aid;
+                sub.diff_vars[cp.name] = splat_if_needed(aid, cp.type, caller_env);
             } else {
                 std::string r = emit_raw(arg, caller_env);
+                if (cp.role != ParamRole::Store && reads_active(arg, caller_env)) {
+                    refuse(arg->span, "a value of type '" + cp.type.to_string() + "' cannot carry a gradient into a function");
+                    return -1;
+                }
                 if (cp.role == ParamRole::Store) {
                     sub.raw_vars[cp.name] = r;
                 } else {
                     std::string tmp = "_vi" + std::to_string(next_inl++);
-                    fwd << indent << "let " << tmp << ": " << cp.type.to_string() << " = " << r << ";\n";
+                    emit_raw_let(tmp, cp.type, arg, caller_env);
                     sub.raw_vars[cp.name] = tmp;
+                    sub.raw_var_types[cp.name] = cp.type;
                     if (auto ci = eval_const_int(arg, caller_env.const_ints)) sub.const_ints[cp.name] = *ci;
                 }
             }
         }
-        int ret_id = -1;
-        for (const auto& s : callee->body) {
-            if (s->kind == Stmt::Kind::Return && s->expr) {
-                ret_id = lower_expr(s->expr.get(), sub);
-                break;
-            }
-            lower_stmt(s.get(), sub, false);
-        }
+        std::vector<const Stmt*> body;
+        body.reserve(callee->body.size());
+        for (const auto& s : callee->body) body.push_back(s.get());
+        const int ret_id = lower_body(body, sub, false);
+        if (ret_id < 0) refuse(call_e->span, "'" + callee->source_name + "' returns nothing on some path");
         return ret_id;
     }
 
+    // Always a node of the tape: once something is refused, a stand-in that nothing is emitted from.
     int VjpBuilder::lower_expr(const Expr* e, Env& env) {
+        const OnBranch mark(*this, env);
+        const int id = lower_node(e, env);
+        if (tape.size() > max_nodes) refuse(e ? e->span : SourceSpan{}, "the function unrolls to too many operations");
+        if (id >= 0) return id;
+        refuse(e ? e->span : SourceSpan{}, "this has no value to follow");
+        TapeNode none;
+        none.type = e && e->resolved_type.is_float() ? e->resolved_type : Type::f32();
+        none.name = "0.0";
+        return push_node(std::move(none));
+    }
+
+    int VjpBuilder::lower_node(const Expr* e, Env& env) {
         if (!e || failed) return -1;
         const Type& t = e->resolved_type;
         if (!t.is_float()) {
-            return emit_const_temp(t, emit_raw(e, env));
+            return emit_raw_temp(t, e, env);
         }
 
         // Check `@knob` reference first
@@ -232,27 +256,26 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                 n.knob_idx = kit->second;
                 n.mask_var = env.mask_var;
                 n.active = true;
-                std::string ref = (e->kind == Expr::Kind::Path) ? emit_raw(e, env) : e->name;
-                fwd << indent << "let " << n.name << ": " << t.to_string() << " = " << ref << ";\n";
+                fwd << indent << "let " << n.name << ": " << t.to_string() << " = " << knob_name(e) << ";\n";
                 return push_node(std::move(n));
             }
-            return emit_const_temp(t, emit_raw(e, env));
+            return emit_raw_temp(t, e, env);
         }
 
         switch (e->kind) {
             case Expr::Kind::FloatLit:
             case Expr::Kind::IntLit:
             case Expr::Kind::BoolLit:
-                return emit_const_temp(t, emit_raw(e, env));
+                return emit_raw_temp(t, e, env);
 
             case Expr::Kind::Ident:
                 if (auto it = env.diff_vars.find(e->name); it != env.diff_vars.end()) {
                     return it->second;
                 }
-                return emit_const_temp(t, emit_raw(e, env));
+                return emit_raw_temp(t, e, env);
 
             case Expr::Kind::Path:
-                return emit_const_temp(t, emit_raw(e, env));
+                return emit_raw_temp(t, e, env);
 
             case Expr::Kind::Index:
             case Expr::Kind::MethodCall: {
@@ -271,7 +294,7 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                         n.active = true;
                         for (const auto& a : e->args) {
                             std::string ctmp = cond_prefix + "_i" + std::to_string(next_id++);
-                            fwd << indent << "let " << ctmp << ": " << a->resolved_type.to_string() << " = " << emit_raw(a.get(), env) << ";\n";
+                            emit_raw_let(ctmp, a->resolved_type, a.get(), env);
                             n.coord_exprs.push_back(ctmp);
                         }
                         std::string idx_list;
@@ -288,7 +311,13 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                         return push_node(std::move(n));
                     }
                 }
-                return emit_const_temp(t, emit_raw(e, env));
+                // (Its coordinates may be: a read moves with them in whole steps.)
+                bool active = reads_active(e->lhs.get(), env);
+                if (e->kind == Expr::Kind::MethodCall && !is_load) {
+                    for (const auto& a : e->args) active = active || reads_active(a.get(), env);
+                }
+                if (active) { refuse(e->span, "a read here has no gradient rule"); return -1; }
+                return emit_raw_temp(t, e, env);
             }
 
             case Expr::Kind::Unary: {
@@ -304,7 +333,7 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                     fwd << indent << "let " << n.name << ": " << t.to_string() << " = -" << tape[static_cast<size_t>(a)].name << ";\n";
                     return push_node(std::move(n));
                 }
-                return emit_const_temp(t, emit_raw(e, env));
+                return emit_raw_temp(t, e, env);
             }
 
             case Expr::Kind::Binary: {
@@ -322,7 +351,9 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                     case BinaryOp::Sub: n.op = TapeNode::Op::Sub; op_s = "-"; break;
                     case BinaryOp::Mul: n.op = TapeNode::Op::Mul; op_s = "*"; break;
                     case BinaryOp::Div: n.op = TapeNode::Op::Div; op_s = "/"; break;
-                    default: return emit_const_temp(t, emit_raw(e, env));
+                    default:
+                        if (n.active) { refuse(e->span, "this operator has no gradient rule"); return -1; }
+                        return emit_raw_temp(t, e, env);
                 }
                 fwd << indent << "let " << n.name << ": " << t.to_string() << " = "
                     << tape[static_cast<size_t>(a)].name << " " << op_s << " " << tape[static_cast<size_t>(b)].name << ";\n";
@@ -330,10 +361,13 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
             }
 
             case Expr::Kind::Select: {
-                std::string c = fresh_cond();
-                fwd << indent << "let " << c << ": bool = " << emit_raw(e->cond.get(), env) << ";\n";
-                int a = splat_if_needed(lower_expr(e->lhs.get(), env), t, env);
-                int b = splat_if_needed(lower_expr(e->rhs.get(), env), t, env);
+                if (auto taken = eval_const_bool(e->cond.get(), env.const_ints)) {
+                    return splat_if_needed(lower_expr(*taken ? e->lhs.get() : e->rhs.get(), env), t, env);
+                }
+                Branches br = open_branches(e->cond.get(), env);
+                const std::string& c = br.cond;
+                int a = splat_if_needed(lower_expr(e->lhs.get(), br.then_env), t, br.then_env);
+                int b = splat_if_needed(lower_expr(e->rhs.get(), br.else_env), t, br.else_env);
                 TapeNode n;
                 n.op = TapeNode::Op::Select;
                 n.type = t;
@@ -360,10 +394,14 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                         << " as " << t.to_string() << ");\n";
                     return push_node(std::move(n));
                 }
-                return emit_const_temp(t, emit_raw(e, env));
+                return emit_raw_temp(t, e, env);
             }
 
             case Expr::Kind::Field: {
+                if (!e->lhs->resolved_type.is_float()) {
+                    if (reads_active(e->lhs.get(), env)) { refuse(e->span, "a struct's field has no gradient rule"); return -1; }
+                    return emit_raw_temp(t, e, env);
+                }
                 int a = lower_expr(e->lhs.get(), env);
                 TapeNode n;
                 n.op = TapeNode::Op::FieldRead;
@@ -417,10 +455,10 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                         fwd << indent << "let " << n.name << ": " << t.to_string() << " = " << fn << "(" << tape[static_cast<size_t>(a)].name << ");\n";
                         return push_node(std::move(n));
                     }
-                    return emit_const_temp(t, emit_raw(e, env));
+                    return emit_raw_temp(t, e, env);
                 }
                 if (fn == "floor" || fn == "ceil" || fn == "round" || fn == "trunc" || fn == "sign" || fn == "step") {
-                    return emit_const_temp(t, emit_raw(e, env));
+                    return emit_raw_temp(t, e, env);
                 }
                 if (fn == "fract" && e->args.size() == 1) {
                     int a = lower_expr(e->args[0].get(), env);
@@ -470,11 +508,11 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                         return -1;
                     }
                 }
-                return emit_const_temp(t, emit_raw(e, env));
+                return emit_raw_temp(t, e, env);
             }
 
             default:
-                return emit_const_temp(t, emit_raw(e, env));
+                return emit_raw_temp(t, e, env);
         }
     }
 
@@ -486,9 +524,12 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
 
     void VjpBuilder::lower_stmt(const Stmt* s, Env& env, bool top_level_kernel) {
         if (!s || failed) return;
+        const OnBranch mark(*this, env);
         switch (s->kind) {
             case Stmt::Kind::Block:
+                if (!open_scope(s->body, env)) break;
                 for (const auto& b : s->body) lower_stmt(b.get(), env, top_level_kernel);
+                close_scope(s->body, env);
                 break;
 
             case Stmt::Kind::Let:
@@ -499,9 +540,13 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                                           : emit_const_temp(vt, zero_literal(vt));
                     env.diff_vars[s->var_name] = id;
                 } else {
+                    if (reads_active(s->init_expr.get(), env)) {
+                        refuse(s->span, "'" + s->var_name + "' of type '" + vt.to_string() + "' cannot carry a gradient");
+                        break;
+                    }
                     std::string tmp = temp_prefix + "l" + std::to_string(next_id++);
-                    std::string init_s = s->init_expr ? emit_raw(s->init_expr.get(), env) : zero_literal(vt);
-                    fwd << indent << "let " << tmp << ": " << vt.to_string() << " = " << init_s << ";\n";
+                    if (s->init_expr) emit_raw_let(tmp, vt, s->init_expr.get(), env);
+                    else fwd << indent << "let " << tmp << ": " << vt.to_string() << " = " << zero_literal(vt) << ";\n";
                     env.raw_vars[s->var_name] = tmp;
                     env.raw_var_types[s->var_name] = vt;
                     if (auto ci = eval_const_int(s->init_expr.get(), env.const_ints)) {
@@ -559,7 +604,7 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                                 case BinaryOp::Sub: n.op = TapeNode::Op::Sub; op_s = "-"; break;
                                 case BinaryOp::Mul: n.op = TapeNode::Op::Mul; op_s = "*"; break;
                                 case BinaryOp::Div: n.op = TapeNode::Op::Div; op_s = "/"; break;
-                                default: break;
+                                default: refuse(s->span, "this operator has no gradient rule"); return;
                             }
                             fwd << indent << "let " << n.name << ": " << vt.to_string() << " = "
                                 << tape[static_cast<size_t>(lhs_id)].name << " " << op_s << " "
@@ -569,14 +614,19 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                             env.diff_vars[vname] = splat_if_needed(rhs_id, vt, env);
                         }
                     } else {
-                        std::string tmp = temp_prefix + "l" + std::to_string(next_id++);
-                        std::string val_s = emit_raw(s->assign_value.get(), env);
-                        if (s->compound_op.has_value()) {
-                            const char* op_s = (*s->compound_op == BinaryOp::Add) ? "+" :
-                                               (*s->compound_op == BinaryOp::Sub) ? "-" : "*";
-                            val_s = "(" + env.raw_vars[vname] + " " + op_s + " " + val_s + ")";
+                        if (reads_active(s->assign_value.get(), env)) {
+                            refuse(s->span, "'" + vname + "' of type '" + vt.to_string() + "' cannot carry a gradient");
+                            break;
                         }
-                        fwd << indent << "let " << tmp << ": " << vt.to_string() << " = " << val_s << ";\n";
+                        std::string tmp = temp_prefix + "l" + std::to_string(next_id++);
+                        std::string val = tmp + "v";
+                        emit_raw_let(val, s->assign_value->resolved_type, s->assign_value.get(), env);
+                        if (s->compound_op.has_value()) {
+                            val = env.raw_vars[vname] + " " + op_token(*s->compound_op) + " " + val;
+                            const bool divides = *s->compound_op == BinaryOp::Div || *s->compound_op == BinaryOp::Mod;
+                            if (divides && !env.mask_var.empty()) val = env.mask_var + " ? (" + val + ") : " + env.raw_vars[vname];
+                        }
+                        fwd << indent << "let " << tmp << ": " << vt.to_string() << " = " << val << ";\n";
                         env.raw_vars[vname] = tmp;
                         env.raw_var_types[vname] = vt;
                         env.const_ints.erase(vname);
@@ -623,7 +673,7 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                                 case BinaryOp::Sub: cn.op = TapeNode::Op::Sub; op_s = "-"; break;
                                 case BinaryOp::Mul: cn.op = TapeNode::Op::Mul; op_s = "*"; break;
                                 case BinaryOp::Div: cn.op = TapeNode::Op::Div; op_s = "/"; break;
-                                default: break;
+                                default: refuse(s->span, "this operator has no gradient rule"); return;
                             }
                             fwd << indent << "let " << cn.name << ": " << lane_t.to_string() << " = "
                                 << tape[static_cast<size_t>(comps[lane])].name << " " << op_s << " "
@@ -655,52 +705,7 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
             }
 
             case Stmt::Kind::If: {
-                // Top-level bounds guard: `if (i >= n) { return; }` or `return 0.0;`
-                if (top_level_kernel && env.mask_var.empty() && is_simple_early_return(s)) {
-                    fwd << indent << "if (" << emit_raw(s->cond.get(), env) << ") { return; }\n";
-                    break;
-                }
-                std::string cond_v = fresh_cond();
-                fwd << indent << "let " << cond_v << ": bool = " << emit_raw(s->cond.get(), env) << ";\n";
-                std::string then_mask = env.mask_var.empty() ? cond_v : fresh_cond();
-                std::string else_mask = fresh_cond();
-                if (!env.mask_var.empty()) {
-                    fwd << indent << "let " << then_mask << ": bool = " << env.mask_var << " && " << cond_v << ";\n";
-                    fwd << indent << "let " << else_mask << ": bool = " << env.mask_var << " && !" << cond_v << ";\n";
-                } else {
-                    fwd << indent << "let " << else_mask << ": bool = !" << cond_v << ";\n";
-                }
-                Env then_env = env;
-                then_env.mask_var = then_mask;
-                for (const auto& b : s->body) lower_stmt(b.get(), then_env, false);
-
-                Env else_env = env;
-                else_env.mask_var = else_mask;
-                for (const auto& b : s->else_body) lower_stmt(b.get(), else_env, false);
-
-                // Phi-merge modified float variables via Select in deterministic name order
-                std::vector<std::string> diff_keys;
-                diff_keys.reserve(env.diff_vars.size());
-                for (const auto& kv : env.diff_vars) diff_keys.push_back(kv.first);
-                std::sort(diff_keys.begin(), diff_keys.end());
-                for (const std::string& vname : diff_keys) {
-                    int& orig_id = env.diff_vars[vname];
-                    int tid = then_env.diff_vars.count(vname) ? then_env.diff_vars[vname] : orig_id;
-                    int eid = else_env.diff_vars.count(vname) ? else_env.diff_vars[vname] : orig_id;
-                    if (tid != orig_id || eid != orig_id) {
-                        const Type& vt = tape[static_cast<size_t>(tid)].type;
-                        TapeNode m;
-                        m.op = TapeNode::Op::Select;
-                        m.type = vt;
-                        m.name = fresh_temp();
-                        m.aux_name = cond_v;
-                        m.args = {tid, eid};
-                        m.active = tape[static_cast<size_t>(tid)].active || tape[static_cast<size_t>(eid)].active;
-                        fwd << indent << "let " << m.name << ": " << vt.to_string() << " = " << cond_v << " ? "
-                            << tape[static_cast<size_t>(tid)].name << " : " << tape[static_cast<size_t>(eid)].name << ";\n";
-                        orig_id = push_node(std::move(m));
-                    }
-                }
+                lower_if(s, env, top_level_kernel);
                 break;
             }
 
@@ -721,10 +726,12 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                         auto saved_ci = env.const_ints.find(s->var_name);
                         bool had_ci = saved_ci != env.const_ints.end();
                         int64_t prev_ci = had_ci ? saved_ci->second : 0;
-                        for (int64_t iv = *lo; iv < end_excl; iv += *step_opt) {
+                        for (int64_t iv = *lo; iv < end_excl && !failed; iv += *step_opt) {
                             env.raw_vars[s->var_name] = std::to_string(iv);
                             env.const_ints[s->var_name] = iv;
+                            if (!open_scope(s->body, env)) break;
                             for (const auto& b : s->body) lower_stmt(b.get(), env, false);
+                            close_scope(s->body, env);
                         }
                         if (had_raw) env.raw_vars[s->var_name] = prev_raw; else env.raw_vars.erase(s->var_name);
                         if (had_ci) env.const_ints[s->var_name] = prev_ci; else env.const_ints.erase(s->var_name);
@@ -736,13 +743,14 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                 break;
             }
 
-            case Stmt::Kind::Return: {
-                if (s->expr && s->expr->resolved_type.is_f32()) {
-                    int rid = lower_expr(s->expr.get(), env);
-                    seeds.push_back({"__seed", rid, env.mask_var});
-                }
+            case Stmt::Kind::Return:
+                refuse(s->span, "a return from inside a loop is not supported"); // (lower_body takes every other)
                 break;
-            }
+
+            case Stmt::Kind::Break:
+            case Stmt::Kind::Continue:
+                refuse(s->span, "'break' and 'continue' are not supported");
+                break;
 
             case Stmt::Kind::Expr: {
                 // Support `out.store(c0, ..., val)` as Mode B output write
@@ -768,6 +776,20 @@ std::optional<int64_t> VjpBuilder::eval_const_int(const Expr* e, const std::unor
                             fwd << indent << "if (" << env.mask_var << ") { " << seed_tmp << " = " << wit->second << "[" << idx_list << "]; }\n";
                         }
                         seeds.push_back({seed_tmp, rhs_id, env.mask_var});
+                        break;
+                    }
+                }
+                // Anything else that writes an output, or a function given one, would go unseen.
+                if (s->expr && s->expr->kind == Expr::Kind::Call && mod.find_function(s->expr->name)) {
+                    refuse(s->span, "a function called for what it writes is not supported");
+                } else if (s->expr) {
+                    std::vector<const Expr*> named = {s->expr->lhs.get()};
+                    for (const auto& a : s->expr->args) named.push_back(a.get());
+                    for (const Expr* a : named) {
+                        while (a && a->kind == Expr::Kind::Borrow) a = a->lhs.get();
+                        if (a && a->kind == Expr::Kind::Ident && write_store_cotangents.count(a->name)) {
+                            refuse(s->span, "'" + a->name + "' is written here in a way with no gradient rule");
+                        }
                     }
                 }
                 break;

@@ -111,6 +111,8 @@ public:
     int next_inl = 0;
     int next_loop_id = 0;
     uint32_t max_loop_iters = 256;
+    bool dynamic_loops = true;
+    size_t max_nodes = 400000;
     bool failed = false;
 
     struct Env {
@@ -132,14 +134,65 @@ public:
         return id;
     }
 
+    /// Marks what is pushed while it lives as made on `env`'s branch, where an inner branch has not.
+    /// Its pullback then runs only when the branch is taken: on the other one a value may have
+    /// overflowed, and a cotangent of 0 times infinity is not 0.
+    struct OnBranch {
+        VjpBuilder& b;
+        std::string mask;
+        size_t from;
+        OnBranch(VjpBuilder& builder, const Env& env) : b(builder), mask(env.mask_var), from(builder.tape.size()) {}
+        OnBranch(const OnBranch&) = delete;
+        OnBranch& operator=(const OnBranch&) = delete;
+        ~OnBranch() {
+            if (mask.empty()) return;
+            for (size_t i = from; i < b.tape.size(); ++i) {
+                if (b.tape[i].mask_var.empty()) b.tape[i].mask_var = mask;
+            }
+        }
+    };
+
     std::optional<int64_t> eval_const_int(const Expr* e, const std::unordered_map<std::string, int64_t>& env);
     std::string emit_raw(const Expr* e, const Env& env);
     int emit_const_temp(const Type& t, const std::string& expr_str);
     int splat_if_needed(int id, const Type& target_t, const Env& env);
     int inline_user_call(const CheckedFunction* callee, const Expr* call_e, Env& caller_env);
     int lower_expr(const Expr* e, Env& env);
+    int lower_node(const Expr* e, Env& env); // lower_expr's, or -1
     bool is_simple_early_return(const Stmt* s);
     void lower_stmt(const Stmt* s, Env& env, bool top_level_kernel);
+
+    // Names as the synthesized source writes them, in whichever module they are (sema_ad_vjp_flow.cpp).
+    std::set<std::string> param_names; // the kernel's own, which hide its module's names
+    std::string module_alias(const std::string& module) const;
+    std::string scoped_name(const std::string& module, const std::string& name, const SourceSpan& span);
+    std::string callee_name(const Expr* call);
+    std::string knob_name(const Expr* e);
+    /// The imports that `code` uses the aliases of.
+    std::string alias_imports(const std::string& code) const;
+    /// `let name = e`; where a branch not taken could read out of range, only when it is taken.
+    void emit_raw_let(const std::string& name, const Type& t, const Expr* e, const Env& env);
+    int emit_raw_temp(const Type& t, const Expr* e, const Env& env);
+
+    // Control flow (sema_ad_vjp_flow.cpp).
+    struct Branches {
+        std::string cond;
+        Env then_env, else_env;
+    };
+    std::unordered_map<std::string, bool> fn_knob_memo;
+    void refuse(const SourceSpan& span, const std::string& what);
+    std::optional<bool> eval_const_bool(const Expr* e, const std::unordered_map<std::string, int64_t>& env);
+    bool fn_reads_diff_knob(const std::string& name);
+    /// Whether `e` depends on what is differentiated.
+    bool reads_active(const Expr* e, const Env& env);
+    bool open_scope(const std::vector<StmtPtr>& body, const Env& env);
+    void close_scope(const std::vector<StmtPtr>& body, Env& env);
+    Branches open_branches(const Expr* cond, const Env& env);
+    int select_node(const std::string& cond, int tid, int eid);
+    void merge_branches(const Branches& br, Env& env, const SourceSpan& span);
+    void lower_if(const Stmt* s, Env& env, bool top_level_kernel);
+    int lower_body(const std::vector<const Stmt*>& stmts, Env& env, bool top_level_kernel);
+
     void lower_dynamic_loop(const Stmt* s, Env& env);
     void emit_backward(std::ostringstream& bwd, bool subgroup_reduce_knobs);
 };

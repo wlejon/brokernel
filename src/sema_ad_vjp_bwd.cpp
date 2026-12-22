@@ -43,9 +43,18 @@ void emit_tape_reverse(const std::vector<VjpTapeNode>& tape,
         }
     };
 
+    std::string branch; // whose `if` is open: a branch's pullbacks run only when it was taken
+    auto on_branch = [&](const std::string& mask) {
+        if (mask == branch) return;
+        if (!branch.empty()) bwd << indent << "}\n";
+        if (!mask.empty()) bwd << indent << "if (" << mask << ") {\n";
+        branch = mask;
+    };
+
     for (int idx = static_cast<int>(tape.size()) - 1; idx >= 0; --idx) {
         const VjpTapeNode& n = tape[static_cast<size_t>(idx)];
         if (!n.active) continue;
+        on_branch(n.op == VjpTapeNode::Op::DynamicLoop ? "" : n.mask_var); // (a loop has its own guard)
         const std::string g = adj_prefix + std::to_string(idx);
         const std::string y = n.name;
 
@@ -154,24 +163,13 @@ void emit_tape_reverse(const std::vector<VjpTapeNode>& tape,
                     if (c > 0) coords += ", ";
                     coords += n.coord_exprs[c];
                 }
-                if (n.mask_var.empty()) {
-                    bwd << indent << "if (" << g << " != 0.0) { _d_" << n.aux_name
-                        << ".atomic_add(" << coords << ", " << g << "); }\n";
-                } else {
-                    bwd << indent << "if (" << n.mask_var << " && " << g << " != 0.0) { _d_" << n.aux_name
-                        << ".atomic_add(" << coords << ", " << g << "); }\n";
-                }
+                bwd << indent << "if (" << g << " != 0.0) { _d_" << n.aux_name
+                    << ".atomic_add(" << coords << ", " << g << "); }\n";
                 break;
             }
 
             case VjpTapeNode::Op::KnobRead:
-                if (n.knob_idx >= 0) {
-                    if (n.mask_var.empty()) {
-                        bwd << indent << "_ak_" << n.knob_idx << " += " << g << ";\n";
-                    } else {
-                        bwd << indent << "if (" << n.mask_var << ") { _ak_" << n.knob_idx << " += " << g << "; }\n";
-                    }
-                }
+                if (n.knob_idx >= 0) bwd << indent << "_ak_" << n.knob_idx << " += " << g << ";\n";
                 break;
 
             case VjpTapeNode::Op::UnaryNeg:
@@ -345,6 +343,7 @@ void emit_tape_reverse(const std::vector<VjpTapeNode>& tape,
             }
         }
     }
+    on_branch("");
 }
 
 } // namespace

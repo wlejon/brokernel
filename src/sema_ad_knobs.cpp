@@ -438,6 +438,26 @@ CompileResult CompileResult::compile_knob_grid_grads(
     const std::string safe_fn = detail::sanitize_ident(std::string(fn_name));
     const std::string synth_name = "grad_grid_" + safe_fn;
 
+    // A forward pass is a copy of the function for each value of a knob, so from three on one
+    // reverse sweep is less code. It is taken only where it is exact: what it refuses goes forward.
+    uint32_t slots = 0;
+    for (const ConstInfo* ki : knob_infos) slots += ki->type.is_scalar() ? 1 : ki->type.dimension;
+    const bool only_reads = std::all_of(target_fn->params.begin(), target_fn->params.end(), [](const CheckedParam& p) {
+        return p.role != ParamRole::Store || p.access == AccessMode::Read;
+    });
+    if (slots >= 3 && only_reads) {
+        VjpOptions vo;
+        vo.knob_names = knob_names;
+        vo.grid_dim = grid_dim;
+        vo.dynamic_loops = false;
+        vo.max_nodes = 100000;
+        vo.kernel_name = synth_name;
+        vo.unit_seed = true;
+        vo.subgroup_reduce_knobs = false;
+        CompileResult swept = compile_vjp(fn_name, vo);
+        if (swept.ok) return swept;
+    }
+
     std::string augmented = source;
     augmented += "\n";
     if (target_fn->cpu_only) augmented += "@cpu ";

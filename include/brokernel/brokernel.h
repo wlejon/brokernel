@@ -795,6 +795,8 @@ struct CompileResult {
     /// Compiles a `@kernel @grid(D)` loss-gradient reduction kernel accumulating
     /// `d(fn_name)/d(knob)` over all grid cells into `rw_store<f32, 1>` via `atomic_add`,
     /// with `runtime_knobs = true` so iterative optimization needs zero recompilation.
+    /// One reverse sweep (`compile_vjp`) for three knob values or more; one forward pass a value
+    /// for fewer, or where the function has a shape the sweep refuses.
     CompileResult compile_knob_grid_grads(
         std::string_view fn_name,
         const std::vector<std::string>& knob_names,
@@ -806,6 +808,10 @@ struct CompileResult {
         std::vector<std::string> knob_names;   // optional `@knob` constants to accumulate simultaneously
         uint32_t grid_dim = 0;                 // 0 = infer from target's `grid<D>` param (default 1)
         uint32_t max_loop_iters = 256;         // per-iteration checkpoint capacity for dynamic while/for loops
+        bool dynamic_loops = true;             // false: refuse a loop that would need max_loop_iters
+        uint32_t max_nodes = 400000;           // refuse a function that unrolls to more operations than this
+        std::string kernel_name;               // the kernel's name; empty: `vjp_<fn>`
+        bool unit_seed = false;                // an f32 function's seed is 1, not a `__seed` parameter
         uint32_t checkpoint_slots = 0;         // >0 enables Brass MIR Revolve binomial checkpointing
         uint32_t checkpoint_segment_len = 16;  // Revolve local replay segment length
         bool subgroup_reduce_knobs = true;     // reduce @knob grads per subgroup before global atomic_add
