@@ -662,9 +662,12 @@ static void test_descriptor_image_and_vector_certification_and_mutations() {
     std::printf("PASS test_descriptor_image_and_vector_certification_and_mutations\n");
 }
 
+#include "test_formal_spirv_desc_atomics.h"
+
 int main() {
     test_certified_bk_kernels_and_bundle_export();
     test_negative_rejections();
     test_descriptor_image_and_vector_certification_and_mutations();
+    test_descriptor_atomics_and_sample_lod_certification_and_mutations();
     return 0;
 }
