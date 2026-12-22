@@ -373,7 +373,34 @@ static void test_select_comparisons_bool_casts_and_u32_f32_casts() {
     assert(std::abs(out[1 * 4 + 1] - 9.0f) < 1e-6f);
 }
 
+static void test_duplicate_declarations() {
+    // Two functions of one name are an error, whatever their parameters: calls
+    // would otherwise all go to the first.
+    {
+        const char* src = R"(
+            fn slope(p: vec2<f32>) -> f32 { return p.x; }
+            fn slope(t: f32) -> f32 { return t * 2.0; }
+            @kernel fn k(x: f32) -> f32 { return slope(x); }
+        )";
+        auto res = compile_source(src, "twice.bk");
+        assert(!res.ok);
+        assert(res.error_message().find("duplicate function 'slope'") != std::string::npos);
+        assert(res.error_message().find("on line 2") != std::string::npos);
+    }
+    {
+        const char* src = R"(
+            const K: f32 = 1.0;
+            const K: f32 = 2.0;
+            @kernel fn k(x: f32) -> f32 { return x * K; }
+        )";
+        auto res = compile_source(src, "twice_const.bk");
+        assert(!res.ok);
+        assert(res.error_message().find("duplicate constant 'K'") != std::string::npos);
+    }
+}
+
 int main() {
+    test_duplicate_declarations();
     test_f64_precision_discipline();
     test_stencil_validation();
     test_store_access_modes_and_mutability();

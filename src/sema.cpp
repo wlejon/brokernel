@@ -175,22 +175,35 @@ bool SemaContext::load_and_index_module(
     ModuleScope scope;
     scope.name = canonical_name;
     scope.ast = &ast;
-    scope.fn_by_name.reserve(ast.functions.size());
-    for (const auto& fn : ast.functions) scope.fn_by_name.emplace(fn.name, &fn);
-    scope.struct_by_name.reserve(ast.structs.size());
-    for (const auto& st : ast.structs) scope.struct_by_name.emplace(st.name, &st);
-    scope.enum_by_name.reserve(ast.enums.size());
-    for (const auto& ed : ast.enums) scope.enum_by_name.emplace(ed.name, &ed);
-    scope.newtype_by_name.reserve(ast.newtypes.size());
-    for (const auto& nt : ast.newtypes) scope.newtype_by_name.emplace(nt.name, &nt);
-    scope.const_by_name.reserve(ast.consts.size());
+    // A name says one thing in a module: there are no overloads, so a second
+    // declaration of it could only be ignored, and every call would silently
+    // go to the first.
+    bool unique = true;
+    const auto index = [&](auto& by_name, const auto& decls, const char* kind) {
+        by_name.reserve(decls.size());
+        for (const auto& d : decls) {
+            const auto [first, added] = by_name.emplace(d.name, &d);
+            if (added) continue;
+            unique = false;
+            diags.error(d.span, std::string("duplicate ") + kind + " '" + d.name + "' in module '" +
+                                    canonical_name + "': it is already declared on line " +
+                                    std::to_string(first->second->span.start.line));
+        }
+    };
+    index(scope.fn_by_name, ast.functions, "function");
+    index(scope.struct_by_name, ast.structs, "struct");
+    index(scope.enum_by_name, ast.enums, "enum");
+    index(scope.newtype_by_name, ast.newtypes, "type");
+    index(scope.const_by_name, ast.consts, "constant");
+    index(scope.binding_by_name, ast.bindings, "binding");
     for (const auto& c : ast.consts) {
-        scope.const_by_name.emplace(c.name, &c);
         if (c.is_knob) scope.has_transitive_knob = true;
     }
-    scope.binding_by_name.reserve(ast.bindings.size());
-    for (const auto& r : ast.bindings) scope.binding_by_name.emplace(r.name, &r);
     modules.emplace(canonical_name, std::move(scope));
+    if (!unique) {
+        active_import_stack.pop_back();
+        return false;
+    }
 
     // Process imports first
     for (const auto& imp : ast.imports) {
