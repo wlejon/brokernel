@@ -168,7 +168,11 @@ brass::verify::GpuKernelContract CompiledKernel::build_gpu_contract(const brass:
 }
 
 brass::GpuProverOptions CompiledKernel::build_gpu_prover_options(const brass::Function* mir_fn) const {
-    return build_gpu_contract(mir_fn).to_prover_options(/*loop_unroll_bound=*/4, /*max_sat_conflicts=*/4000);
+    brass::GpuProverOptions opts =
+        build_gpu_contract(mir_fn).to_prover_options(/*loop_unroll_bound=*/4, /*max_sat_conflicts=*/25000);
+    const size_t nblocks = mir_fn ? mir_fn->blocks().size() : 0u;
+    opts.max_paths = std::clamp<uint32_t>(static_cast<uint32_t>(nblocks * 16u), 256u, 4096u);
+    return opts;
 }
 
 KernelVerifyReport CompiledKernel::verify() const {
