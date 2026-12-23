@@ -219,7 +219,7 @@ static void test_negative_rejections() {
     CHECK(!cpu_k->certify_spirv_bundle(bundle, &err));
     CHECK(err.find("@cpu") != std::string::npos);
 
-    // 5. Non-compute (@vertex) stage must be rejected.
+    // 5. Graphics (@vertex) stage certifies under its Vertex contract, and rejects cross-stage Compute contract.
     const char* vert_src = R"(
         @vertex fn vs_main(vid: i32) -> vec4 {
             return vec4(0.0, 0.0, 0.0, 1.0);
@@ -228,10 +228,20 @@ static void test_negative_rejections() {
     auto vert_res = compile_source(vert_src, "vs_only.bk", opts);
     CHECK(vert_res.ok);
     const CompiledKernel* vert_k = vert_res.find_kernel("vs_main");
-    CHECK(vert_k != nullptr);
+    CHECK(vert_k != nullptr && vert_k->stage == Stage::Vertex);
     err.clear();
-    CHECK(!vert_k->certify_spirv_bundle(bundle, &err));
-    CHECK(err.find("@compute") != std::string::npos);
+    CHECK(vert_k->certify_spirv_bundle(bundle, &err));
+    CHECK(bundle.proven && bundle.spirv_equiv_proven);
+    {
+        const brass::Function* vfn = vert_k->gpu_mir_module_->get_function(vert_k->gpu_mir_entry_);
+        CHECK(vfn != nullptr);
+        auto bad_contract = vert_k->build_gpu_contract(vfn);
+        bad_contract.stage = brass::verify::GpuShaderStage::Compute;
+        const auto vpopts = vert_k->build_gpu_prover_options(vfn);
+        auto bad_b = brass::verify::issue_gpu_mir_spirv_proof_bundle(*vfn, vert_k->spirv.words, bad_contract, vpopts);
+        CHECK(!bad_b.proven && !bad_b.spirv_equiv_proven);
+        CHECK(bad_b.diagnostic.find("ExecutionModel") != std::string::npos);
+    }
 
     // 6. Unconditional require_lrat=true rejection + digest/receipt forgery checks on export_gpu_certified_bundle.
     auto ok_res = compile_source(ok_src, "ok_copy.bk", opts);
@@ -665,6 +675,7 @@ static void test_descriptor_image_and_vector_certification_and_mutations() {
 #include "test_formal_spirv_desc_atomics.h"
 #include "test_formal_spirv_shared_atomics.h"
 #include "test_formal_spirv_alloca_and_rayquery.h"
+#include "test_formal_spirv_graphics.h"
 
 int main() {
     test_certified_bk_kernels_and_bundle_export();
@@ -673,5 +684,6 @@ int main() {
     test_descriptor_atomics_and_sample_lod_certification_and_mutations();
     test_shared_atomics_scan_loops_and_mutations();
     test_alloca_and_ray_query_certification_and_mutations();
+    test_graphics_vertex_and_fragment_certification_and_mutations();
     return 0;
 }

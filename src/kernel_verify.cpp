@@ -85,9 +85,22 @@ void populate_from_static_audit(const brass::spirv::Module& spv_mod, KernelVerif
 
 brass::verify::GpuKernelContract CompiledKernel::build_gpu_contract(const brass::Function* mir_fn) const {
     brass::verify::GpuKernelContract contract;
-    contract.local_size_x = std::max(1u, local_size[0]);
-    contract.local_size_y = std::max(1u, local_size[1]);
-    contract.local_size_z = std::max(1u, local_size[2]);
+    if (stage == Stage::Vertex) {
+        contract.stage = brass::verify::GpuShaderStage::Vertex;
+        contract.local_size_x = 1;
+        contract.local_size_y = 1;
+        contract.local_size_z = 1;
+    } else if (stage == Stage::Fragment) {
+        contract.stage = brass::verify::GpuShaderStage::Fragment;
+        contract.local_size_x = 1;
+        contract.local_size_y = 1;
+        contract.local_size_z = 1;
+    } else {
+        contract.stage = brass::verify::GpuShaderStage::Compute;
+        contract.local_size_x = std::max(1u, local_size[0]);
+        contract.local_size_y = std::max(1u, local_size[1]);
+        contract.local_size_z = std::max(1u, local_size[2]);
+    }
 
     uint32_t max_store_mir_end = 0;
     for (const auto& p : params) {
@@ -361,8 +374,8 @@ bool CompiledKernel::certify_spirv_bundle(
         if (err_out) *err_out = "kernel '" + name + "' uses f64 (unsupported on GPU SPIR-V)";
         return false;
     }
-    if (stage != Stage::Compute) {
-        if (err_out) *err_out = "kernel '" + name + "' is not a @compute stage";
+    if (stage != Stage::Compute && stage != Stage::Vertex && stage != Stage::Fragment) {
+        if (err_out) *err_out = "kernel '" + name + "' has unsupported shader stage for SPIR-V certification";
         return false;
     }
     if (!gpu_portability_ok) {
@@ -377,7 +390,7 @@ bool CompiledKernel::certify_spirv_bundle(
         if (err_out) *err_out = "kernel '" + name + "' has no SPIR-V binary (emit_spirv=false)";
         return false;
     }
-    if (spirv.local_size_spec_constants) {
+    if (stage == Stage::Compute && spirv.local_size_spec_constants) {
         if (err_out) {
             *err_out = "kernel '" + name + "' was compiled with local_size_spec_constants=true; "
                        "compile with CompileOptions::local_size_spec_constants=false for certified SPIR-V proof bundles";

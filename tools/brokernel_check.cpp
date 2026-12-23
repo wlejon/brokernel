@@ -100,8 +100,8 @@ void printUsage(std::ostream& os) {
        << "  --verify                   Verify Compute SPIR-V safety & barrier uniformity\n"
        << "  --spirv-val                Run Khronos spirv-val (--target-env vulkan1.3) on all emitted SPIR-V\n"
        << "  --sandbox                  Harden Compute sandbox & verify proof receipts\n"
-       << "  --emit-proof-bundle=<dir>  Certify Compute MIR + binary SPIR-V equivalence and export a\n"
-       << "                             brass-proof-bundle-v1 LRAT bundle (disables spec-constant local sizes)\n"
+       << "  --emit-proof-bundle=<dir>  Certify Compute/Vertex/Fragment MIR + binary SPIR-V equivalence and export\n"
+       << "                             a brass-proof-bundle-v1 LRAT bundle (disables spec-constant local sizes)\n"
        << "  --require-lrat             With --emit-proof-bundle, reject any ConstantFalse VC\n"
        << "  --no-spirv                 Lex/parse/sema check only (skip SPIR-V & CPU codegen)\n"
        << "  --enable-checks            Compile with runtime check() instrumentation\n"
@@ -806,7 +806,10 @@ int main(int argc, char** argv) {
         if (out.ok && !emit_bundle_dir.empty()) {
             for (const auto& u : units)
             for (const auto& k : u.res.kernels) {
-                if (k.stage != brokernel::Stage::Compute || k.cpu_only || k.uses_f64 || k.spirv.words.empty()) continue;
+                if ((k.stage != brokernel::Stage::Compute &&
+                     k.stage != brokernel::Stage::Vertex &&
+                     k.stage != brokernel::Stage::Fragment) ||
+                    k.cpu_only || k.uses_f64 || k.spirv.words.empty()) continue;
                 brass::verify::GpuCertifiedBundle gbundle;
                 std::string cerr;
                 if (!k.certify_spirv_bundle(gbundle, &cerr)) {
@@ -885,7 +888,7 @@ int main(int argc, char** argv) {
             bundle_info.error = "module check or certification failed";
         } else if (staged_bundles.empty()) {
             bundle_info.ok = false;
-            bundle_info.error = "--emit-proof-bundle found no certifiable @compute kernels";
+            bundle_info.error = "--emit-proof-bundle found no certifiable @compute/@vertex/@fragment kernels";
             if (!json) std::cerr << "brokernel-check: " << bundle_info.error << "\n";
         } else {
             std::vector<brass::verify::ProofBundleEntry> entries;
