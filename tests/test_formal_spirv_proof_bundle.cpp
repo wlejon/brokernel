@@ -3,6 +3,7 @@
 
 #include "brokernel/brokernel.h"
 
+#include <brass/verify/counterexample_line.hpp>
 #include <brass/verify/proof_bundle.hpp>
 
 #include <cstdio>
@@ -19,7 +20,9 @@ using namespace brokernel;
     do {                                                                                           \
         if (!(cond)) {                                                                             \
             std::fprintf(stderr, "CHECK FAILED (%s:%d): %s\n", __FILE__, __LINE__, #cond);         \
-            std::abort();                                                                          \
+            brass::verify::print_counterexample_line(                                              \
+                {"check-failure", #cond, __func__, __FILE__, __LINE__});                           \
+            std::abort();                                                                         \
         }                                                                                          \
     } while (0)
 
