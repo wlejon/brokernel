@@ -694,10 +694,38 @@ bool exportKernelAsBronzeNative(const CompiledKernel& k, std::string_view jsPath
         spec.epochPtr = &reloadEpochCounter();
         spec.expectedEpoch = currentReloadEpoch();
         spec.maxInlinedInsts = 8192;
-        return ev::registerNativeMir(jsPath, raw, sig, spec, err);
+        return registerExport(jsPath, raw, sig, &spec, err);
     }
 
-    return ev::registerNative(jsPath, raw, sig, err);
+    return registerExport(jsPath, raw, sig, nullptr, err);
+}
+
+bool registerExport(std::string_view jsPath, void* fn, const ev::NativeSignature& sig,
+                    const ev::NativeMirSpec* mir, std::string* err) {
+    if (mir ? !ev::registerNativeMir(jsPath, fn, sig, *mir, err) : !ev::registerNative(jsPath, fn, sig, err)) {
+        return false;
+    }
+    const size_t dot = jsPath.rfind('.');
+    const ev::GlobalValue compile = ev::globalValue("Function");
+    if (dot == std::string_view::npos || !compile.found || !ev::isFunction(compile.value)) return true;
+    const std::string path(jsPath);
+    const std::string last = path.substr(dot + 1);
+    std::string args;
+    for (size_t i = 0; i < sig.paramTypes.size(); ++i) args += (i ? ", a" : "a") + std::to_string(i);
+    // The registration is a name to the compiler alone, which knows it where it
+    // is written out. The function is what every other way to it finds, and
+    // calls it by that name.
+    ev::Persistent maker(compile.value);
+    ev::Persistent text(ev::fromUtf8(
+        "'use strict'; let at = globalThis; for (const n of '" + path.substr(0, dot) + "'.split('.')) at = at?.[n];"
+        " if (at && !('" + last + "' in at)) Object.defineProperty(at, '" + last + "', { configurable: true,"
+        " writable: true, value: (" + args + ") => " + path + "(" + args + ") });"));
+    const Value source[1] = {text.get()};
+    const auto made = ev::call(maker.get(), ev::undefined(), std::span<const Value>(source, 1));
+    if (made.thrown || !ev::isFunction(made.value)) return true;
+    ev::Persistent put(made.value);
+    (void)ev::call(put.get(), ev::undefined(), {});
+    return true;
 }
 
 Value js_kernelExportNative(Value self, std::span<const Value> args) {

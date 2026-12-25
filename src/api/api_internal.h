@@ -4,6 +4,7 @@
 
 #include "brokernel/brokernel.h"
 #include "embed/embed_host_class.h"
+#include "embed/embed_native.h"
 #include "embed/embed_object_builder.h"
 #include "embed/embed_typed_array.h"
 
@@ -479,6 +480,10 @@ double evalFastPlanToDouble(const FastEvalPlan& plan, const CompiledKernel& k, u
 const void* fastEmptyStorePtr() noexcept;
 Value js_kernelExportNative(Value self, std::span<const Value> args);
 bool exportKernelAsBronzeNative(const CompiledKernel& k, std::string_view jsPath, std::string* err);
+// Registers `fn` as the native `jsPath`, and puts a function of that name on
+// the object the path leads to, where there is one without it.
+bool registerExport(std::string_view jsPath, void* fn, const ev::NativeSignature& sig,
+                    const ev::NativeMirSpec* mir, std::string* err);
 
 bool structViewFieldMeta(Value self, std::string_view fieldName, uint32_t& outStride,
                          uint32_t& outOffset, ScalarKind& outScalar, std::string* err);

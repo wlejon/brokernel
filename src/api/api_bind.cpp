@@ -604,7 +604,7 @@ Value js_structViewExportFieldNative(Value self, std::span<const Value> args) {
     spec.expectedEpoch = currentReloadEpoch();
     spec.maxInlinedInsts = 512;
 
-    if (!ev::registerNativeMir(jsPath, raw, sig, spec, &err)) {
+    if (!registerExport(jsPath, raw, sig, &spec, &err)) {
         return ev::throwError("StructView.exportFieldNative: " + err);
     }
     return ev::undefined();
