@@ -50,7 +50,7 @@ bool pack_knob_value(const ConstValue& input, const RuntimeKnobInfo& info, const
         double fval = src.type.is_float_scalar() ? src.float_val
                     : src.type.is_bool() ? (src.bool_val ? 1.0 : 0.0)
                                          : static_cast<double>(src.int_val);
-        int64_t ival = src.type.is_float_scalar() ? static_cast<int64_t>(src.float_val)
+        int64_t ival = src.type.is_float_scalar() ? ConstValue::whole(src.float_val)
                      : src.type.is_bool() ? (src.bool_val ? 1 : 0)
                                           : src.int_val;
         if (sk == ScalarKind::F32) {

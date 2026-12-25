@@ -23,7 +23,7 @@ static ConstValue convert_const_scalar(const ConstValue& cv, ScalarKind sk) {
         out.int_val = b ? 1 : 0;
         out.float_val = b ? 1.0 : 0.0;
     } else {
-        int64_t iv = cv.type.is_float_scalar() ? static_cast<int64_t>(cv.float_val) : cv.int_val;
+        int64_t iv = cv.type.is_float_scalar() ? ConstValue::whole(cv.float_val) : cv.int_val;
         if (sk == ScalarKind::I32) iv = static_cast<int32_t>(iv);
         else if (sk == ScalarKind::U32) iv = static_cast<uint32_t>(iv);
         out.int_val = iv;
@@ -272,7 +272,7 @@ std::optional<ConstValue> SemaContext::eval_const_expr(
             ConstValue cv;
             cv.type = (e->literal_suffix != ScalarKind::Void) ? Type::scalar_type(e->literal_suffix) : Type::f32();
             cv.float_val = e->float_val;
-            cv.int_val = static_cast<int64_t>(e->float_val);
+            cv.int_val = ConstValue::whole(e->float_val);
             cv.bool_val = (e->float_val != 0.0);
             return cv;
         }

@@ -91,6 +91,10 @@ struct ConstValue {
     bool bool_val = false;
     std::vector<ConstValue> elements = {};
 
+    /// A float as a whole number; one that no int64 holds (an infinity, a NaN) as the lowest, as x86 has it.
+    static int64_t whole(double v) {
+        return v >= -0x1p63 && v < 0x1p63 ? static_cast<int64_t>(v) : INT64_MIN;
+    }
     static ConstValue from_f32(float v) {
         ConstValue c;
         c.type = Type::f32();
