@@ -688,5 +688,6 @@ int main() {
     test_shared_atomics_scan_loops_and_mutations();
     test_alloca_and_ray_query_certification_and_mutations();
     test_graphics_vertex_and_fragment_certification_and_mutations();
+    test_graphics_merges_after_early_return();
     return 0;
 }

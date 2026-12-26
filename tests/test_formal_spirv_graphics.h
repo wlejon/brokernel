@@ -457,3 +457,82 @@ struct GfxPush {
 
     std::printf("PASS test_graphics_vertex_and_fragment_certification_and_mutations\n");
 }
+
+// A star behind a planet: a return under two tests, then a merge of three ways,
+// whose values go through a hash. That the hash's arguments are the same in the
+// MIR and in the SPIR-V takes the solver more than a few hundred conflicts.
+static void test_graphics_merges_after_early_return() {
+    const std::string src = R"bk(
+struct P { params: vec4<f32>, }
+fn h21(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123);
+}
+struct FaceGrid { uv: vec2<f32>, salt: f32, }
+fn face_grid(d: vec3<f32>, grid: f32) -> FaceGrid {
+    let a = abs(d);
+    var uv: vec2<f32> = vec2<f32>(0.0);
+    var salt: f32 = 1.0;
+    if (a.x >= a.y && a.x >= a.z) {
+        uv = d.yz / a.x;
+        salt = d.x > 0.0 ? 1.0 : 2.0;
+    } else if (a.y >= a.z) {
+        uv = d.xz / a.y;
+        salt = d.y > 0.0 ? 3.0 : 4.0;
+    } else {
+        uv = d.xy / a.z;
+        salt = d.z > 0.0 ? 5.0 : 6.0;
+    }
+    return FaceGrid { uv: (uv * 0.5 + 0.5) * grid, salt: salt };
+}
+fn star(g: vec2<f32>, c: vec2<f32>, salt: f32, thresh: f32) -> vec3<f32> {
+    let cs = c + salt * 17.0;
+    if (h21(cs) > thresh) { return vec3<f32>(0.0); }
+    let pos = c + 0.2 + 0.6 * vec2<f32>(h21(cs + 1.7), h21(cs + 2.9));
+    let mag = h21(cs + 5.3);
+    let b = smoothstep(0.06 * (0.5 + mag), 0.0, length(g - pos)) * (0.2 + 0.8 * mag * mag);
+    let tint = mix(vec3<f32>(1.0, 0.83, 0.66), vec3<f32>(0.74, 0.85, 1.0), h21(cs + 9.1));
+    return max(vec3<f32>(0.0), b * tint);
+}
+fn sphere(ro: vec3<f32>, rd: vec3<f32>, r: f32) -> f32 {
+    let b = dot(ro, rd);
+    let d = b * b - (dot(ro, ro) - r * r);
+    if (d < 0.0) { return -1.0; }
+    let t = -b - sqrt(d);
+    return t >= 0.0 ? t : -1.0;
+}
+@fragment fn star_frag(@location(0) w: vec3<f32>, k: P) {
+    if (k.params.x > 0.0) {
+        if (sphere(k.params.yzw, normalize(w), k.params.x) >= 0.0) {
+            set_frag_output(0, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+    }
+    let fg = face_grid(normalize(w), 90.0);
+    set_frag_output(0, vec4<f32>(star(fg.uv, floor(fg.uv), fg.salt, k.params.y), 1.0));
+}
+)bk";
+    Compiler compiler;
+    CompileOptions copts;
+    copts.compile_cpu = false;
+    copts.emit_spirv = true;
+    copts.local_size_spec_constants = false;
+    copts.entry_name = "star_frag";
+    CompileResult res = compiler.compile_source(src, "star_frag.bk", copts);
+    CHECK(res.ok);
+    const CompiledKernel* k = res.find_kernel("star_frag");
+    CHECK(k != nullptr);
+    brass::verify::GpuCertifiedBundle bundle;
+    std::string err;
+    CHECK(k->certify_spirv_bundle(bundle, &err));
+    CHECK(bundle.proven && bundle.spirv_equiv_proven);
+
+    std::vector<uint32_t> bad = k->spirv.words;
+    const uint32_t out0 = find_spirv_var_by_storage_and_location(bad, spv::StorageClassOutput, 0u);
+    CHECK(out0 != 0u && mutate_spirv_location_decoration(bad, out0, 0u, 3u));
+    const brass::Function* mir_fn = k->gpu_mir_module_->get_function(k->gpu_mir_entry_);
+    auto b_bad = brass::verify::issue_gpu_mir_spirv_proof_bundle(*mir_fn, bad, k->build_gpu_contract(mir_fn),
+                                                                 k->build_gpu_prover_options(mir_fn));
+    CHECK(!b_bad.proven && !b_bad.spirv_equiv_proven);
+
+    std::printf("PASS test_graphics_merges_after_early_return\n");
+}
