@@ -831,6 +831,7 @@ struct CompileResult {
         bool duality_proven = false;
         bool nan_safe = false;
         bool race_free = false;
+        std::string race_status;     // "proven", "skipped", "unknown", or "counterexample"
         uint32_t queries_proven = 0;
         std::string duality_method;
         std::string nan_method;

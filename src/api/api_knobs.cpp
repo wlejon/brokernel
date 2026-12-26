@@ -357,6 +357,7 @@ Value js_moduleVerifyAd(Value self, std::span<const Value> args) {
     out.set("dualityProven", rep.duality_proven);
     out.set("nanSafe", rep.nan_safe);
     out.set("raceFree", rep.race_free);
+    out.set("raceStatus", rep.race_status);
     out.set("queriesProven", static_cast<double>(rep.queries_proven));
     out.set("dualityMethod", rep.duality_method);
     out.set("nanMethod", rep.nan_method);

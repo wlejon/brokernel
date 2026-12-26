@@ -220,21 +220,39 @@ brass::verify::AdVerifyOptions verify_options(const CompileResult::VjpOptions& o
     return v;
 }
 
+const char* ad_status_name(brass::verify::AdCheckStatus st) {
+    switch (st) {
+        case brass::verify::AdCheckStatus::Proven:         return "proven";
+        case brass::verify::AdCheckStatus::Skipped:        return "skipped";
+        case brass::verify::AdCheckStatus::Unknown:        return "unknown";
+        case brass::verify::AdCheckStatus::Counterexample: return "counterexample";
+    }
+    return "unknown";
+}
+
 CompileResult::AdVerifyReport to_report(const brass::verify::AdVerificationCertificate& cert,
-                                        const brass::verify::AdVerifyOptions& vopts) {
+                                        const brass::verify::AdVerifyOptions& vopts,
+                                        bool is_gpu_kernel) {
     CompileResult::AdVerifyReport rep;
     rep.duality_proven = (cert.duality == brass::verify::AdCheckStatus::Proven);
     rep.nan_safe = (cert.nan_safe == brass::verify::AdCheckStatus::Proven);
-    rep.race_free = (cert.race_free == brass::verify::AdCheckStatus::Proven ||
-                     cert.race_free == brass::verify::AdCheckStatus::Skipped);
+    rep.race_status = ad_status_name(cert.race_free);
+    // Pure scalar functions have no concurrent threads or buffers, so Skipped
+    // is vacuously race-free; on GPU kernels, Skipped only means no shared
+    // memory was present (global buffer stores are not proven race-free).
+    rep.race_free = (cert.race_free == brass::verify::AdCheckStatus::Proven) ||
+                    (!is_gpu_kernel && cert.race_free == brass::verify::AdCheckStatus::Skipped);
     rep.queries_proven = cert.queries_proven;
     rep.duality_method = cert.duality_method;
     rep.nan_method = cert.nan_method;
     rep.race_detail = cert.race_detail;
+    if (is_gpu_kernel && cert.race_free == brass::verify::AdCheckStatus::Skipped) {
+        rep.race_detail = "no shared-memory operations (global buffer stores not checked)";
+    }
     rep.smt2_duality = cert.smt2_duality;
     rep.domain_lo = vopts.input_lo;
     rep.domain_hi = vopts.input_hi;
-    rep.ok = cert.all_proven() && !cert.has_counterexample();
+    rep.ok = cert.all_proven() && rep.race_free && !cert.has_counterexample();
     if (!cert.counterexamples.empty()) {
         rep.diagnostic = cert.counterexamples[0].property + ": " + cert.counterexamples[0].detail;
     }
@@ -283,7 +301,7 @@ CompileResult::MirAdResult CompileResult::compile_mir_vjp(std::string_view fn_na
         const auto vopts = verify_options(opts);
         auto cert = brass::verify::verify_autodiff(
             *lowered.fn, jvp.ok ? jvp.diff_fn : nullptr, vjp.diff_fn, cfg, vopts);
-        out.certificate = to_report(cert, vopts);
+        out.certificate = to_report(cert, vopts, lowered.is_gpu_kernel);
     }
 
     // Compile SPIR-V when target is a GPU kernel (void return with pointers).
@@ -421,7 +439,7 @@ CompileResult::AdVerifyReport CompileResult::verify_ad(std::string_view fn_name,
     const auto vopts = verify_options(opts);
     auto cert = brass::verify::verify_autodiff(
         *lowered.fn, jvp.ok ? jvp.diff_fn : nullptr, vjp.diff_fn, cfg, vopts);
-    return to_report(cert, vopts);
+    return to_report(cert, vopts, lowered.is_gpu_kernel);
 }
 
 CompileResult CompileResult::compile_fused(std::string_view fn_name, const FusedKernelSpec& spec) const {

@@ -654,8 +654,16 @@ void test_mir_ad_verify_revolve_hvp_and_fusion() {
         CHECK(cert.duality_proven);
         CHECK(cert.nan_safe);
         CHECK(cert.race_free);
+        CHECK(cert.race_status == "skipped");
         std::printf("brokernel verify_ad(quartic_2d): duality=%s nan=%s queries=%u\n",
                     cert.duality_method.c_str(), cert.nan_method.c_str(), cert.queries_proven);
+
+        // GPU kernel with global stores and no shared memory must NOT claim race_free=true when Skipped.
+        auto gpu_cert = res.verify_ad("scale_shift");
+        CHECK(!gpu_cert.ok);
+        CHECK(!gpu_cert.race_free);
+        CHECK(gpu_cert.race_status == "skipped");
+        CHECK(gpu_cert.race_detail.find("global buffer stores not checked") != std::string::npos);
     }
 
     // 2. Exact 2nd-order HVP via Brass MIR build_hvp (JVP-over-VJP)!
